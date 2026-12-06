@@ -27,19 +27,22 @@
 //     candidates (first FAR_POOL of every patch's list), standing on the terrain as it is drawn out there,
 //     blended instead of cut out, and fading into the picture at the tier's range.
 
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import * as TSL from 'three/tsl';
 import { mulberry32, smoothstep, clamp } from '../core/noise.js';
 import { ENV } from '../core/env.js';
 import * as dem from './dem.js';
-import { LAND_HALF, WORLD_HALF, metersPerPixel } from './geo.js';
-import { flatWeight, flatsIn, applyFlats, treeline, oceanWoods, moisture } from './terrain.js';
+import { LAND_HALF, WORLD_HALF, metersPerPixel, REGION } from './geo.js';
+import { flatsIn, treeline, oceanWoods, moisture, treeLineTSL, snowLineTSL, seasonAtTSL } from './terrain.js';
 import { townsIn, urbanDensity } from './towns.js';
-import { SKY_SH_GLSL } from './atmosphere.js';
-import { BUILDING_COVER_GLSL } from './cities.js';
-import { TREE_SHADE_LEVELS } from './groundlight.js';
+import { skyIrradianceTSL, atmosphereTransmittanceTSL, atmosphereInscatterTSL } from './atmosphere.js';
+import { buildingCoverTSL, waterCoverTSL } from './cities.js';
+import { landCoverTSL } from './landcover.js';
+import { imageryTSL } from './imagery.js';
+import { TREE_SHADE_LEVELS, regionHeightTSL, terrainLightTSL, cloudShadowTSL } from './groundlight.js';
+import { uSharedVal, uSharedArr as uArr, uSharedTex, tslMaterial, finiteVec3, isWebGPU } from '../render/tsl.js';
 // Where the trees stand is worked out in a worker (treeplace.js, through workers.js); here they are only
 // handed to the graphics card, as the shared upload budget allows.
-import { REGION } from './geo.js';
 import { placeFar, candidates } from './treeplace.js';
 import { buffersOf } from './patchbuild.js';
 import { pool } from './workers.js';
@@ -47,8 +50,17 @@ import { uploads } from '../render/budget.js';
 import { perf } from '../render/perf.js';
 
 const NV = 16;                       // tree models
-const NA = 8, NE = 4;                // views per model: compass directions x heights above the horizon
-const ELS = [6, 30, 55, 82];         // those heights, degrees
+const COLS = 32;                     // atlas views per model (power of two for clean mipmaps)
+// Five elevation bands from near-horizon to straight down: elevation (deg), azimuth count, first atlas column.
+// Near the zenith cos(el) shrinks the azimuth circle so fewer views cover it tightly; 90° is one top-down view
+// rotated continuously in the shader so trees never spin when looking straight down.
+const BANDS = [
+  { el: 6, n: 8, off: 0 },
+  { el: 28, n: 8, off: 8 },
+  { el: 52, n: 8, off: 16 },
+  { el: 74, n: 7, off: 24 },
+  { el: 90, n: 1, off: 31 },
+];
 const CELL = 9.5;                    // spacing of candidate positions, m
 const GRID = 16;                     // each patch indexes its trees in GRID x GRID squares for the near-mesh search
 const NEAR_CAP = 1024;               // most real meshes of one model at a time
@@ -78,7 +90,6 @@ const NEAR_BAND = 55;                // the mesh and its card dissolve into each
 // The outermost reaches as far as the tier's shadows go; the ones between are spaced evenly by ratio.
 const SHADE_N = { low: 512, med: 1024, high: 2048, ultra: 2048 }, SHADE_INNER = 128;
 const SHADE_REACH = 160;             // a tree this far outside a map can still throw shade into it (m)
-const SHADE_MIPS = 4;                // smaller copies kept of each map, each half the one before (down to a sixteenth)
 
 // ---------------------------------------------------------------- leaf texture
 
@@ -433,533 +444,797 @@ function buildVariants() {
   });
 }
 
-// ---------------------------------------------------------------- shaders
+// ---------------------------------------------------------------- TSL shaders
 
-// Baking: every view of every model is one mesh in a flat scene, drawn once into both atlas textures.
-const BAKE_VERT = /* glsl */`
-in vec3 aVtx;
-out vec3 vN, vVtx; out vec2 vUv; out float vDepth;
-void main() {
-  vec4 wp = modelMatrix * vec4(position, 1.0);
-  vN = normal; vVtx = aVtx; vUv = uv; vDepth = wp.z;
-  gl_Position = projectionMatrix * viewMatrix * wp;
-}`;
-const BAKE_FRAG = /* glsl */`
-precision highp float;
-uniform sampler2D tLeaf;
-in vec3 vN, vVtx; in vec2 vUv; in float vDepth;
-layout(location = 0) out vec4 oA;
-layout(location = 1) out vec4 oB;
-void main() {
-  vec4 t = texture(tLeaf, vUv);
-  float bark = vVtx.z;
-  if (max(t.a, bark) < 0.5) discard;
-  float k = 1.0 / max(t.a, 0.004);
-  oA = vec4(clamp(mix(t.r * k, 0.77, bark) * vVtx.y * 0.8, 0.0, 1.0), max(bark, t.g * k), vVtx.x, 1.0);
-  oB = vec4(normalize(vN) * 0.5 + 0.5, clamp(vDepth * 0.5 + 0.5, 0.0, 1.0));
-}`;
+const DEG2RAD = Math.PI / 180;
+const RAD2DEG = 180 / Math.PI;
+const ZERO_V4 = new THREE.Vector4(0, 0, 0, 0);
+const NEVER = 1e9;
+const NEVER_V4 = new THREE.Vector4(NEVER, NEVER, NEVER, NEVER);
 
-const HEAD = /* glsl */`
-#define NV ${NV}
-#define NA ${NA}.0
-#define NE ${NE}.0
-#define OCC_LOW ${OCC[0].toFixed(2)}
-#define OCC_HIGH ${OCC[1].toFixed(2)}
-`;
+// Reversed smoothstep(hi, lo, x) as 1 - smoothstep(lo, hi, x) so low < high holds strictly in WGSL.
+const revSmooth = (hi, lo, x) => TSL.float(1.0).sub(TSL.smoothstep(lo, hi, x));
 
-// Vertex-stage code shared by the impostors, the near meshes and the shade maps.
-const TREE_VERT_FN = /* glsl */`
-uniform float uLandHalf, uNow;
-uniform vec4 uVar[NV];       // atlas frame half-width, center height, bounding radius, share of color taken from the picture
-uniform vec3 uLeaf[NV];
-uniform vec4 uFall[NV];      // the color a broadleaf turns in the fall, and 1 if it loses its leaves (0: evergreen)
-uniform vec3 uFall2[NV];     // the other color it may turn
-uniform vec4 uLod;           // share of candidates in use, thinning starts (m), thinning length (m), trees end (m)
-uniform vec4 uNear;          // real meshes give way to cards between x and y (m); z: the shade on the ground ends (m)
-uniform vec2 uGround;        // the terrain darkens the ground under trees out to x (m), fading by y (m)
-uniform vec4 uHand;          // fine patches hand over to far tiles at x (m) across y (m), each tree up to z (m) early or late; w: frame counter
+// Atlas textures are RenderTargets rendered with OrthographicCamera(0, W, H, 0): flip V for TSL unified top-left RenderTarget UV.
+const sampleAtlas = (tex, uv, lod) => tex.sample(TSL.vec2(uv.x, uv.y.oneMinus())).level(lod);
 
-// Share of the candidates still drawn at a distance: all of them close in, falling as 1 / distance squared,
-// which keeps about as many trees to the pixel however far the forest is.
-float treeKeep(float d) { float t = max(d - uLod.y, 0.0) / uLod.z; return 1.0 / (1.0 + t * t); }
-// 0 for a tree thinned out at this distance; the last few shrink away instead of popping.
-float treeGrow(float rank, float keep) { float D = uLod.x * keep; return 1.0 - smoothstep(0.8 * D, D, rank); }
-// A number 0..1 that belongs to the tree (its rank is stored in 16 bits, the same in every buffer that holds it).
-float treeHash(float rank, float k) { return fract(floor(rank * 65535.0 + 0.5) * k); }
-// What a tree left standing among thinned-out neighbors makes up for them. x: how much taller it is drawn,
-// y: how many crowns wide its card is. A tree that stands alone has no neighbors to stand for.
-vec2 treeSize(float keep, float solitary) {
-  float hs = min(pow(keep, -0.2), 1.8);                 // not much taller: on a skyline every tree is seen whole
-  return vec2(hs, mix(max(inversesqrt(keep) / hs, 1.0), 1.0, solitary));
+// Per-mesh uniforms replacing WebGL-only high-divisor InstancedBufferAttribute (aP, aQ).
+const makePatchP = () => TSL.uniform(new THREE.Vector4()).onObjectUpdate(({ object }) => object.userData.treeP || ZERO_V4);
+const makeTileQ = () => TSL.uniform(new THREE.Vector4(NEVER, NEVER, NEVER, NEVER)).onObjectUpdate(({ object }) => object.userData.treeQ || NEVER_V4);
+
+const BakeOut = TSL.struct({ oA: 'vec4', oB: 'vec4' });
+
+/** MRT (count: 2) foliage impostor atlas baker: oA = (lum, bark, open, 1), oB = (normal * 0.5 + 0.5, depth * 0.5 + 0.5). */
+function makeBakeMaterial(tLeaf) {
+  const vN = TSL.varying(TSL.vec3(0.0, 1.0, 0.0), 'vBakeN');
+  const vVtx = TSL.varying(TSL.vec3(0.0), 'vBakeVtx');
+  const vUv = TSL.varying(TSL.vec2(0.0), 'vBakeUv');
+  const vDepth = TSL.varying(TSL.float(0.0), 'vBakeDepth');
+
+  const mat = tslMaterial({ side: THREE.DoubleSide, blending: THREE.NoBlending });
+  mat.vertexNode = TSL.Fn(() => {
+    const wp = TSL.modelWorldMatrix.mul(TSL.vec4(TSL.positionLocal, 1.0));
+    vN.assign(TSL.normalLocal);
+    vVtx.assign(TSL.attribute('aVtx', 'vec3'));
+    vUv.assign(TSL.uv());
+    vDepth.assign(wp.z);
+    return TSL.cameraProjectionMatrix.mul(TSL.cameraViewMatrix).mul(wp);
+  })();
+  const compute = TSL.Fn(() => {
+    const t = tLeaf.sample(vUv);
+    const bark = vVtx.z;
+    TSL.If(TSL.max(t.a, bark).lessThan(0.5), () => { TSL.Discard(); });
+    const k = TSL.float(1.0).div(TSL.max(t.a, 0.004));
+    const oA = TSL.vec4(
+      TSL.clamp(TSL.mix(t.r.mul(k), 0.77, bark).mul(vVtx.y).mul(0.8), 0.0, 1.0),
+      TSL.max(bark, t.g.mul(k)),
+      vVtx.x,
+      1.0,
+    );
+    const oB = TSL.vec4(
+      TSL.normalize(vN).mul(0.5).add(0.5),
+      TSL.clamp(vDepth.mul(0.5).add(0.5), 0.0, 1.0),
+    );
+    return BakeOut(oA, oB);
+  })();
+  const res = compute.toVar();
+  mat.fragmentNode = TSL.outputStruct(res.get('oA'), res.get('oB'));
+  return mat;
 }
 
-// How wooded a color from the picture is: 1 dark green, 0 open. The picture's own shadows are deep blue and
-// hide what grows in them, so there the vegetation rules (ruleDense) are trusted instead; and the very darkest
-// ground on the flat (level: 1), where no hill can shade it, is dense conifer plantation whatever its hue.
-// shadowed: 1 where the picture's color is no guide to the foliage.
-float woodsIn(vec3 c, float ruleDense, float level, out float shadowed) {
-  float lum = dot(c, vec3(0.3, 0.55, 0.15));
-  float rule = smoothstep(0.25, 0.6, ruleDense);
-  shadowed = max(smoothstep(0.04, 0.022, lum) * step(max(c.r, c.g) * 1.05, c.b) * rule, smoothstep(0.016, 0.009, lum) * level);
-  // where the rules expect forest, hazy blue-green and slightly brighter ground still counts
-  float green = step(c.r, c.g * 1.1) * step(c.b, c.g * (1.15 + 0.3 * rule));
-  return max(smoothstep(0.05 + 0.015 * rule, 0.024 + 0.008 * rule, lum) * green, shadowed);
+/** Shared TSL vertex & fragment helpers for impostors, near meshes and shade maps. */
+function makeTreeHelpers(uni) {
+  // Share of the candidates still drawn at a distance: all of them close in, falling as 1 / distance squared.
+  const treeKeep = TSL.Fn(([d]) => {
+    const t = TSL.max(d.sub(uni.uLod.y), 0.0).div(uni.uLod.z);
+    return TSL.float(1.0).div(t.mul(t).add(1.0));
+  });
+
+  // 0 for a tree thinned out at this distance; the last few shrink away instead of popping.
+  const treeGrow = TSL.Fn(([rank, keep]) => {
+    const D = TSL.max(uni.uLod.x.mul(keep), 1.0e-5);
+    return TSL.float(1.0).sub(TSL.smoothstep(D.mul(0.8), D, rank));
+  });
+
+  // A number 0..1 that belongs to the tree (its rank is stored in 16 bits, the same in every buffer that holds it).
+  const treeHash = TSL.Fn(([rank, k]) => TSL.fract(TSL.floor(rank.mul(65535.0).add(0.5)).mul(k)));
+
+  // What a tree left standing among thinned-out neighbors makes up for them: x height scale, y crown count.
+  const treeSize = TSL.Fn(([keep, solitary]) => {
+    const hs = TSL.min(TSL.pow(keep, -0.2), 1.8);
+    return TSL.vec2(hs, TSL.mix(TSL.max(TSL.inverseSqrt(keep).div(hs), 1.0), 1.0, solitary));
+  });
+
+  // How wooded a color from the picture is: returns vec2(woods, shadowed).
+  const woodsIn = TSL.Fn(([c, ruleDense, level]) => {
+    const lum = TSL.dot(c, TSL.vec3(0.3, 0.55, 0.15));
+    const rule = TSL.smoothstep(0.25, 0.6, ruleDense);
+    const shadowed = TSL.max(
+      revSmooth(0.04, 0.022, lum).mul(TSL.step(TSL.max(c.r, c.g).mul(1.05), c.b)).mul(rule),
+      revSmooth(0.016, 0.009, lum).mul(level),
+    );
+    const green = TSL.step(c.r, c.g.mul(1.1)).mul(TSL.step(c.b, c.g.mul(rule.mul(0.3).add(1.15))));
+    const woods = TSL.max(revSmooth(rule.mul(0.015).add(0.05), rule.mul(0.008).add(0.024), lum).mul(green), shadowed);
+    return TSL.vec2(woods, shadowed);
+  });
+
+  // The same at a point on the ground (none where the map says open country); -1 where no picture has loaded.
+  const woodsAt = TSL.Fn(([xz, ruleDense]) => {
+    const im = imageryTSL(xz, TSL.float(0.0)).toVar();
+    const lc = landCoverTSL(xz).toVar();
+    const w = woodsIn(im.rgb, ruleDense, TSL.float(1.0)).x;
+    return TSL.select(im.a.lessThan(0.5), TSL.float(-1.0), w.mul(TSL.float(1.0).sub(lc.y.mul(TSL.float(1.0).sub(lc.x)))));
+  });
+
+  // The picture a tree is judged by: level follows distance, blended smoothly between levels.
+  const treePicture = TSL.Fn(([xz, d]) => {
+    const lv = TSL.clamp(TSL.log2(TSL.max(d, 1.0).div(3000.0)), 0.0, 3.0);
+    const l0 = TSL.floor(lv);
+    const f = lv.sub(l0);
+    const a = imageryTSL(xz, l0).toVar();
+    TSL.If(f.greaterThan(0.01).and(a.a.greaterThan(0.5)), () => {
+      const b = imageryTSL(xz, l0.add(1.0));
+      TSL.If(b.a.greaterThan(0.5), () => {
+        a.assign(TSL.mix(a, b, f));
+      });
+    });
+    return a;
+  });
+
+  // Does a tree stand here? Populates { kept, pic, dense } as mutable vars inside the caller's Fn.
+  function evalTreeKept(base, d, rank, flags, ground) {
+    const kept = TSL.float(0.0).toVar();
+    const pic = TSL.vec3(-1.0).toVar();
+    const dense = TSL.float(0.0).toVar();
+    TSL.If(buildingCoverTSL(base.xz).lessThanEqual(0.5).and(waterCoverTSL(base.xz).lessThanEqual(0.5)), () => {
+      const ruleDense = ground.w;
+      const solitary = TSL.mod(flags, 2.0);
+      const rule = TSL.mod(TSL.floor(flags.mul(0.5)), 2.0);
+      const lc = landCoverTSL(base.xz).toVar();
+      const open = lc.y.mul(TSL.float(1.0).sub(lc.x));
+      const im = treePicture(base.xz, d).toVar();
+      TSL.If(im.a.greaterThan(0.5), () => {
+        const W = TSL.vec3(0.3, 0.55, 0.15);
+        const lum = TSL.dot(im.rgb, W);
+        const green = TSL.step(im.r, im.g.mul(1.1)).mul(TSL.step(im.b, im.g.mul(1.15)));
+        const slopeLen = TSL.length(ground.xy).mul(2.0);
+        const wi = woodsIn(im.rgb, ruleDense, TSL.float(1.0).sub(TSL.smoothstep(0.12, 0.3, slopeLen)));
+        const woods = wi.x.toVar();
+        const shadowed = wi.y;
+        const moist = ENV.tRegion.sample(base.xz.div(ENV.uWxHalf.mul(2.0)).add(0.5)).level(0).g;
+        const tlHere = treeLineTSL(base.xz);
+        const crop = TSL.float(1.0).sub(TSL.smoothstep(0.44, 0.62, moist))
+          .mul(TSL.float(1.0).sub(TSL.smoothstep(0.05, 0.12, slopeLen)))
+          .mul(TSL.float(1.0).sub(TSL.smoothstep(tlHere.sub(1560.0), tlHere.sub(1160.0), base.y)));
+        woods.mulAssign(TSL.mix(1.0, revSmooth(0.026, 0.014, lum), crop.mul(TSL.float(1.0).sub(lc.x))));
+        woods.assign(TSL.max(woods.mul(TSL.float(1.0).sub(open)), lc.x.mul(green).mul(revSmooth(0.085, 0.055, lum)).mul(0.9)));
+        const lumW = TSL.dot(imageryTSL(base.xz, TSL.float(3.0)).rgb, W);
+        const line = TSL.smoothstep(open.mul(0.12).add(0.1), open.mul(0.12).add(0.35), TSL.float(1.0).sub(lum.div(TSL.max(lumW, 0.004))))
+          .mul(revSmooth(0.085, 0.045, lum)).mul(green);
+        woods.assign(TSL.max(woods, line));
+        dense.assign(woods.mul(revSmooth(0.075, 0.035, lumW)));
+        pic.assign(TSL.select(shadowed.greaterThan(0.5), TSL.vec3(-1.0), im.rgb));
+        const pasture = TSL.step(im.r, im.g.mul(1.05)).mul(TSL.step(im.b, im.g))
+          .mul(TSL.smoothstep(0.03, 0.05, lum)).mul(revSmooth(0.2, 0.12, lum));
+        kept.assign(TSL.max(
+          TSL.smoothstep(0.0, 0.03, woods.mul(0.92).sub(treeHash(rank, TSL.float(0.4142135)))),
+          TSL.smoothstep(0.3, 0.7, solitary.mul(pasture)),
+        ));
+      }).Else(() => {
+        pic.assign(TSL.vec3(-1.0));
+        dense.assign(TSL.max(ruleDense.mul(TSL.float(1.0).sub(open)), lc.x).mul(TSL.float(1.0).sub(solitary)));
+        kept.assign(TSL.max(
+          rule.mul(TSL.float(1.0).sub(open.mul(0.8).mul(TSL.float(1.0).sub(solitary)))),
+          lc.x.mul(TSL.step(treeHash(rank, TSL.float(0.4142135)), 0.85)),
+        ));
+      });
+    });
+    return { kept, pic, dense };
+  }
+
+  // Dark blocks of woodland in the dry West are stands of pine: whatever was proposed there is drawn as one.
+  const treeModel = TSL.Fn(([code, base, dense, flags]) => {
+    const vi = TSL.int(TSL.mod(code, 16.0).add(0.5)).toVar();
+    TSL.If(vi.greaterThanEqual(12).and(dense.greaterThan(0.55)), () => {
+      const wet = TSL.smoothstep(0.3, 0.4, ENV.tRegion.sample(base.xz.div(ENV.uWxHalf.mul(2.0)).add(0.5)).level(0).g);
+      TSL.If(wet.lessThan(0.5), () => {
+        vi.assign(TSL.select(TSL.mod(TSL.floor(flags.mul(0.25)), 2.0).greaterThan(0.5), TSL.int(9), TSL.int(7)));
+      });
+    });
+    return vi;
+  });
+
+  // Out where the ground under the trees is no longer darkened for their shade: 0 close, 1 far.
+  const treeFar = TSL.Fn(([d]) => TSL.smoothstep(uni.uGround.x, uni.uGround.y, d));
+
+  // Foliage color and how bare the crown is (returns vec4(leaf.rgb, bare)).
+  const treeLeaf = TSL.Fn(([vi, tintRnd, pic, d, C]) => {
+    const leaf = uni.uLeaf.element(vi).mul(tintRnd.mul(0.44).add(0.78)).toVar();
+    TSL.If(pic.r.greaterThanEqual(0.0), () => {
+      const W = TSL.vec3(0.3, 0.55, 0.15);
+      const lum = TSL.max(TSL.dot(pic, W), 0.004);
+      const want = TSL.dot(leaf, W);
+      const far = TSL.smoothstep(500.0, 2500.0, d);
+      const pg = TSL.max(pic.g, 1.0e-4);
+      const leafy = revSmooth(1.3, 1.05, pic.b.div(pg)).mul(revSmooth(1.3, 1.05, pic.r.div(pg)));
+      const lit = treeFar(d);
+      const target = pic.div(lum).mul(
+        TSL.clamp(lum.mul(3.4), want.mul(TSL.mix(0.95, 0.9, far)), want.mul(TSL.mix(TSL.mix(1.55, 1.8, far), 3.2, lit)))
+      );
+      leaf.assign(TSL.mix(leaf, target, TSL.mix(TSL.mix(uni.uVar.element(vi).w, 0.85, far), 0.95, lit).mul(leafy)));
+    });
+    const se = seasonAtTSL(C);
+    const fallV = uni.uFall.element(vi);
+    const dec = fallV.a;
+    const own = TSL.fract(tintRnd.mul(7.13));
+    leaf.assign(TSL.mix(leaf, leaf.mul(TSL.vec3(1.12, 1.3, 0.72)), se.z.mul(dec)));
+    const fc = TSL.mix(fallV.rgb, uni.uFall2.element(vi), TSL.smoothstep(0.25, 0.85, tintRnd)).mul(own.mul(0.2).add(0.9));
+    leaf.assign(TSL.mix(leaf, fc, TSL.clamp(se.y.mul(1.5).sub(own.mul(0.5)), 0.0, 1.0).mul(dec)));
+    const bare = TSL.clamp(TSL.float(1.0).sub(se.x).mul(1.3).sub(TSL.fract(tintRnd.mul(5.31)).mul(0.3)), 0.0, 1.0).mul(dec);
+    leaf.assign(TSL.mix(leaf, TSL.vec3(0.10, 0.085, 0.07), bare.mul(0.85)));
+    return TSL.vec4(leaf, bare);
+  });
+
+  // Everything about one tree that the pixel shader needs, worked out once per tree in the vertex stage.
+  function assignTreeLight(v, C, leaf, bare, yaw, dense, fade, lod, mixVal = null) {
+    const hReg = regionHeightTSL(C.xz);
+    const sunward = woodsAt(C.xz.add(TSL.normalize(ENV.uSunDir.xz.add(TSL.vec2(1.0e-4))).mul(16.0)), dense);
+    const woodY = TSL.select(sunward.lessThan(0.0), dense.mul(0.7), dense.mul(sunward));
+    if (mixVal !== null) v.vWood.assign(TSL.vec4(dense, woodY, bare, mixVal));
+    else v.vWood.assign(TSL.vec3(dense, woodY, bare));
+    const gLit = terrainLightTSL(C, hReg).toVar();
+    const sh = gLit.x.mul(TSL.float(1.0).sub(cloudShadowTSL(C).mul(0.9)));
+    const snowline = snowLineTSL(C.xz, TSL.float(0.0));
+    const snowOn = TSL.max(
+      TSL.smoothstep(-100.0, 250.0, C.y.sub(snowline).add(TSL.min(ENV.uTAnom, 0.0).mul(150.0))),
+      TSL.min(ENV.uSnow.mul(2.5), 1.0).mul(0.85).mul(
+        TSL.float(1.0).sub(TSL.smoothstep(2.0, 7.0, TSL.float(2.2).sub(C.y.sub(snowline).div(150.0)).sub(TSL.max(ENV.uGroundT, 1.8))))
+      ),
+    ).mul(TSL.float(1.0).sub(bare.mul(0.6)));
+    const T = atmosphereTransmittanceTSL(TSL.cameraPosition, C);
+    const distCam = TSL.distance(TSL.cameraPosition, C);
+    const dir = TSL.normalize(C.sub(TSL.cameraPosition));
+    const cy = TSL.cos(yaw), sy = TSL.sin(yaw);
+    v.vLeaf.assign(TSL.vec4(leaf, sh));
+    v.vTr.assign(TSL.vec4(T, TSL.float(1.0).sub(gLit.y.mul(0.5))));
+    v.vIn.assign(TSL.vec4(atmosphereInscatterTSL(dir, distCam).mul(TSL.vec3(1.0).sub(T)), snowOn));
+    v.vView.assign(TSL.vec4(
+      cy.mul(dir.x).sub(sy.mul(dir.z)).negate(),
+      dir.y.negate(),
+      sy.mul(dir.x).add(cy.mul(dir.z)).negate(),
+      treeFar(distCam),
+    ));
+    v.vRot.assign(TSL.vec4(cy, sy, fade, lod));
+  }
+
+  const leafHash = TSL.Fn(([p]) => TSL.fract(TSL.sin(TSL.dot(p, TSL.vec2(12.9898, 78.233))).mul(43758.5453)));
+  const ign = TSL.Fn(([p]) => TSL.fract(TSL.fract(TSL.dot(p, TSL.vec2(0.06711056, 0.00583715))).mul(52.9829189)));
+  const dissolve = () => ign(TSL.screenCoordinate.xy.add(uni.uHand.w.mul(5.588238)));
+
+  // Pixel-stage lighting, the same for an impostor pixel and a mesh pixel. Works in the tree's own frame.
+  function treeShade(v, lum, bark, open, N, hRel, vi, rot) {
+    const sunDir = ENV.uSunDir;
+    const L = TSL.vec3(rot.x.mul(sunDir.x).sub(rot.y.mul(sunDir.z)), sunDir.y, rot.y.mul(sunDir.x).add(rot.x.mul(sunDir.z)));
+    const alb0 = TSL.mix(v.vLeaf.rgb, uni.uBark.element(vi), bark).mul(lum);
+    const alb = TSL.mix(alb0, TSL.vec3(0.80, 0.84, 0.88), v.vIn.a.mul(TSL.smoothstep(0.05, 0.7, N.y)).mul(TSL.float(0.92).sub(bark.mul(0.55))));
+    const d = TSL.dot(N, L);
+    const vis = TSL.smoothstep(-0.5, 0.25, d.sub(TSL.float(1.0).sub(open.mul(1.6))));
+    const line = TSL.clamp(TSL.float(1.0).sub(L.y.mul(1.45)), 0.0, 0.85);
+    const sun = v.vLeaf.a.mul(TSL.mix(1.0, TSL.smoothstep(line.sub(0.3), line.add(0.05), hRel), v.vWood.y));
+    const light0 = ENV.uSunCol.mul(sun.mul(vis).mul(TSL.max(d, 0.0).mul(0.38).add(0.62)));
+    const back = TSL.clamp(TSL.dot(v.vView.xyz, L).negate(), 0.0, 1.0);
+    const light = light0.add(ENV.uSunCol.mul(TSL.vec3(0.85, 1.0, 0.3)).mul(sun.mul(back).mul(back).mul(open).mul(0.6).mul(TSL.float(1.0).sub(bark))));
+    const worldN = TSL.vec3(rot.x.mul(N.x).add(rot.y.mul(N.z)), N.y, rot.x.mul(N.z).sub(rot.y.mul(N.x)));
+    const amb = skyIrradianceTSL(worldN).mul(v.vTr.a.mul(TSL.min(open.mul(1.6), 1.15)).mul(TSL.mix(1.0, hRel.mul(0.4).add(0.6), v.vWood.x)));
+    const occ = TSL.mix(
+      TSL.mix(OCC[0], OCC[1], hRel).mul(TSL.mix(1.0, 0.82, TSL.smoothstep(0.0, 2.5, v.vRot.w))),
+      1.0,
+      v.vView.w.mul(0.85),
+    );
+    return finiteVec3(alb.mul(light.mul(TSL.mix(1.0, occ, 0.75)).add(amb.mul(occ))).mul(v.vTr.rgb).add(v.vIn.rgb));
+  }
+
+  return { treeKeep, treeGrow, treeHash, treeSize, woodsIn, woodsAt, treePicture, evalTreeKept, treeModel, treeFar, treeLeaf, assignTreeLight, leafHash, dissolve, treeShade };
 }
-// The same at a point on the ground (none where the map says open country: see treeKept); -1 where no picture has loaded.
-float woodsAt(vec2 xz, float ruleDense) {
-  vec4 im = imagery(xz, 0.0);
-  float shadowed;
-  vec2 lc = landCover(xz);
-  return im.a < 0.5 ? -1.0 : woodsIn(im.rgb, ruleDense, 1.0, shadowed) * (1.0 - lc.y * (1.0 - lc.x));
+
+/** Impostor cards material (far=false: fine-patch quads with alpha-to-coverage; far=true: blended single-triangle far tiles). */
+function makeImpostorMaterial(uni, h, far, opts) {
+  const tag = far ? 'Far' : 'Imp';
+  const vUv = TSL.varying(TSL.vec2(0.0), `vTree${tag}Uv`);
+  const vDf = TSL.varying(TSL.vec4(0.0), `vTree${tag}Df`).setInterpolation('flat');      // (cos(el), sin(el), azRad, eb)
+  const vFrame = TSL.varying(TSL.vec4(0.0), `vTree${tag}Frame`).setInterpolation('flat'); // (b0, 0, vi, nCards)
+  const vRotP = TSL.varying(TSL.vec4(0.0), `vTree${tag}RotP`).setInterpolation('flat');   // (w0, asp0, w1, asp1)
+  const vDim = TSL.varying(TSL.vec4(0.0), `vTree${tag}Dim`).setInterpolation('flat');
+  const vLeaf = TSL.varying(TSL.vec4(0.0), `vTree${tag}Leaf`).setInterpolation('flat');
+  const vTr = TSL.varying(TSL.vec4(0.0), `vTree${tag}Tr`).setInterpolation('flat');
+  const vIn = TSL.varying(TSL.vec4(0.0), `vTree${tag}In`).setInterpolation('flat');
+  const vView = TSL.varying(TSL.vec4(0.0), `vTree${tag}View`).setInterpolation('flat');
+  const vRot = TSL.varying(TSL.vec4(0.0), `vTree${tag}Rot`).setInterpolation('flat');
+  const vWood = TSL.varying(TSL.vec4(0.0), `vTree${tag}Wood`).setInterpolation('flat');   // xyz: dense, sunward, bare; w: treeHash(rank, 0.3247179)
+  const varyings = { vLeaf, vTr, vIn, vView, vRot, vWood };
+
+  const uPatchP = makePatchP();
+  const uTileQ = far ? makeTileQ() : null;
+
+  const mat = tslMaterial(opts);
+  mat.vertexNode = TSL.Fn(() => {
+    const outClip = TSL.vec4(2.0, 2.0, 2.0, 1.0).toVar();
+    const aA = TSL.attribute('aA', 'vec4');
+    const aB = TSL.attribute('aB', 'vec4');
+    const aC = TSL.attribute('aC', 'vec4');
+    const base = TSL.modelWorldMatrix.mul(TSL.vec4(aA.xyz, 1.0)).xyz;
+    const d = TSL.distance(TSL.cameraPosition, base);
+    const keep = h.treeKeep(d);
+    const grow = h.treeGrow(aA.w, keep).toVar();
+    TSL.If(grow.greaterThan(0.0), () => {
+      const dj = d.add(h.treeHash(aA.w, TSL.float(0.6180339)).sub(0.5).mul(uni.uHand.z));
+      const born = TSL.clamp(uni.uNow.sub(uPatchP.x).div(FADE_IN), 0.0, 1.0);
+      let fade, show, girth;
+      if (far) {
+        const blk = TSL.floor(aC.z.mul(127.0).add(0.5));
+        const qTime = TSL.select(
+          blk.lessThan(0.5), uTileQ.x,
+          TSL.select(blk.lessThan(1.5), uTileQ.y, TSL.select(blk.lessThan(2.5), uTileQ.z, uTileQ.w)),
+        );
+        const fine = TSL.clamp(uni.uNow.sub(qTime).div(FADE_IN), 0.0, 1.0);
+        fade = TSL.mix(1.0, TSL.smoothstep(uni.uHand.x.sub(uni.uHand.y), uni.uHand.x, dj), fine)
+          .mul(TSL.float(1.0).sub(TSL.smoothstep(uni.uLod.w.mul(0.72), uni.uLod.w, d))).mul(born);
+        show = TSL.float(1.0);
+        girth = TSL.float(1.0);
+      } else {
+        fade = TSL.float(1.0).sub(TSL.smoothstep(uni.uHand.x.sub(uni.uHand.y), uni.uHand.x, dj));
+        const nearSw = TSL.select(
+          uni.uNear.y.greaterThan(0.0),
+          TSL.smoothstep(uni.uNear.x, uni.uNear.y, d.add(h.treeHash(aA.w, TSL.float(0.7548777)).sub(0.5).mul(24.0))),
+          TSL.float(1.0),
+        );
+        show = born.mul(nearSw);
+        girth = aC.z.mul(0.22).add(1.0);
+      }
+      TSL.If(fade.greaterThan(0.0).and(show.greaterThan(0.0)), () => {
+        const flags = TSL.floor(aB.x.div(16.0));
+        const { kept, pic, dense } = h.evalTreeKept(base, d, aA.w, flags, aC);
+        grow.mulAssign(kept);
+        TSL.If(grow.greaterThan(0.0), () => {
+          const vi = h.treeModel(aB.x, base, dense, flags);
+          const vVar = uni.uVar.element(vi);
+          const sz = h.treeSize(keep, TSL.mod(flags, 2.0));
+          const s = aB.z.mul(1.7 / 255.0).add(0.3).mul(TSL.sqrt(grow)).mul(sz.x);
+          const yaw = aB.y.mul(6.2831853 / 256.0);
+          const C = base.add(TSL.vec3(0.0, vVar.y.mul(s), 0.0));
+          const toCam = TSL.cameraPosition.sub(C);
+          const dist = TSL.max(TSL.length(toCam), 1.0e-4);
+          const v = toCam.div(dist);
+          const cy = TSL.cos(yaw), sy = TSL.sin(yaw);
+          const right = TSL.select(
+            TSL.dot(v.xz, v.xz).lessThan(1.0e-8),
+            TSL.vec3(1.0, 0.0, 0.0),
+            TSL.normalize(TSL.vec3(v.z, 0.0, v.x.negate())),
+          );
+          const up = TSL.cross(v, right);
+          // Derive tree-space azimuth directly from `right` so the quad and UV rotation stay locked right through the zenith.
+          const rtX = cy.mul(right.x).sub(sy.mul(right.z));
+          const rtZ = sy.mul(right.x).add(cy.mul(right.z));
+          const azRad = TSL.atan(rtZ.negate(), rtX);
+          const elRaw = TSL.asin(TSL.clamp(v.y, -1.0, 1.0)).mul(RAD2DEG);
+          // Fade the per-tree elevation jitter out near straight down so overhead trees always settle into the 90° view.
+          const elJit = h.treeHash(aA.w, TSL.float(0.5698403)).sub(0.5).mul(8.0)
+            .mul(TSL.float(1.0).sub(TSL.smoothstep(74.0, 86.0, elRaw)));
+          const el = TSL.clamp(elRaw.add(elJit), BANDS[0].el, BANDS[4].el);
+          const b0 = TSL.select(
+            el.lessThan(BANDS[1].el), TSL.float(0.0),
+            TSL.select(
+              el.lessThan(BANDS[2].el), TSL.float(1.0),
+              TSL.select(el.lessThan(BANDS[3].el), TSL.float(2.0), TSL.float(3.0)),
+            ),
+          );
+          const e0 = TSL.select(
+            b0.lessThan(0.5), TSL.float(BANDS[0].el),
+            TSL.select(b0.lessThan(1.5), TSL.float(BANDS[1].el), TSL.select(b0.lessThan(2.5), TSL.float(BANDS[2].el), TSL.float(BANDS[3].el))),
+          );
+          const e1 = TSL.select(
+            b0.lessThan(0.5), TSL.float(BANDS[1].el),
+            TSL.select(b0.lessThan(1.5), TSL.float(BANDS[2].el), TSL.select(b0.lessThan(2.5), TSL.float(BANDS[3].el), TSL.float(BANDS[4].el))),
+          );
+          const ebRaw = el.sub(e0).div(e1.sub(e0));
+          const eb = TSL.select(b0.greaterThan(2.5), TSL.smoothstep(0.15, 0.72, ebRaw), TSL.smoothstep(0.3, 0.7, ebRaw));
+          const elR = el.mul(DEG2RAD);
+          const cosEl = TSL.cos(elR), sinEl = TSL.sin(elR);
+          // Looking steeply down, keep thinned multi-crown cards isotropic (same area, no spinning strips)
+          // and include `girth` in the projected horizontal radius of halfH so crowns stay round rather than oval.
+          const topMix = TSL.smoothstep(55.0, 82.0, el);
+          const spreadH = TSL.mix(TSL.float(1.0), TSL.sqrt(sz.y), topMix);
+          const nCards = sz.y.div(spreadH.mul(spreadH));
+          const spreadW = sz.y.div(spreadH);
+          const half0 = TSL.vec2(vVar.x, vVar.y.mul(cosEl).mul(FIT).add(vVar.x.mul(sinEl)));
+          const halfW = vVar.x.mul(girth).mul(s).mul(spreadW);
+          const halfH = vVar.y.mul(cosEl).mul(FIT).add(vVar.x.mul(girth).mul(sinEl).mul(spreadH)).mul(s);
+          const pix = dist.mul(ENV.uPixAngle);
+          const mw = TSL.max(1.0, pix.mul(1.4).div(halfW));
+          const mh = TSL.max(1.0, pix.mul(1.4).div(halfH));
+          const corner = TSL.positionLocal.xy;
+          const gn = TSL.normalize(TSL.vec3(aC.x.mul(-2.0), 1.0, aC.y.mul(-2.0)));
+          const negV = v.negate();
+          const back = negV.sub(gn.mul(TSL.dot(negV, gn)));
+          const lean = TSL.float(CELL).mul(
+            TSL.inverseSqrt(TSL.max(keep.mul(uni.uLod.x), 1.0e-4)).sub(TSL.inverseSqrt(TSL.max(uni.uLod.x, 1.0e-4)))
+          ).mul(TSL.float(1.0).sub(TSL.mod(flags, 2.0)));
+          const wp = C
+            .add(right.mul(corner.x.mul(halfW).mul(mw)))
+            .add(up.mul(corner.y.mul(halfH).mul(mh)))
+            .add(back.mul(lean.mul(corner.y.mul(0.5).add(0.5))));
+          const lod = TSL.clamp(TSL.log2(uni.uAtlas.z.mul(pix).div(halfH.mul(2.0))), 0.0, uni.uAtlas.w);
+          // Per-band UV counter-rotation weights (ellipsoid least-squares for (rc, hc)) and frame aspect ratios.
+          const rotFade = TSL.float(1.0).sub(TSL.smoothstep(3.0, 4.5, lod));
+          const rc2 = vVar.x.mul(vVar.x), hc2 = vVar.y.mul(vVar.y);
+          const e0R = e0.mul(DEG2RAD), c0 = TSL.cos(e0R), s0 = TSL.sin(e0R);
+          const r20 = rc2.mul(s0).mul(s0);
+          const w0 = r20.div(r20.add(hc2.mul(c0).mul(c0))).mul(rotFade);
+          const asp0 = vVar.y.mul(c0).mul(FIT).add(vVar.x.mul(s0)).div(vVar.x);
+          const e1R = e1.mul(DEG2RAD), c1 = TSL.cos(e1R), s1 = TSL.sin(e1R);
+          const r21 = rc2.mul(s1).mul(s1);
+          const w1Band = r21.div(r21.add(hc2.mul(c1).mul(c1))).mul(rotFade);
+          const asp1Band = vVar.y.mul(c1).mul(FIT).add(vVar.x.mul(s1)).div(vVar.x);
+          const crownW = halfW.div(nCards);
+          const aspTop = halfH.div(TSL.max(crownW, 1.0e-4)).div(TSL.max(sinEl, 0.1));
+          const isTopBand = b0.greaterThan(2.5);
+          const w1 = TSL.select(isTopBand, TSL.float(1.0), w1Band);
+          const asp1 = TSL.select(isTopBand, aspTop, asp1Band);
+          const leafBare = h.treeLeaf(vi, TSL.mix(aB.w.div(255.0), 0.5, TSL.smoothstep(3.5, 5.5, lod)), pic, d, C).toVar();
+          h.assignTreeLight(varyings, C, leafBare.rgb, leafBare.a, yaw, dense, fade.div(mw.mul(mh)), lod, h.treeHash(aA.w, TSL.float(0.3247179)));
+          vUv.assign(corner.mul(0.5).add(0.5));
+          vDf.assign(TSL.vec4(cosEl, sinEl, azRad, eb));
+          vFrame.assign(TSL.vec4(b0, TSL.float(0.0), TSL.float(vi), nCards));
+          vRotP.assign(TSL.vec4(w0, asp0, w1, asp1));
+          vDim.assign(TSL.vec4(half0.y, vVar.z, vVar.y, show));
+          outClip.assign(TSL.cameraProjectionMatrix.mul(TSL.cameraViewMatrix).mul(TSL.vec4(wp, 1.0)));
+        });
+      });
+    });
+    return outClip;
+  })();
+
+  mat.fragmentNode = TSL.Fn(() => {
+    if (far) {
+      TSL.If(vUv.x.greaterThan(1.0).or(vUv.y.greaterThan(1.0)), () => { TSL.Discard(); });
+    } else {
+      TSL.If(vDim.w.lessThan(1.0).and(h.dissolve().greaterThanEqual(vDim.w)), () => { TSL.Discard(); });
+    }
+    const lod = vRot.w, n = vFrame.w;
+    const X = vUv.x.sub(0.5).mul(n);
+    const k = TSL.floor(X.add(0.5));
+    const fu = X.sub(k).add(0.5);
+    const fv = vUv.y.toVar();
+    const aTurn = TSL.float(0.0).toVar();
+    const side = TSL.float(1.0).toVar();
+    const rot = vRot.xy.toVar();
+    TSL.If(TSL.abs(k).greaterThan(0.5), () => {
+      const hk = TSL.fract(TSL.sin(k.add(vWood.w.mul(37.0)).mul(91.3458)).mul(47453.5453));
+      fv.assign(vUv.y.div(hk.mul(0.3).add(0.7)));
+      TSL.If(fv.greaterThan(1.0), () => { TSL.Discard(); });
+      const a = TSL.floor(hk.mul(6.99).add(1.0)).mul(6.2831853 / 8.0);
+      aTurn.assign(a);
+      const ca = TSL.cos(a), sa = TSL.sin(a);
+      rot.assign(TSL.vec2(rot.x.mul(ca).sub(rot.y.mul(sa)), rot.y.mul(ca).add(rot.x.mul(sa))));
+      side.assign(TSL.smoothstep(0.0, 0.3, n.mul(0.5).sub(TSL.abs(X))));
+    });
+    const inset = TSL.vec2(TSL.exp2(lod).mul(0.5).div(uni.uAtlas.z));
+    const pq = TSL.vec2(fu, fv).mul(2.0).sub(1.0);
+    const azEff = vDf.z.add(aTurn);
+    const eb = vDf.w, b0 = vFrame.x, mdl = vFrame.z;
+    const isTop = b0.greaterThan(2.5);
+
+    const f00 = TSL.vec2(0.0).toVar(), f01 = TSL.vec2(0.0).toVar();
+    const m00 = TSL.float(0.0).toVar(), m01 = TSL.float(0.0).toVar(), ab0 = TSL.float(0.0).toVar();
+    const f10 = TSL.vec2(0.0).toVar(), f11 = TSL.vec2(0.0).toVar();
+    const m10 = TSL.float(0.0).toVar(), m11 = TSL.float(0.0).toVar(), ab1 = TSL.float(0.0).toVar();
+    const hashUv = TSL.vec2(fu, fv).toVar();
+
+    const calcRotUv = (phi, asp, top) => {
+      const c = TSL.cos(phi), s = TSL.sin(phi);
+      const qy = pq.y.mul(asp);
+      const rx = c.mul(pq.x).sub(s.mul(qy));
+      const ry = s.mul(pq.x).add(c.mul(qy));
+      const rb = TSL.vec2(rx, top ? ry : ry.div(asp));
+      const valid = top
+        ? TSL.dot(rb, rb).lessThanEqual(1.0)
+        : TSL.max(TSL.abs(rb.x), TSL.abs(rb.y)).lessThanEqual(1.0);
+      const uv = TSL.clamp(rb.mul(0.5).add(0.5), inset, TSL.vec2(1.0).sub(inset));
+      return { uv, m: TSL.select(valid, TSL.float(1.0), TSL.float(0.0)) };
+    };
+
+    TSL.If(eb.lessThan(0.99), () => {
+      const n0 = TSL.select(isTop, TSL.float(BANDS[3].n), TSL.float(8.0));
+      const off0 = b0.mul(8.0);
+      const az0 = TSL.fract(azEff.div(6.2831853)).mul(n0);
+      const a0 = TSL.floor(az0), frac0 = az0.sub(a0);
+      const step0 = TSL.float(6.2831853).div(n0);
+      ab0.assign(TSL.smoothstep(0.15, 0.85, frac0));
+      TSL.If(ab0.lessThan(0.99), () => {
+        const r = calcRotUv(frac0.mul(step0).mul(vRotP.x), vRotP.y, false);
+        f00.assign(TSL.vec2(off0.add(a0), mdl).add(r.uv).mul(uni.uAtlas.xy));
+        m00.assign(r.m);
+        hashUv.assign(r.uv);
+      });
+      TSL.If(ab0.greaterThan(0.01), () => {
+        const a1 = TSL.mod(a0.add(1.0), n0);
+        const r = calcRotUv(frac0.sub(1.0).mul(step0).mul(vRotP.x), vRotP.y, false);
+        f01.assign(TSL.vec2(off0.add(a1), mdl).add(r.uv).mul(uni.uAtlas.xy));
+        m01.assign(r.m);
+        TSL.If(ab0.greaterThan(0.5), () => { hashUv.assign(r.uv); });
+      });
+    });
+
+    TSL.If(eb.greaterThan(0.01), () => {
+      TSL.If(isTop, () => {
+        const r = calcRotUv(azEff, vRotP.w, true);
+        f10.assign(TSL.vec2(TSL.float(BANDS[4].off), mdl).add(r.uv).mul(uni.uAtlas.xy));
+        m10.assign(r.m);
+        ab1.assign(0.0);
+        TSL.If(eb.greaterThan(0.5), () => { hashUv.assign(r.uv); });
+      }).Else(() => {
+        const n1 = TSL.select(b0.greaterThan(1.5), TSL.float(BANDS[3].n), TSL.float(8.0));
+        const off1 = b0.add(1.0).mul(8.0);
+        const az1 = TSL.fract(azEff.div(6.2831853)).mul(n1);
+        const a0 = TSL.floor(az1), frac1 = az1.sub(a0);
+        const step1 = TSL.float(6.2831853).div(n1);
+        ab1.assign(TSL.smoothstep(0.15, 0.85, frac1));
+        TSL.If(ab1.lessThan(0.99), () => {
+          const r = calcRotUv(frac1.mul(step1).mul(vRotP.z), vRotP.w, false);
+          f10.assign(TSL.vec2(off1.add(a0), mdl).add(r.uv).mul(uni.uAtlas.xy));
+          m10.assign(r.m);
+          TSL.If(eb.greaterThan(0.5), () => { hashUv.assign(r.uv); });
+        });
+        TSL.If(ab1.greaterThan(0.01), () => {
+          const a1 = TSL.mod(a0.add(1.0), n1);
+          const r = calcRotUv(frac1.sub(1.0).mul(step1).mul(vRotP.z), vRotP.w, false);
+          f11.assign(TSL.vec2(off1.add(a1), mdl).add(r.uv).mul(uni.uAtlas.xy));
+          m11.assign(r.m);
+          TSL.If(eb.greaterThan(0.5).and(ab1.greaterThan(0.5)), () => { hashUv.assign(r.uv); });
+        });
+      });
+    });
+
+    const sampleBands = (tex) => {
+      const lo = TSL.vec4(0.0).toVar();
+      TSL.If(eb.lessThan(0.99), () => {
+        TSL.If(ab0.lessThan(0.99).and(m00.greaterThan(0.5)), () => { lo.assign(sampleAtlas(tex, f00, lod)); });
+        TSL.If(ab0.greaterThan(0.01), () => {
+          const s1 = TSL.vec4(0.0).toVar();
+          TSL.If(m01.greaterThan(0.5), () => { s1.assign(sampleAtlas(tex, f01, lod)); });
+          lo.assign(TSL.select(ab0.greaterThan(0.99), s1, TSL.mix(lo, s1, ab0)));
+        });
+      });
+      const hi = TSL.vec4(0.0).toVar();
+      TSL.If(eb.greaterThan(0.01), () => {
+        TSL.If(ab1.lessThan(0.99).and(m10.greaterThan(0.5)), () => { hi.assign(sampleAtlas(tex, f10, lod)); });
+        TSL.If(ab1.greaterThan(0.01), () => {
+          const s1 = TSL.vec4(0.0).toVar();
+          TSL.If(m11.greaterThan(0.5), () => { s1.assign(sampleAtlas(tex, f11, lod)); });
+          hi.assign(TSL.select(ab1.greaterThan(0.99), s1, TSL.mix(hi, s1, ab1)));
+        });
+      });
+      return TSL.select(eb.lessThanEqual(0.01), lo, TSL.select(eb.greaterThanEqual(0.99), hi, TSL.mix(lo, hi, eb)));
+    };
+
+    const A = sampleBands(uni.tTreeA);
+    const cov = A.a;
+    const crisp = TSL.clamp(cov.mul(TSL.min(lod, 4.0).mul(0.3).add(1.0)).sub(0.5).div(TSL.clamp(TSL.fwidth(cov), 0.04, 0.5)).add(0.5), 0.0, 1.0);
+    const alpha = TSL.mix(crisp, TSL.clamp(cov.mul(1.7), 0.0, 1.0), TSL.smoothstep(3.0, 5.0, lod)).mul(side).mul(vRot.z).toVar();
+    TSL.If(alpha.lessThan(far ? 0.02 : uni.uCut), () => { TSL.Discard(); });
+    const B = sampleBands(uni.tTreeB);
+    const q = TSL.float(1.0).div(TSL.max(A.a, 0.004));
+    const N = TSL.normalize(B.rgb.mul(q).mul(2.0).sub(1.0).add(TSL.vec3(0.0, 0.0, 1.0e-4)));
+    const y = vDim.z.add(vDf.x.mul(pq.y.mul(vDim.x))).add(vDf.y.mul(B.a.mul(q).mul(2.0).sub(1.0).mul(vDim.y)));
+    const hRel = TSL.mix(TSL.clamp(y.div(vDim.z.mul(2.0)), 0.0, 1.0), 0.7, TSL.smoothstep(4.5, 6.5, lod));
+    const leafPart = TSL.float(1.0).sub(TSL.clamp(A.g.mul(q), 0.0, 1.0));
+    TSL.If(vWood.z.greaterThan(0.01).and(leafPart.greaterThan(0.5)), () => {
+      TSL.If(lod.lessThan(3.0).and(h.leafHash(TSL.floor(hashUv.mul(44.0)).add(vWood.w.mul(17.0))).lessThan(vWood.z.mul(0.82))), () => { TSL.Discard(); });
+      alpha.mulAssign(TSL.float(1.0).sub(vWood.z.mul(0.6).mul(TSL.smoothstep(2.0, 4.0, lod))));
+    });
+    const col = h.treeShade(varyings, A.r.mul(q).mul(1.6), TSL.clamp(A.g.mul(q), 0.0, 1.0), A.b.mul(q), N, hRel, TSL.int(mdl.add(0.5)), rot);
+    return TSL.vec4(col, alpha);
+  })();
+  return mat;
 }
-// The picture a tree is judged by. The finest level only reaches a few kilometers from the camera, and a tree
-// must not change its mind when the edge of that level passes over it: the level follows the tree's distance,
-// blended from one to the next, so the judgment drifts instead of jumping.
-vec4 treePicture(vec2 xz, float d) {
-  float lv = clamp(log2(max(d, 1.0) / 3000.0), 0.0, 3.0), l0 = floor(lv), f = lv - l0;
-  vec4 a = imagery(xz, l0);
-  if (f > 0.01 && a.a > 0.5) { vec4 b = imagery(xz, l0 + 1.0); if (b.a > 0.5) a = mix(a, b, f); }
-  return a;
+
+/** Real 3D instanced meshes for the nearest trees (trunks, limbs, foliage clusters). */
+function makeNearMaterial(uni, h, opts) {
+  const vP = TSL.varying(TSL.vec3(0.0), 'vTreeNearP');
+  const vN = TSL.varying(TSL.vec3(0.0, 1.0, 0.0), 'vTreeNearN');
+  const vVtx = TSL.varying(TSL.vec3(0.0), 'vTreeNearVtx');
+  const vUv = TSL.varying(TSL.vec2(0.0), 'vTreeNearUv');
+  const vMeta = TSL.varying(TSL.vec3(0.0), 'vTreeNearMeta').setInterpolation('flat');   // x: hc, y: show (card dissolve), z: float(vi)
+  const vLeaf = TSL.varying(TSL.vec4(0.0), 'vTreeNearLeaf').setInterpolation('flat');
+  const vTr = TSL.varying(TSL.vec4(0.0), 'vTreeNearTr').setInterpolation('flat');
+  const vIn = TSL.varying(TSL.vec4(0.0), 'vTreeNearIn').setInterpolation('flat');
+  const vView = TSL.varying(TSL.vec4(0.0), 'vTreeNearView').setInterpolation('flat');
+  const vRot = TSL.varying(TSL.vec4(0.0), 'vTreeNearRot').setInterpolation('flat');
+  const vWood = TSL.varying(TSL.vec3(0.0), 'vTreeNearWood').setInterpolation('flat');
+  const varyings = { vLeaf, vTr, vIn, vView, vRot, vWood };
+
+  const mat = tslMaterial(opts);
+  mat.vertexNode = TSL.Fn(() => {
+    const outClip = TSL.vec4(2.0, 2.0, 2.0, 1.0).toVar();
+    const iA = TSL.attribute('iA', 'vec4');
+    const iB = TSL.attribute('iB', 'vec4');
+    const iC = TSL.attribute('iC', 'vec4');
+    const aVtx = TSL.attribute('aVtx', 'vec3');
+    const base = TSL.modelWorldMatrix.mul(TSL.vec4(iA.xyz, 1.0)).xyz;
+    const d = TSL.distance(TSL.cameraPosition, base);
+    const card = TSL.select(
+      uni.uNear.y.greaterThan(0.0),
+      TSL.smoothstep(uni.uNear.x, uni.uNear.y, d.add(h.treeHash(iA.w, TSL.float(0.7548777)).sub(0.5).mul(24.0))),
+      TSL.float(1.0),
+    );
+    TSL.If(card.lessThan(1.0), () => {
+      const keep = h.treeKeep(d);
+      const grow = h.treeGrow(iA.w, keep).toVar();
+      TSL.If(grow.greaterThan(0.0), () => {
+        const flags = TSL.floor(iB.x.div(16.0));
+        const { kept, pic, dense } = h.evalTreeKept(base, d, iA.w, flags, iC);
+        grow.mulAssign(kept);
+        TSL.If(grow.greaterThan(0.0), () => {
+          const vi = h.treeModel(iB.x, base, dense, flags);
+          const drawn = TSL.floor(iB.y.div(256.0));
+          TSL.If(vi.equal(TSL.int(drawn.add(0.5))), () => {
+            const vVar = uni.uVar.element(vi);
+            const s = iB.z.mul(1.7 / 255.0).add(0.3).mul(TSL.sqrt(grow)).mul(h.treeSize(keep, TSL.mod(flags, 2.0)).x);
+            const girth = iC.z.mul(0.22).add(1.0);
+            const yaw = iB.y.sub(drawn.mul(256.0)).mul(6.2831853 / 256.0);
+            const cy = TSL.cos(yaw), sy = TSL.sin(yaw);
+            const pt = TSL.positionLocal.mul(TSL.vec3(girth, 1.0, girth)).mul(s);
+            const wp = base.add(TSL.vec3(cy.mul(pt.x).add(sy.mul(pt.z)), pt.y, sy.negate().mul(pt.x).add(cy.mul(pt.z))));
+            const C = base.add(TSL.vec3(0.0, vVar.y.mul(s), 0.0));
+            const leafBare = h.treeLeaf(vi, iB.w.div(255.0), pic, d, C).toVar();
+            h.assignTreeLight(varyings, C, leafBare.rgb, leafBare.a, yaw, dense, TSL.float(1.0), TSL.float(0.0));
+            vP.assign(TSL.positionLocal);
+            vN.assign(TSL.normalLocal);
+            vVtx.assign(aVtx);
+            vUv.assign(TSL.uv());
+            vMeta.assign(TSL.vec3(vVar.y, card, TSL.float(vi)));
+            outClip.assign(TSL.cameraProjectionMatrix.mul(TSL.cameraViewMatrix).mul(TSL.vec4(wp, 1.0)));
+          });
+        });
+      });
+    });
+    return outClip;
+  })();
+
+  mat.fragmentNode = TSL.Fn(() => {
+    // Sample leaf texture & fwidth in uniform control flow before conditional dissolves.
+    const t = uni.tLeaf.sample(vUv);
+    const bark = vVtx.z;
+    const cov = TSL.max(t.a, bark);
+    const fwCov = TSL.clamp(TSL.fwidth(cov), 0.02, 0.5);
+    TSL.If(vMeta.y.greaterThan(0.0).and(h.dissolve().lessThan(vMeta.y)), () => { TSL.Discard(); });
+    const alpha = TSL.clamp(cov.sub(0.5).div(fwCov).add(0.5), 0.0, 1.0);
+    TSL.If(alpha.lessThan(uni.uCut), () => { TSL.Discard(); });
+    const k = TSL.float(1.0).div(TSL.max(t.a, 0.004));
+    TSL.If(
+      vWood.z.greaterThan(0.01).and(bark.lessThan(0.5))
+        .and(h.leafHash(TSL.floor(vP.xz.mul(3.0).add(vP.y.mul(2.7))).add(TSL.vec2(vMeta.x))).lessThan(vWood.z.mul(0.85))),
+      () => { TSL.Discard(); },
+    );
+    const col = h.treeShade(
+      varyings,
+      TSL.mix(t.r.mul(k), 0.77, bark).mul(vVtx.y).mul(1.28),
+      TSL.max(bark, TSL.clamp(t.g.mul(k), 0.0, 1.0)),
+      vVtx.x,
+      TSL.normalize(vN),
+      TSL.clamp(vP.y.div(vMeta.x.mul(2.0)), 0.0, 1.0),
+      TSL.int(vMeta.z.add(0.5)),
+      vRot.xy,
+    );
+    return TSL.vec4(col, alpha);
+  })();
+  return mat;
 }
 
-${BUILDING_COVER_GLSL}
-// Does a tree stand here? 0 no, 1 yes, between the two it is drawn part-grown, so a tree whose picture changes
-// under it (a finer level arriving) swells or shrinks instead of appearing. Where the picture has loaded it decides:
-// dark green ground is woodland, and ground darker than its surroundings is a shelter belt or a clump.
-// ground: the tree's slope and rule density (aC). pic: the picture's color (r < 0 where there is none);
-// dense: 0 a lone tree .. 1 inside closed forest.
-float treeKept(vec3 base, float d, float rank, float flags, vec4 ground, out vec3 pic, out float dense) {
-  if (buildingCover(base.xz) > 0.5) { pic = vec3(-1.0); dense = 0.0; return 0.0; }       // a building stands here (world/cities.js)
-  if (waterCover(base.xz) > 0.5) { pic = vec3(-1.0); dense = 0.0; return 0.0; }          // or the map has water here
-  float ruleDense = ground.w;
-  float solitary = mod(flags, 2.0), rule = mod(floor(flags * 0.5), 2.0);
-  // What the map says grows here (world/landcover.js: ESA WorldCover, and OpenStreetMap's woods and farmland): x woods,
-  // y open country. From space a summer's corn or soybeans are as dark a green as a forest, so where the map says
-  // field, pasture or prairie the picture's color grows no woods; only a line of trees darker than the field round it
-  // (a shelter belt, the grove round a farmstead) still stands there, and the odd lone tree. Its woods are woods
-  // even where their picture is lighter than the plains' rule below would take.
-  vec2 lc = landCover(base.xz);
-  float open = lc.y * (1.0 - lc.x);
-  vec4 im = treePicture(base.xz, d);
-  if (im.a > 0.5) {
-    const vec3 W = vec3(0.3, 0.55, 0.15);
-    float lum = dot(im.rgb, W), shadowed;
-    float green = step(im.r, im.g * 1.1) * step(im.b, im.g * 1.15);
-    float woods = woodsIn(im.rgb, ruleDense, 1.0 - smoothstep(0.12, 0.3, length(ground.xy) * 2.0), shadowed);
-    // In prairie and plowed country a dark green field is a crop far more often than a wood: on level ground
-    // there (the regional map says how wooded the lowlands are) only the darkest of the picture is taken for trees.
-    // Shelter belts and clumps (below) and whatever the rules plant are not touched by this.
-    float moist = texture2D(tRegion, base.xz / (2.0 * uWxHalf) + 0.5).g;
-    // (Nothing is plowed in the mountains: from about 1,500 m under the tree line up, the picture is trusted as it was.)
-    float tlHere = treeLine(base.xz);
-    float crop = (1.0 - smoothstep(0.44, 0.62, moist)) * (1.0 - smoothstep(0.05, 0.12, length(ground.xy) * 2.0)) * (1.0 - smoothstep(tlHere - 1560.0, tlHere - 1160.0, base.y));
-    woods *= mix(1.0, smoothstep(0.026, 0.014, lum), crop * (1.0 - lc.x));
-    woods = max(woods * (1.0 - open), lc.x * green * smoothstep(0.085, 0.055, lum) * 0.9);
-    float lumW = dot(imagery(base.xz, 3.0).rgb, W);
-    // (in open country a belt must stand out more from its field: crops differ from one another by a little)
-    float line = smoothstep(0.1 + 0.12 * open, 0.35 + 0.12 * open, 1.0 - lum / max(lumW, 0.004)) * smoothstep(0.085, 0.045, lum) * green;
-    woods = max(woods, line);
-    dense = woods * smoothstep(0.075, 0.035, lumW);
-    pic = shadowed > 0.5 ? vec3(-1.0) : im.rgb;                   // a tree takes no color from a shadow
-    float pasture = step(im.r, im.g * 1.05) * step(im.b, im.g) * smoothstep(0.03, 0.05, lum) * smoothstep(0.2, 0.12, lum);
-    // Thinning with distance takes the head of the list by rank. Whether the picture grows a tree here is drawn
-    // on a second number of the tree's own, so that open woodland thins in step with closed forest instead of
-    // filling up with distance.
-    return max(smoothstep(0.0, 0.03, woods * 0.92 - treeHash(rank, 0.4142135)), smoothstep(0.3, 0.7, solitary * pasture));
-  }
-  // (no picture: the rules' trees, fewer where the map says open, more where it says woods)
-  pic = vec3(-1.0); dense = max(ruleDense * (1.0 - open), lc.x) * (1.0 - solitary);
-  return max(rule * (1.0 - 0.8 * open * (1.0 - solitary)), lc.x * step(treeHash(rank, 0.4142135), 0.85));
+/** Top-down cascaded tree shade rasterizer. Writes clipY = -(G.z - centerZ)/half so -Z lands at top (v=0) matching treeShadeTSL (v=0.5+q.y). */
+function makeShadeMaterial(uni, h) {
+  const vUv = TSL.varying(TSL.vec2(0.0), 'vTreeShUv');
+  const vFrame = TSL.varying(TSL.vec4(0.0), 'vTreeShFrame').setInterpolation('flat');
+  const uPatchP = makePatchP();
+
+  const mat = tslMaterial({
+    depthTest: false, depthWrite: false, side: THREE.DoubleSide,
+    blending: THREE.CustomBlending,
+    blendEquation: THREE.MaxEquation, blendEquationAlpha: THREE.MaxEquation,
+    blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor,
+    blendSrcAlpha: THREE.OneFactor, blendDstAlpha: THREE.OneFactor,
+  });
+  mat.vertexNode = TSL.Fn(() => {
+    const outClip = TSL.vec4(2.0, 2.0, 2.0, 1.0).toVar();
+    const aA = TSL.attribute('aA', 'vec4');
+    const aB = TSL.attribute('aB', 'vec4');
+    const aC = TSL.attribute('aC', 'vec4');
+    const base = TSL.modelWorldMatrix.mul(TSL.vec4(aA.xyz, 1.0)).xyz;
+    const inMap = TSL.max(TSL.abs(base.x.sub(uni.uShadeM.x)), TSL.abs(base.z.sub(uni.uShadeM.y))).mul(uni.uShadeM.z)
+      .lessThanEqual(uni.uShadeM.z.mul(SHADE_REACH).add(1.0));
+    TSL.If(inMap, () => {
+      const d = TSL.distance(uni.uShadeEye, base);
+      const keep = h.treeKeep(d);
+      const grow = h.treeGrow(aA.w, keep).toVar();
+      TSL.If(grow.greaterThan(0.0).and(d.lessThan(uni.uNear.z)), () => {
+        const flags = TSL.floor(aB.x.div(16.0));
+        const { kept, dense } = h.evalTreeKept(base, d, aA.w, flags, aC);
+        grow.mulAssign(kept);
+        TSL.If(grow.greaterThan(0.0), () => {
+          const n = TSL.normalize(TSL.vec3(aC.x.mul(-2.0), 1.0, aC.y.mul(-2.0)));
+          const L = uni.uShadeL.xyz;
+          const facing = TSL.dot(L, n);
+          const lit = TSL.mix(1.0, TSL.smoothstep(0.06, 0.22, facing), uni.uShadeL.w);
+          TSL.If(lit.greaterThan(0.0), () => {
+            const vi = h.treeModel(aB.x, base, dense, flags);
+            const vVar = uni.uVar.element(vi);
+            const sz = h.treeSize(keep, TSL.mod(flags, 2.0));
+            const s = aB.z.mul(1.7 / 255.0).add(0.3).mul(TSL.sqrt(grow)).mul(sz.x);
+            const girth0 = aC.z.mul(0.22).add(1.0);
+            const girth = girth0.mul(sz.y);
+            const yaw = aB.y.mul(6.2831853 / 256.0);
+            const cy = TSL.cos(yaw), sy = TSL.sin(yaw);
+            const lt = TSL.vec3(cy.mul(L.x).sub(sy.mul(L.z)), L.y, sy.mul(L.x).add(cy.mul(L.z)));
+            const el = TSL.asin(TSL.clamp(lt.y, 0.0, 1.0)).mul(RAD2DEG);
+            const isTopSh = el.greaterThanEqual(82.0);
+            const bandOff = TSL.select(
+              el.lessThan(17.0), TSL.float(BANDS[0].off),
+              TSL.select(
+                el.lessThan(40.0), TSL.float(BANDS[1].off),
+                TSL.select(
+                  el.lessThan(63.0), TSL.float(BANDS[2].off),
+                  TSL.select(isTopSh, TSL.float(BANDS[4].off), TSL.float(BANDS[3].off)),
+                ),
+              ),
+            );
+            const bandN = TSL.select(isTopSh, TSL.float(1.0), TSL.select(el.greaterThanEqual(63.0), TSL.float(BANDS[3].n), TSL.float(8.0)));
+            const a0 = TSL.select(
+              isTopSh,
+              TSL.float(0.0),
+              TSL.mod(TSL.floor(TSL.fract(TSL.atan(lt.x, lt.z.add(1.0e-6)).div(6.2831853)).mul(bandN).add(0.5)), bandN),
+            );
+            const elS = TSL.asin(TSL.clamp(L.y, -1.0, 1.0));
+            const halfW = vVar.x.mul(girth).mul(s);
+            const halfH = vVar.y.mul(TSL.cos(elS)).mul(FIT).add(vVar.x.mul(girth0).mul(TSL.sin(elS))).mul(s);
+            const mw = TSL.max(1.0, uni.uShadeM.w.mul(1.25).div(halfW));
+            const mh = TSL.max(1.0, uni.uShadeM.w.mul(1.25).div(halfH));
+            const corner = TSL.positionLocal.xy;
+            const C = base.add(TSL.vec3(0.0, vVar.y.mul(s), 0.0));
+            const treeRight = TSL.vec3(cy, 0.0, sy.negate());
+            const topRight = TSL.normalize(treeRight.sub(L.mul(TSL.dot(treeRight, L))));
+            const right = TSL.select(
+              isTopSh,
+              topRight,
+              TSL.normalize(TSL.vec3(L.z, 0.0, L.x.negate()).add(TSL.vec3(1.0e-7, 0.0, 0.0))),
+            );
+            const up = TSL.cross(L, right);
+            const P = C.add(right.mul(corner.x.mul(halfW).mul(mw))).add(up.mul(corner.y.mul(halfH).mul(mh)));
+            const G = P.sub(L.mul(TSL.dot(P.sub(base), n).div(TSL.max(facing, 0.1))));
+            const k = grow.mul(lit)
+              .mul(TSL.float(1.0).sub(TSL.smoothstep(uni.uNear.z.mul(0.7), uni.uNear.z, d)))
+              .mul(TSL.clamp(uni.uNow.sub(uPatchP.x).div(FADE_IN), 0.0, 1.0))
+              .div(mw.mul(mh));
+            vUv.assign(corner.mul(0.5).add(0.5));
+            vFrame.assign(TSL.vec4(
+              bandOff.add(a0),
+              TSL.float(vi),
+              TSL.clamp(TSL.log2(uni.uAtlas.z.mul(uni.uShadeM.w).div(TSL.min(halfW, halfH).mul(2.0))).add(0.5), 0.0, uni.uAtlas.w),
+              k,
+            ));
+            // -Z maps to clipY = +1 (top of RT, v = 0 in TSL unified RenderTarget UV), matching treeShadeTSL (v = 0.5 + q.y).
+            outClip.assign(TSL.vec4(G.x.sub(uni.uShadeM.x).mul(uni.uShadeM.z), G.z.sub(uni.uShadeM.y).mul(uni.uShadeM.z).negate(), 0.0, 1.0));
+          });
+        });
+      });
+    });
+    return outClip;
+  })();
+
+  mat.fragmentNode = TSL.Fn(() => {
+    const dx = TSL.dFdx(vUv), dy = TSL.dFdy(vUv);
+    const lod = TSL.clamp(
+      TSL.max(vFrame.z, TSL.log2(TSL.max(TSL.max(TSL.dot(dx, dx), TSL.dot(dy, dy)), 1.0e-12)).mul(0.5).add(TSL.log2(uni.uAtlas.z)).add(0.5)),
+      0.0, uni.uAtlas.w,
+    );
+    const inset = TSL.vec2(TSL.exp2(lod).mul(0.5).div(uni.uAtlas.z));
+    const cuv = TSL.clamp(vUv, inset, TSL.vec2(1.0).sub(inset));
+    const cov = sampleAtlas(uni.tTreeA, vFrame.xy.add(cuv).mul(uni.uAtlas.xy), lod).a;
+    const rim = TSL.smoothstep(TSL.vec2(0.0), TSL.vec2(0.1), TSL.min(vUv, TSL.vec2(1.0).sub(vUv)));
+    const a = TSL.mix(TSL.smoothstep(0.05, 0.55, cov), TSL.min(cov.mul(1.3), 1.0), TSL.smoothstep(1.0, 3.0, lod));
+    return TSL.vec4(a.mul(vFrame.w).mul(rim.x).mul(rim.y), 0.0, 0.0, 1.0);
+  })();
+  return mat;
 }
-
-// Dark blocks of woodland in the dry West are stands of pine: whatever was proposed there is drawn as one.
-int treeModel(float code, vec3 base, float dense, float flags) {
-  int vi = int(mod(code, 16.0) + 0.5);
-  if (vi >= 12 && dense > 0.55) {
-    float wet = smoothstep(0.3, 0.4, texture2D(tRegion, base.xz / (2.0 * uWxHalf) + 0.5).g);
-    if (wet < 0.5) vi = mod(floor(flags * 0.25), 2.0) > 0.5 ? 9 : 7;
-  }
-  return vi;
-}
-
-// Out where the ground under the trees is no longer darkened for their shade (the terrain does that to the picture
-// as far as uGround says), the trees stop being darker than the picture's own forest: 0 close, 1 far.
-float treeFar(float d) { return smoothstep(uGround.x, uGround.y, d); }
-
-float gBare = 0.0;            // how far treeLeaf found the tree's leaves down (for treeLight)
-vec3 treeLeaf(int vi, float tintRnd, vec3 pic, float d, vec3 C) {
-  vec3 leaf = uLeaf[vi] * (0.78 + 0.44 * tintRnd);
-  if (pic.r >= 0.0) {
-    // Take the hue of the picture, but keep the brightness inside what foliage can be. Far away the trees
-    // follow the picture more closely: there they should give the forest relief, not a color of their own.
-    float lum = max(dot(pic, vec3(0.3, 0.55, 0.15)), 0.004), want = dot(leaf, vec3(0.3, 0.55, 0.15)), far = smoothstep(500.0, 2500.0, d);
-    float leafy = smoothstep(1.3, 1.05, pic.b / max(pic.g, 1e-4)) * smoothstep(1.3, 1.05, pic.r / max(pic.g, 1e-4));   // blue or brown ground lends no color
-    float lit = treeFar(d);
-    leaf = mix(leaf, pic / lum * clamp(lum * 3.4, want * mix(0.95, 0.9, far), want * mix(mix(1.55, 1.8, far), 3.2, lit)), mix(mix(uVar[vi].w, 0.85, far), 0.95, lit) * leafy);
-  }
-  // The season (seasonAt): the light green of new leaves; the fall color, each tree in its own time and one of its
-  // kind's two colors; then the leaves coming down, which leaves the twigs (treeShade's caller thins the crown).
-  vec4 se = seasonAt(C);
-  float dec = uFall[vi].a, own = fract(tintRnd * 7.13);
-  leaf = mix(leaf, leaf * vec3(1.12, 1.3, 0.72), se.z * dec);
-  vec3 fc = mix(uFall[vi].rgb, uFall2[vi], smoothstep(0.25, 0.85, tintRnd)) * (0.9 + 0.2 * own);   // (the kind's two colors and every shade between)
-  leaf = mix(leaf, fc, clamp(se.y * 1.5 - 0.5 * own, 0.0, 1.0) * dec);
-  gBare = clamp((1.0 - se.x) * 1.3 - 0.3 * fract(tintRnd * 5.31), 0.0, 1.0) * dec;
-  leaf = mix(leaf, vec3(0.10, 0.085, 0.07), 0.85 * gBare);
-  return leaf;
-}`;
-
-// Everything about one tree that the pixel shader needs, worked out once per tree.
-const TREE_LIGHT_VERT = /* glsl */`
-flat varying vec4 vLeaf, vTr, vIn, vView, vRot;
-flat varying vec3 vWood;
-void treeLight(vec3 C, vec3 leaf, float yaw, float dense, float fade, float lod) {
-  float hReg = regionHeight(C.xz);
-  // Neighbors shade this tree only if they stand between it and the sun: look that way in the picture.
-  float sunward = woodsAt(C.xz + normalize(uSunDir.xz + vec2(1e-4)) * 16.0, dense);
-  vWood = vec3(dense, sunward < 0.0 ? dense * 0.7 : dense * sunward, gBare);
-  float sh = terrainShadow(C, hReg) * (1.0 - 0.9 * cloudShadow(C));
-  // Snow on the crowns: the standing snow of the high country (its line climbs on a warm day, but cold air alone does
-  // not bring it down), and what the weather has laid (uSnow) on ground as cold as where that was measured
-  // (uGroundT; the terrain's rule: see the snow in world/chunks.js).
-  float snowline = snowLine(C.xz, 0.0);
-  float snowOn = max(smoothstep(-100.0, 250.0, C.y - snowline + min(uTAnom, 0.0) * 150.0), 0.85 * min(uSnow * 2.5, 1.0) * (1.0 - smoothstep(2.0, 7.0, 2.2 - (C.y - snowline) / 150.0 - max(uGroundT, 1.8))));
-  snowOn *= 1.0 - 0.6 * gBare;              // (a bare crown holds little of it)
-  vec3 T = atmosphereTransmittance(cameraPosition, C);
-  vec3 dir = normalize(C - cameraPosition);
-  float cy = cos(yaw), sy = sin(yaw);
-  vLeaf = vec4(leaf, sh);
-  vTr = vec4(T, 1.0 - 0.5 * skyOcclusion(C, hReg));
-  // (the haze in front of the tree is the haze in front of the ground it stands on: the same table, by direction and
-  // distance, so that toward a low sun the trees sink into the glare with the land instead of standing out dark)
-  vIn = vec4(atmosphereInscatter(dir, distance(cameraPosition, C)) * (1.0 - T), snowOn);
-  vView = vec4(-(cy * dir.x - sy * dir.z), -dir.y, -(sy * dir.x + cy * dir.z), treeFar(distance(cameraPosition, C)));
-  vRot = vec4(cy, sy, fade, lod);
-}`;
-
-// Pixel-stage lighting, the same for an impostor pixel and a mesh pixel. Works in the tree's own frame.
-// Trees are left out of the screen-space ambient occlusion (they tag their pixels, see COVER below): among
-// thousands of cards it was mostly noise, different every frame. What it did for the picture, darkening
-// the crowns from the top down and deepest where the forest is closed, is done here instead, where it holds still.
-const TREE_LIGHT_FRAG = /* glsl */`
-${SKY_SH_GLSL}
-uniform vec3 uSunDir, uSunCol, uAmbSky, uAmbGround;
-uniform vec3 uBark[NV];
-uniform vec4 uHand;
-flat varying vec4 vLeaf, vTr, vIn, vView, vRot;
-flat varying vec3 vWood;         // x: how closed the forest is here, y: how much of it stands toward the sun, z: how bare its crown is (gBare)
-float leafHash(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
-float ign(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
-// A different screen-door every frame, which the temporal filter turns into a smooth dissolve.
-float dissolve() { return ign(gl_FragCoord.xy + uHand.w * 5.588238); }
-// lum: brightness of the leaf or bark; open: how much of its surroundings the point sees; N: the middle of what it sees;
-// hRel: height in the tree, 0 foot .. 1 top; rot: cos and sin of the tree's turn about the vertical
-vec3 treeShade(float lum, float bark, float open, vec3 N, float hRel, int vi, vec2 rot) {
-  vec3 L = vec3(rot.x * uSunDir.x - rot.y * uSunDir.z, uSunDir.y, rot.y * uSunDir.x + rot.x * uSunDir.z);
-  vec3 alb = mix(vLeaf.rgb, uBark[vi], bark) * lum;
-  alb = mix(alb, vec3(0.80, 0.84, 0.88), vIn.a * smoothstep(0.05, 0.7, N.y) * (0.92 - 0.55 * bark));     // snow lies on what faces up
-  // Sunlight reaches the point if the sun stands inside the cone of open directions round N (open 0.625 = a full hemisphere).
-  float d = dot(N, L);
-  float vis = smoothstep(-0.5, 0.25, d - (1.0 - 1.6 * open));
-  // In closed forest the neighbors shade the lower crown, more of it as the sun drops.
-  float line = clamp(1.0 - 1.45 * L.y, 0.0, 0.85);
-  float sun = vLeaf.a * mix(1.0, smoothstep(line - 0.3, line + 0.05, hRel), vWood.y);
-  vec3 light = uSunCol * (sun * vis * (0.62 + 0.38 * max(d, 0.0)));
-  // sunlight coming through thin foliage toward the eye
-  float back = clamp(-dot(vView.xyz, L), 0.0, 1.0);
-  light += uSunCol * vec3(0.85, 1.0, 0.3) * (sun * back * back * open * 0.6 * (1.0 - bark));
-  vec3 amb = skyIrradiance(vec3(rot.x * N.x + rot.y * N.z, N.y, rot.x * N.z - rot.y * N.x)) * (vTr.a * min(open * 1.6, 1.15) * mix(1.0, 0.6 + 0.4 * hRel, vWood.x));
-  // the occlusion the screen-space pass used to add (see above): deeper as the crowns close up with distance
-  float occ = mix(mix(OCC_LOW, OCC_HIGH, hRel) * mix(1.0, 0.82, smoothstep(0.0, 2.5, vRot.w)), 1.0, 0.85 * vView.w);
-  return alb * (light * mix(1.0, occ, 0.75) + amb * occ) * vTr.rgb + vIn.rgb;
-}`;
-
-// far: the far tiles' material. Their cards are single triangles (the tree is the square in the corner), blended
-// over the terrain already drawn; the fine patches' cards are quads cut out with alpha-to-coverage before it.
-const IMPOSTOR_VERT = (light, far) => /* glsl */`${HEAD}${far ? '#define FAR 1\n' : ''}
-attribute vec4 aA, aB, aC;      // aA: position in the patch, rank. aB: model and flags, yaw, size, tint. aC: ground slope x and z, girth (far: which patch), rule density
-attribute vec4 aP;              // one for the whole patch. x: when it was built (s)
-#ifdef FAR
-attribute vec4 aQ;              // one for the whole tile: when the fine patch over each quarter was built (s; far in the future if there is none)
-#endif
-uniform vec4 uAtlas;            // 1 / frames across, 1 / models, frame size (px), coarsest mip level that keeps the frames apart
-varying vec2 vUv;
-flat varying vec4 vDf, vFrame, vDim, vMix;
-${light}
-${TREE_VERT_FN}
-${TREE_LIGHT_VERT}
-void main() {
-  gl_Position = vec4(2.0, 2.0, 2.0, 1.0);                          // off screen unless a tree stands here
-  vec3 base = (modelMatrix * vec4(aA.xyz, 1.0)).xyz;
-  float d = distance(cameraPosition, base), keep = treeKeep(d), grow = treeGrow(aA.w, keep);
-  if (grow <= 0.0) return;
-  float dj = d + (treeHash(aA.w, 0.6180339) - 0.5) * uHand.z;
-  float born = clamp((uNow - aP.x) / ${FADE_IN.toFixed(2)}, 0.0, 1.0);
-  #ifdef FAR
-    // the fine patch has this tree out to the hand-over distance, once it has arrived
-    float blk = floor(aC.z * 127.0 + 0.5);
-    float fine = clamp((uNow - (blk < 0.5 ? aQ.x : blk < 1.5 ? aQ.y : blk < 2.5 ? aQ.z : aQ.w)) / ${FADE_IN.toFixed(2)}, 0.0, 1.0);
-    float fade = mix(1.0, smoothstep(uHand.x - uHand.y, uHand.x, dj), fine) * (1.0 - smoothstep(0.72 * uLod.w, uLod.w, d)) * born;
-    float show = 1.0, girth = 1.0;
-  #else
-    float fade = 1.0 - smoothstep(uHand.x - uHand.y, uHand.x, dj);
-    // the real mesh has it close in; trees swap at slightly different distances so no ring shows
-    float show = born * (uNear.y > 0.0 ? smoothstep(uNear.x, uNear.y, d + (treeHash(aA.w, 0.7548777) - 0.5) * 24.0) : 1.0);
-    float girth = 1.0 + aC.z * 0.22;
-  #endif
-  if (fade <= 0.0 || show <= 0.0) return;
-  float flags = floor(aB.x / 16.0), dense; vec3 pic;
-  grow *= treeKept(base, d, aA.w, flags, aC, pic, dense);
-  if (grow <= 0.0) return;
-  int vi = treeModel(aB.x, base, dense, flags);
-  vec4 var = uVar[vi];
-  vec2 sz = treeSize(keep, mod(flags, 2.0));
-  float s = (0.3 + aB.z * (1.7 / 255.0)) * sqrt(grow) * sz.x;
-  float yaw = aB.y * (6.2831853 / 256.0);
-  vec3 C = base + vec3(0.0, var.y * s, 0.0);
-  vec3 toCam = cameraPosition - C; float dist = length(toCam); vec3 v = toCam / dist;
-  // which baked views: the direction to the camera in the tree's own frame, between two heights and two compass points
-  float cy = cos(yaw), sy = sin(yaw);
-  vec3 vt = vec3(cy * v.x - sy * v.z, v.y, sy * v.x + cy * v.z);
-  float el = clamp(degrees(asin(clamp(vt.y, -1.0, 1.0))) + (treeHash(aA.w, 0.5698403) - 0.5) * 8.0, ${ELS[0]}.0, ${ELS[3]}.0);
-  float r0 = el < ${ELS[1]}.0 ? 0.0 : el < ${ELS[2]}.0 ? 1.0 : 2.0;
-  float e0 = r0 < 0.5 ? ${ELS[0]}.0 : r0 < 1.5 ? ${ELS[1]}.0 : ${ELS[2]}.0, e1 = r0 < 0.5 ? ${ELS[1]}.0 : r0 < 1.5 ? ${ELS[2]}.0 : ${ELS[3]}.0;
-  float eb = smoothstep(0.3, 0.7, (el - e0) / (e1 - e0)), elR = radians(el);
-  float az = fract(atan(vt.x, vt.z + 1.0e-6) / 6.2831853) * NA, a0 = floor(az), ab = smoothstep(0.3, 0.7, az - a0);
-  // The card is as tall as the tree looks from this height (the baked view is stretched that little to fit).
-  vec2 half0 = vec2(var.x, (var.y * cos(elR)) * ${FIT.toFixed(2)} + var.x * sin(elR));
-  float halfW = half0.x * girth * s * sz.y, halfH = half0.y * s;
-  // Never under a few pixels: a tree smaller than that keeps its size on screen and thins instead.
-  float pix = dist * uPixAngle, mw = max(1.0, 1.4 * pix / halfW), mh = max(1.0, 1.4 * pix / halfH);
-  vec2 corner = position.xy;
-  vec3 right = normalize(vec3(v.z, 0.0, -v.x)), up = cross(v, right);
-  // A card that stands for neighbors stands for the ground they covered too: its top leans back along the slope
-  // by the spacing of the trees still drawn. Seen across level ground that changes nothing; on a mountainside
-  // that faces the camera it is what keeps the thinned forest closed.
-  vec3 gn = normalize(vec3(-aC.x * 2.0, 1.0, -aC.y * 2.0)), back = -v - gn * dot(-v, gn);
-  float lean = ${CELL.toFixed(1)} * (inversesqrt(max(keep * uLod.x, 1.0e-4)) - inversesqrt(max(uLod.x, 1.0e-4))) * (1.0 - mod(flags, 2.0));
-  vec3 wp = C + right * (corner.x * halfW * mw) + up * (corner.y * halfH * mh) + back * (lean * (corner.y * 0.5 + 0.5));
-  float lod = clamp(log2(uAtlas.z * pix / (2.0 * halfH)), 0.0, uAtlas.w);
-  // a tree of a few pixels is one of a crowd: its own tint goes
-  treeLight(C, treeLeaf(vi, mix(aB.w / 255.0, 0.5, smoothstep(3.5, 5.5, lod)), pic, d, C), yaw, dense, fade / (mw * mh), lod);
-  vUv = corner * 0.5 + 0.5;
-  vDf = vec4(cos(elR), sin(elR), ab, eb);
-  vFrame = vec4(a0, r0, float(vi), sz.y);
-  vDim = vec4(half0.y, var.z, var.y, show);
-  vMix = vec4(treeHash(aA.w, 0.3247179), 0.0, 0.0, 0.0);
-  gl_Position = projectionMatrix * viewMatrix * vec4(wp, 1.0);
-}`;
-
-const IMPOSTOR_FRAG = (far) => /* glsl */`${HEAD}${far ? '#define FAR 1\n' : ''}
-uniform sampler2D tTreeA, tTreeB;
-uniform vec4 uAtlas;
-varying vec2 vUv;
-flat varying vec4 vDf, vFrame, vDim, vMix;
-${TREE_LIGHT_FRAG}
-void main() {
-  #ifdef FAR
-    if (vUv.x > 1.0 || vUv.y > 1.0) discard;
-  #else
-    if (vDim.w < 1.0 && dissolve() >= vDim.w) discard;                // the real mesh is drawn in the pixels left out
-  #endif
-  float lod = vRot.w, n = vFrame.w;
-  // Crowns side by side: the middle one is the tree itself, the others stand in for neighbors thinned away.
-  // Each is another view of the same model, a little shorter, lit as if it had been turned that way.
-  float X = (vUv.x - 0.5) * n, k = floor(X + 0.5), fu = X - k + 0.5, fv = vUv.y, turn = 0.0, side = 1.0;
-  vec2 rot = vRot.xy;
-  if (abs(k) > 0.5) {
-    float hk = fract(sin((k + vMix.x * 37.0) * 91.3458) * 47453.5453);
-    fv = vUv.y / (0.7 + 0.3 * hk);
-    if (fv > 1.0) discard;
-    turn = floor(1.0 + hk * (NA - 1.01));
-    float a = turn * (6.2831853 / NA), ca = cos(a), sa = sin(a);
-    rot = vec2(rot.x * ca - rot.y * sa, rot.y * ca + rot.x * sa);
-    side = smoothstep(0.0, 0.3, 0.5 * n - abs(X));                 // the last crown slides in from behind the card's edge
-  }
-  vec2 inset = vec2(0.5 * exp2(lod) / uAtlas.z), cuv = clamp(vec2(fu, fv), inset, 1.0 - inset);
-  float ab = vDf.z, eb = vDf.w, mdl = vFrame.z;
-  vec2 f0 = (vec2(vFrame.y * NA + mod(vFrame.x + turn, NA), mdl) + cuv) * uAtlas.xy;
-  vec2 f1 = (vec2(vFrame.y * NA + mod(vFrame.x + turn + 1.0, NA), mdl) + cuv) * uAtlas.xy;
-  vec2 up = vec2(NA * uAtlas.x, 0.0);                                // the same view from the next height
-  vec4 A = textureLod(tTreeA, f0, lod);
-  if (ab > 0.01) A = mix(A, textureLod(tTreeA, f1, lod), ab);
-  if (eb > 0.01) {
-    vec4 A2 = textureLod(tTreeA, f0 + up, lod);
-    if (ab > 0.01) A2 = mix(A2, textureLod(tTreeA, f1 + up, lod), ab);
-    A = mix(A, A2, eb);
-  }
-  // Coverage. Close up, a crisp edge (the mipmaps thin the foliage, so count it for more as they coarsen).
-  // A tree of a few pixels has no edge to draw: its coverage is the share of the card its crown fills.
-  float cov = A.a;
-  float crisp = clamp((cov * (1.0 + 0.3 * min(lod, 4.0)) - 0.5) / clamp(fwidth(cov), 0.04, 0.5) + 0.5, 0.0, 1.0);
-  float alpha = mix(crisp, clamp(cov * 1.7, 0.0, 1.0), smoothstep(3.0, 5.0, lod)) * side * vRot.z;
-  if (alpha < ${far ? '0.02' : '0.06'}) discard;
-  vec4 B = textureLod(tTreeB, f0, lod);
-  if (ab > 0.01) B = mix(B, textureLod(tTreeB, f1, lod), ab);
-  if (eb > 0.01) {
-    vec4 B2 = textureLod(tTreeB, f0 + up, lod);
-    if (ab > 0.01) B2 = mix(B2, textureLod(tTreeB, f1 + up, lod), ab);
-    B = mix(B, B2, eb);
-  }
-  float q = 1.0 / max(A.a, 0.004);
-  vec3 N = normalize(B.rgb * q * 2.0 - 1.0 + vec3(0.0, 0.0, 1.0e-4));
-  // height of this pixel in the tree, from where it lies on the card and how deep
-  float y = vDim.z + vDf.x * ((cuv.y * 2.0 - 1.0) * vDim.x) + vDf.y * ((B.a * q * 2.0 - 1.0) * vDim.y);
-  float hRel = mix(clamp(y / (2.0 * vDim.z), 0.0, 1.0), 0.7, smoothstep(4.5, 6.5, lod));
-  // A bare crown: most of its leaf is gone, the twigs and limbs stay (in steady spots of the card, so it holds still).
-  float leafPart = 1.0 - clamp(A.g * q, 0.0, 1.0);
-  if (vWood.z > 0.01 && leafPart > 0.5) {
-    if (lod < 3.0 && leafHash(floor(cuv * 44.0) + vMix.x * 17.0) < 0.82 * vWood.z) discard;
-    alpha *= 1.0 - 0.6 * vWood.z * smoothstep(2.0, 4.0, lod);
-  }
-  vec3 col = treeShade(A.r * q * 1.6, clamp(A.g * q, 0.0, 1.0), A.b * q, N, hRel, int(mdl + 0.5), rot);
-  gl_FragColor = vec4(col, alpha);
-}`;
-
-const NEAR_VERT = (light) => /* glsl */`${HEAD}
-attribute vec3 aVtx;            // openness, brightness, bark
-attribute vec4 iA, iB, iC;      // iA: position, rank. iB: model and flags, yaw + 256 * model drawn, size, tint. iC: as aC
-varying vec3 vP, vN, vVtx; varying vec2 vUv;
-flat varying float vHc, vShow; flat varying int vVi;
-${light}
-${TREE_VERT_FN}
-${TREE_LIGHT_VERT}
-void main() {
-  gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-  vec3 base = (modelMatrix * vec4(iA.xyz, 1.0)).xyz;
-  float d = distance(cameraPosition, base);
-  // the card has it from here; in between, the two share the tree's pixels (see dissolve)
-  float card = smoothstep(uNear.x, uNear.y, d + (treeHash(iA.w, 0.7548777) - 0.5) * 24.0);
-  if (card >= 1.0) return;
-  float keep = treeKeep(d), grow = treeGrow(iA.w, keep);
-  if (grow <= 0.0) return;
-  float flags = floor(iB.x / 16.0), dense; vec3 pic;
-  grow *= treeKept(base, d, iA.w, flags, iC, pic, dense);
-  if (grow <= 0.0) return;
-  int vi = treeModel(iB.x, base, dense, flags);
-  float drawn = floor(iB.y / 256.0);
-  if (vi != int(drawn + 0.5)) return;
-  // the same size as its card: thinning has not begun this close, but the last trees of the list are part-grown
-  float s = (0.3 + iB.z * (1.7 / 255.0)) * sqrt(grow) * treeSize(keep, mod(flags, 2.0)).x;
-  float girth = 1.0 + iC.z * 0.22, yaw = (iB.y - drawn * 256.0) * (6.2831853 / 256.0);
-  float cy = cos(yaw), sy = sin(yaw);
-  vec3 pt = position * vec3(girth, 1.0, girth) * s;
-  vec3 wp = base + vec3(cy * pt.x + sy * pt.z, pt.y, -sy * pt.x + cy * pt.z);
-  vec3 C = base + vec3(0.0, uVar[vi].y * s, 0.0);
-  treeLight(C, treeLeaf(vi, iB.w / 255.0, pic, d, C), yaw, dense, 1.0, 0.0);
-  vP = position; vN = normal; vVtx = aVtx; vUv = uv; vHc = uVar[vi].y; vVi = vi; vShow = card;
-  gl_Position = projectionMatrix * viewMatrix * vec4(wp, 1.0);
-}`;
-
-const NEAR_FRAG = /* glsl */`${HEAD}
-uniform sampler2D tLeaf;
-varying vec3 vP, vN, vVtx; varying vec2 vUv;
-flat varying float vHc, vShow; flat varying int vVi;
-${TREE_LIGHT_FRAG}
-void main() {
-  if (vShow > 0.0 && dissolve() < vShow) discard;                    // the card is drawn in these pixels
-  vec4 t = texture2D(tLeaf, vUv);
-  float bark = vVtx.z, cov = max(t.a, bark);
-  float alpha = clamp((cov - 0.5) / clamp(fwidth(cov), 0.02, 0.5) + 0.5, 0.0, 1.0);
-  if (alpha < 0.06) discard;
-  float k = 1.0 / max(t.a, 0.004);
-  if (vWood.z > 0.01 && bark < 0.5 && leafHash(floor(vP.xz * 3.0 + vP.y * 2.7) + vec2(vHc)) < 0.85 * vWood.z) discard;   // a bare crown (as above)
-  vec3 col = treeShade(mix(t.r * k, 0.77, bark) * vVtx.y * 1.28, max(bark, clamp(t.g * k, 0.0, 1.0)), vVtx.x, normalize(vN), clamp(vP.y / (2.0 * vHc), 0.0, 1.0), vVi, vRot.xy);
-  gl_FragColor = vec4(col, alpha);
-}`;
-
-// The shade of the trees on the ground. Each tree's silhouette as the sun sees it is laid along the slope it
-// stands on and drawn FROM ABOVE into a map fixed to the ground (one of a few, one inside the other around the
-// camera: see Trees.shade), and the ground shaders read the map (treeShade in world/groundlight.js).
-//
-// The shadows used to be drawn per tree on the screen, as quads multiplied into the picture. Seen at a shallow
-// angle such a quad is a few pixels deep: its mip level, its fade and so its shape followed the view, so a
-// shadow a kilometer off changed and crept as the camera moved, each stood at its tree's own height and slid
-// against ground whose mesh was coarser, and where crowns overlapped the shadows multiplied. Drawn into a map,
-// a shadow is a property of the place:
-//   - the map's middle moves in whole texels, so a tree lands on the same texels every time it is drawn;
-//   - the silhouette is read at the mip level that suits the map's texel (never the screen's), so it arrives
-//     already smoothed to what the map can hold, and the ground's own texture filtering does the rest;
-//   - where shadows overlap the darkest wins (the blend keeps the maximum): a wood throws one shade, not a
-//     stack of them, and under closed forest the shade is whole.
-// With no sun to speak of (overcast, night) the same quad lies under the crown instead: the gloom under a tree.
-const SHADE_VERT = (light) => /* glsl */`${HEAD}
-attribute vec4 aA, aB, aC, aP;
-uniform vec4 uAtlas;
-uniform vec3 uShadeEye;          // the camera the picture is drawn from (this pass has none of its own)
-uniform vec4 uShadeM;            // this map: its middle x, z (m), 2 / its width (1/m), meters a texel
-uniform vec4 uShadeL;            // xyz: where the light that throws the shade comes from; w: 1 the sun, 0 straight overhead (no sun)
-varying vec2 vUv;
-flat varying vec4 vFrame;
-${light}
-${TREE_VERT_FN}
-void main() {
-  gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-  vec3 base = (modelMatrix * vec4(aA.xyz, 1.0)).xyz;
-  if (max(abs(base.x - uShadeM.x), abs(base.z - uShadeM.y)) * uShadeM.z > 1.0 + ${SHADE_REACH.toFixed(1)} * uShadeM.z) return;      // too far outside this map to reach it
-  float d = distance(uShadeEye, base), keep = treeKeep(d), grow = treeGrow(aA.w, keep);
-  if (grow <= 0.0 || d >= uNear.z) return;
-  float flags = floor(aB.x / 16.0), dense; vec3 pic;
-  grow *= treeKept(base, d, aA.w, flags, aC, pic, dense);
-  if (grow <= 0.0) return;
-  int vi = treeModel(aB.x, base, dense, flags);
-  vec4 var = uVar[vi];
-  vec2 sz = treeSize(keep, mod(flags, 2.0));
-  float s = (0.3 + aB.z * (1.7 / 255.0)) * sqrt(grow) * sz.x, girth = (1.0 + aC.z * 0.22) * sz.y;
-  float yaw = aB.y * (6.2831853 / 256.0), cy = cos(yaw), sy = sin(yaw);
-  vec3 n = normalize(vec3(-aC.x * 2.0, 1.0, -aC.y * 2.0));
-  vec3 L = uShadeL.xyz;
-  // Ground turned from the sun is in its own shade already, and a shadow thrown along it would run to the horizon.
-  float facing = dot(L, n), lit = mix(1.0, smoothstep(0.06, 0.22, facing), uShadeL.w);
-  if (lit <= 0.0) return;
-  // the baked view nearest to that direction
-  vec3 lt = vec3(cy * L.x - sy * L.z, L.y, sy * L.x + cy * L.z);
-  float el = degrees(asin(clamp(lt.y, 0.0, 1.0)));
-  float row = el < 18.0 ? 0.0 : el < 42.5 ? 1.0 : el < 68.5 ? 2.0 : 3.0;
-  float a0 = mod(floor(fract(atan(lt.x, lt.z + 1.0e-6) / 6.2831853) * NA + 0.5), NA);
-  float elS = asin(L.y);
-  vec2 half0 = vec2(var.x, (var.y * cos(elS)) * ${FIT.toFixed(2)} + var.x * sin(elS));
-  float halfW = half0.x * girth * s, halfH = half0.y * s;
-  // Never under a couple of texels of this map: a smaller shadow keeps that size and thins instead.
-  float mw = max(1.0, 1.25 * uShadeM.w / halfW), mh = max(1.0, 1.25 * uShadeM.w / halfH);
-  vec2 corner = position.xy;
-  vec3 C = base + vec3(0.0, var.y * s, 0.0);
-  vec3 right = L.y > 0.999 ? vec3(1.0, 0.0, 0.0) : normalize(vec3(L.z, 0.0, -L.x)), up = cross(L, right);
-  vec3 P = C + right * (corner.x * halfW * mw) + up * (corner.y * halfH * mh);
-  vec3 G = P - L * (dot(P - base, n) / max(facing, 0.1));               // where the light through P meets the slope the tree stands on
-  // fades toward the end of the shadow range, and in with its patch
-  float k = grow * lit * (1.0 - smoothstep(0.7 * uNear.z, uNear.z, d)) * clamp((uNow - aP.x) / ${FADE_IN.toFixed(2)}, 0.0, 1.0) / (mw * mh);
-  vUv = corner * 0.5 + 0.5;
-  vFrame = vec4(row * NA + a0, float(vi), clamp(log2(uAtlas.z * uShadeM.w / (2.0 * min(halfW, halfH))) + 0.5, 0.0, uAtlas.w), k);
-  gl_Position = vec4((G.x - uShadeM.x) * uShadeM.z, (G.z - uShadeM.y) * uShadeM.z, 0.0, 1.0);
-}`;
-
-const SHADE_FRAG = /* glsl */`
-uniform sampler2D tTreeA;
-uniform vec4 uAtlas;
-varying vec2 vUv;
-flat varying vec4 vFrame;
-void main() {
-  // The silhouette at the mip level that suits this map's texels, in whichever direction the shadow is squeezed
-  // most. (These are the map's texels, not the screen's pixels: the level is the same however the map is looked at.)
-  vec2 dx = dFdx(vUv), dy = dFdy(vUv);
-  float lod = clamp(max(vFrame.z, 0.5 * log2(max(max(dot(dx, dx), dot(dy, dy)), 1.0e-12)) + log2(uAtlas.z) + 0.5), 0.0, uAtlas.w);
-  vec2 inset = vec2(0.5 * exp2(lod) / uAtlas.z), cuv = clamp(vUv, inset, 1.0 - inset);
-  float cov = textureLod(tTreeA, (vFrame.xy + cuv) * uAtlas.xy, lod).a;
-  vec2 rim = smoothstep(vec2(0.0), vec2(0.1), min(vUv, 1.0 - vUv));  // no hard edge where the silhouette reaches the frame
-  // Close to, a firm silhouette with the gaps in the foliage closed up a little. Smoothed over a few texels of a
-  // coarse map the coverage is a share of area and is taken as it is: firmed up, it would fill the whole quad.
-  float a = mix(smoothstep(0.05, 0.55, cov), min(cov * 1.3, 1.0), smoothstep(1.0, 3.0, lod));
-  gl_FragColor = vec4(a * vFrame.w * rim.x * rim.y, 0.0, 0.0, 1.0);     // the blend keeps the darkest
-}`;
 
 // ---------------------------------------------------------------- placement
 
 const QUAD = new Float32Array([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0]), QUAD_INDEX = new Uint16Array([0, 1, 2, 0, 2, 3]);
 const FAR_TRI = new Float32Array([-1, -1, 0, 3, -1, 0, -1, 3, 0]);      // one triangle; the card is the square in its corner
-// Elevation zoom the terrain uses for a patch of a given size (as zoomFor in chunks.js).
-const zoomFor = (size) => Math.max(4, Math.min(dem.MAX_Z, Math.round(Math.log2((metersPerPixel(0) * 64) / size))));
-const NEVER = 1e9;
+// Elevation zoom the terrain uses for a patch of a given size (aligned with zoomFor in chunks.js).
+const zoomFor = (size) => { const z = Math.max(4, Math.min(dem.MAX_Z, Math.round(Math.log2((metersPerPixel(0) * 64) / size)))); return size <= 8192 ? Math.max(z, 11) : z; };
+const tmpShadeCol = new THREE.Color();
+const tmpShadeBox = new THREE.Box2();
+const tmpShadeDst = new THREE.Vector3();
 
 // The layout the placement works to (treeplace.js), and the most trees a far tile can hold.
 const LAYOUT = { CELL, PATCH, GRID, FAR_SIZE, FAR_POOL };
@@ -968,51 +1243,49 @@ const FAR_MAX = Math.ceil(candidates(LAYOUT) * FAR_POOL) * 4;
 // ---------------------------------------------------------------- the tree layer
 
 export class Trees {
-  /** group: where to add meshes. lightGlsl / uniforms / defines: the lighting code and state shared with the terrain. */
-  constructor(group, lightGlsl, uniforms, defines) {
+  /** group: where to add meshes. Legacy lightGlsl / uniforms / defines args are ignored in TSL. */
+  constructor(group, quality = 'high') {
     this.group = group;
-    this.tier = TIERS.high;
+    this.tier = TIERS[quality] || TIERS.high;
     this.variants = buildVariants();
     this.leafTex = makeLeafTexture();
     this.atlas = null; this.baked = 0;
     const V = this.variants;
     this.uni = {
-      ...uniforms(),
-      uLandHalf: { value: LAND_HALF }, uNow: { value: 0 },
-      uVar: { value: V.map((v) => new THREE.Vector4(v.rc, v.hc, v.R, v.tint)) },
-      uLeaf: { value: V.map((v) => new THREE.Vector3(...v.leaf)) },
-      uFall: { value: V.map((v) => (v.fall ? new THREE.Vector4(...v.fall, 1) : new THREE.Vector4(0, 0, 0, 0))) },
-      uFall2: { value: V.map((v) => new THREE.Vector3(...(v.fall2 || [0, 0, 0]))) },
-      uBark: { value: V.map((v) => new THREE.Vector3(...v.bark)) },
-      uLod: { value: new THREE.Vector4(1, 700, 850, 13000) },
-      uNear: { value: new THREE.Vector4(115, 170, 2600, 0) },
-      uHand: { value: new THREE.Vector4(HAND, HAND_BAND, HAND_JIT, 0) },
-      uGround: { value: new THREE.Vector2(GROUND_SHADE[0], GROUND_SHADE[1]) },
-      uAtlas: { value: new THREE.Vector4(1 / (NA * NE), 1 / NV, 128, 7) },
-      tTreeA: { value: null }, tTreeB: { value: null }, tLeaf: { value: this.leafTex },
-      uShadeEye: { value: new THREE.Vector3() }, uShadeM: { value: new THREE.Vector4(0, 0, 1, 1) }, uShadeL: { value: new THREE.Vector4(0, 1, 0, 0) },
+      uLandHalf: uSharedVal(LAND_HALF), uNow: uSharedVal(0),
+      uVar: uArr(V.map((v) => new THREE.Vector4(v.rc, v.hc, v.R, v.tint))),
+      uLeaf: uArr(V.map((v) => new THREE.Vector3(...v.leaf))),
+      uFall: uArr(V.map((v) => (v.fall ? new THREE.Vector4(...v.fall, 1) : new THREE.Vector4(0, 0, 0, 0)))),
+      uFall2: uArr(V.map((v) => new THREE.Vector3(...(v.fall2 || [0, 0, 0])))),
+      uBark: uArr(V.map((v) => new THREE.Vector3(...v.bark))),
+      uLod: uSharedVal(new THREE.Vector4(1, 700, 850, 13000)),
+      uNear: uSharedVal(new THREE.Vector4(115, 170, 2600, 0)),
+      uHand: uSharedVal(new THREE.Vector4(HAND, HAND_BAND, HAND_JIT, 0)),
+      uGround: uSharedVal(new THREE.Vector2(GROUND_SHADE[0], GROUND_SHADE[1])),
+      uAtlas: uSharedVal(new THREE.Vector4(1 / COLS, 1 / NV, 128, 7)), uCut: uSharedVal(0.06),
+      tTreeA: uSharedTex(null), tTreeB: uSharedTex(null), tLeaf: uSharedTex(this.leafTex),
+      uShadeEye: uSharedVal(new THREE.Vector3()), uShadeM: uSharedVal(new THREE.Vector4(0, 0, 1, 1)), uShadeL: uSharedVal(new THREE.Vector4(0, 1, 0, 0)),
     };
+    const helpers = makeTreeHelpers(this.uni);
+    this.bakeMat = makeBakeMaterial(this.uni.tLeaf);
     // Alpha does two jobs in the scene's target. Post-processing reads it as a tag: 1 land, 0.25 open water, and
     // above 1 a tree, which it leaves out of screen-space occlusion. So trees ADD their coverage to the 1 the sky
     // wrote under them. For the cards and meshes drawn before the terrain the same output is the multisample
     // coverage (alpha-to-coverage); the far cards are drawn after the terrain and blend by it.
     const tag = { blending: THREE.CustomBlending, blendEquation: THREE.AddEquation, blendEquationAlpha: THREE.AddEquation, blendSrcAlpha: THREE.OneFactor, blendDstAlpha: THREE.OneFactor };
     const cover = { ...tag, alphaToCoverage: true, blendSrc: THREE.OneFactor, blendDst: THREE.ZeroFactor };
-    this.impostorMat = new THREE.ShaderMaterial({ defines: { ...defines }, uniforms: this.uni, vertexShader: IMPOSTOR_VERT(lightGlsl, false), fragmentShader: IMPOSTOR_FRAG(false), ...cover });
-    this.farMat = new THREE.ShaderMaterial({ defines: { ...defines }, uniforms: this.uni, vertexShader: IMPOSTOR_VERT(lightGlsl, true), fragmentShader: IMPOSTOR_FRAG(true), ...tag, blendSrc: THREE.SrcAlphaFactor, blendDst: THREE.OneMinusSrcAlphaFactor });
-    this.nearMat = new THREE.ShaderMaterial({ defines: { ...defines }, uniforms: this.uni, vertexShader: NEAR_VERT(lightGlsl), fragmentShader: NEAR_FRAG, side: THREE.DoubleSide, ...cover });
-    // The shade map is drawn with the darkest of what overlaps kept (see SHADE_VERT).
-    this.shadeMat = new THREE.ShaderMaterial({
-      defines: { ...defines }, uniforms: this.uni, vertexShader: SHADE_VERT(lightGlsl), fragmentShader: SHADE_FRAG,
-      depthTest: false, depthWrite: false, side: THREE.DoubleSide,
-      blending: THREE.CustomBlending, blendEquation: THREE.MaxEquation, blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor,
-    });
+    this.impostorMat = makeImpostorMaterial(this.uni, helpers, false, cover);
+    this.farMat = makeImpostorMaterial(this.uni, helpers, true, { ...tag, blendSrc: THREE.SrcAlphaFactor, blendDst: THREE.OneMinusSrcAlphaFactor });
+    this.nearMat = makeNearMaterial(this.uni, helpers, { side: THREE.DoubleSide, ...cover });
+    // The shade map is drawn with the darkest of what overlaps kept (see makeShadeMaterial).
+    this.shadeMat = makeShadeMaterial(this.uni, helpers);
     this.shadeScene = new THREE.Scene(); this.shadeScene.matrixWorldAutoUpdate = false;
     this.shadeCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
-    this.shadeRT = null; this.shadeN = 0;
+    this.shadeCam.up.set(0, 0, -1);
+    this.shadeArrayRT = null; this.shadeRT = null; this.shadeN = 0;
     /** The shade maps as they were last drawn: each one's middle (m) and half-width (m; 0: to be drawn afresh). */
-    this.shadeLevels = Array.from({ length: TREE_SHADE_LEVELS }, () => ({ x: 1e9, z: 1e9, half: 0 }));
-    this.shadeNext = 0; this.shadeTurn = false; this.shadeFbo = [];
+    this.shadeLevels = Array.from({ length: TREE_SHADE_LEVELS }, () => ({ x: 1e9, z: 1e9, half: 0, empty: false }));
+    this.shadeNext = 0; this.shadeTurn = 0;
     this.shadeSun = new THREE.Vector3(0, 1, 0); this.shadeDrawnSun = new THREE.Vector3(0, -1, 0);       // where the light comes from now, and where it came from a frame ago
     /** false: no shade is drawn or read (for measuring what it costs and what it does). */
     this.shadeOn = true;
@@ -1033,11 +1306,11 @@ export class Trees {
     });
     this.nearAt = new THREE.Vector3(1e9, 0, 0); this.nearDirty = true;
 
-    // The atlas needs the renderer, which first shows up when a frame is drawn: this mesh draws nothing and waits for it.
+    // Tracks drawn frames (for live fade-in) and lazily bakes the atlas if shade() has not been called yet.
     const trigger = new THREE.Mesh(new THREE.BufferGeometry().setAttribute('position', new THREE.BufferAttribute(new Float32Array(9), 3)),
-      new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: false, depthTest: false }));
-    trigger.frustumCulled = false; trigger.renderOrder = -2;
-    trigger.onBeforeRender = (renderer) => { this.drawn++; if (this.baked !== this.tier.frame) this.bake(renderer); };
+      new THREE.MeshBasicNodeMaterial({ colorWrite: false, depthWrite: false, depthTest: false }));
+    trigger.frustumCulled = false; trigger.matrixAutoUpdate = false; trigger.updateMatrixWorld(true); trigger.renderOrder = -2;
+    trigger.onBeforeRender = (renderer) => { this.drawn++; if (this.baked !== this.frameSize(renderer)) this.bake(renderer); };
     group.add(trigger);
 
     this.shown = []; this.patches = new Set();
@@ -1048,7 +1321,7 @@ export class Trees {
     this.layout = LAYOUT;
     this.farDone = []; this.farFlying = 0;        // far tiles back from the workers, waiting for room in a frame; and still out
     for (const m of this.materials) perf.tag(m, 'trees');
-    this.setQuality('high');
+    this.setQuality(quality);
   }
 
   /** 'low' | 'med' | 'high' | 'ultra': how many trees and how far, how far the real meshes and the shade on the ground reach, how sharp the impostors are. */
@@ -1057,11 +1330,6 @@ export class Trees {
     this.tier = t;
     this.uni.uLod.value.set(t.density, t.thin[0], t.thin[1], t.range);
     this.uni.uNear.value.set(Math.max(t.near - NEAR_BAND, 0), t.near, t.decal, 0);
-    for (const m of this.materials) {
-      if (level === 'low') Object.assign(m.defines, { SHADOW_STEPS: 6, SHADOW_GROWTH: '2.3', LOWQ: 1 });
-      else { Object.assign(m.defines, { SHADOW_STEPS: 10, SHADOW_GROWTH: '1.65' }); delete m.defines.LOWQ; }
-      m.needsUpdate = true;
-    }
     this.nearDirty = true;
     this.shadeSize = SHADE_N[level] || SHADE_N.med;
     for (const L of this.shadeLevels) L.half = 0;       // the shadows reach a different distance now: draw every map afresh
@@ -1070,33 +1338,53 @@ export class Trees {
   /** Share of candidates drawn at a distance (treeKeep in the shaders). */
   keep(d) { const t = Math.max(d - this.tier.thin[0], 0) / this.tier.thin[1]; return this.tier.density / (1 + t * t); }
 
+  /** Impostor frame size for the current tier and backend (keeps WebGPU VRAM lean without re-baking each frame). */
+  frameSize(renderer) {
+    const f = this.tier.frame;
+    if (!isWebGPU(renderer)) return f;
+    if (this.tier === TIERS.ultra) return f;
+    return f >= 128 ? 96 : 64;
+  }
+
   /** Photograph every model from every direction into the two atlas textures. One draw of a flat scene. */
   bake(renderer) {
-    const F = this.tier.frame, W = F * NA * NE, H = F * NV;
-    const rt = new THREE.WebGLRenderTarget(W, H, { count: 2, depthBuffer: true, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter });
+    // On WebGPU sceneRT is single-sample (no MSAA alphaToCoverage), so raise the cutout threshold to 0.38
+    // to drop semi-transparent fringe texels without clipping distant canopies.
+    const gpu = isWebGPU(renderer);
+    this.uni.uCut.value = gpu ? 0.38 : 0.06;
+    if (this.impostorMat.alphaToCoverage !== !gpu) {
+      this.impostorMat.alphaToCoverage = !gpu; this.impostorMat.needsUpdate = true;
+      this.nearMat.alphaToCoverage = !gpu; this.nearMat.needsUpdate = true;
+    }
+    const F = this.frameSize(renderer), W = F * COLS, H = F * NV;
+    const rt = new THREE.RenderTarget(W, H, { count: 2, depthBuffer: true, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter });
     for (const t of rt.textures) { t.generateMipmaps = true; t.minFilter = THREE.LinearMipmapLinearFilter; t.magFilter = THREE.LinearFilter; }
     const scene = new THREE.Scene(), cam = new THREE.OrthographicCamera(0, W, H, 0, -4, 4);
-    const mat = new THREE.ShaderMaterial({ glslVersion: THREE.GLSL3, uniforms: { tLeaf: { value: this.leafTex } }, vertexShader: BAKE_VERT, fragmentShader: BAKE_FRAG, side: THREE.DoubleSide });
+    const mat = this.bakeMat;
     const m = new THREE.Matrix4(), b = new THREE.Matrix4();
     this.variants.forEach((v, vi) => {
-      for (let e = 0; e < NE; e++) for (let a = 0; a < NA; a++) {
-        const el = (ELS[e] * Math.PI) / 180, az = (a / NA) * 2 * Math.PI;
-        const d = [Math.cos(el) * Math.sin(az), Math.sin(el), Math.cos(el) * Math.cos(az)], r = [Math.cos(az), 0, -Math.sin(az)], u = cross(d, r);
-        const halfW = v.rc, halfH = v.hc * Math.cos(el) * FIT + v.rc * Math.sin(el);
-        const sx = F / 2 / halfW, sy = F / 2 / halfH, sz = 1 / v.R;
-        // tree space -> atlas pixels: rows of the rotation are the view's right, up and toward-the-camera axes
-        b.set(r[0] * sx, r[1] * sx, r[2] * sx, (e * NA + a + 0.5) * F,
-          u[0] * sy, u[1] * sy, u[2] * sy, (vi + 0.5) * F,
-          d[0] * sz, d[1] * sz, d[2] * sz, 0,
-          0, 0, 0, 1);
-        const mesh = new THREE.Mesh(v.geo, mat);
-        mesh.matrixAutoUpdate = false; mesh.frustumCulled = false;
-        mesh.matrix.copy(b).multiply(m.makeTranslation(0, -v.hc, 0));
-        scene.add(mesh);
+      for (const band of BANDS) {
+        const el = band.el * DEG2RAD;
+        for (let a = 0; a < band.n; a++) {
+          const az = (a / band.n) * 2 * Math.PI;
+          const d = [Math.cos(el) * Math.sin(az), Math.sin(el), Math.cos(el) * Math.cos(az)], r = [Math.cos(az), 0, -Math.sin(az)], u = cross(d, r);
+          const halfW = v.rc, halfH = v.hc * Math.cos(el) * FIT + v.rc * Math.sin(el);
+          const sx = F / 2 / halfW, sy = F / 2 / halfH, sz = 1 / v.R;
+          // tree space -> atlas pixels: rows of the rotation are the view's right, up and toward-the-camera axes
+          b.set(r[0] * sx, r[1] * sx, r[2] * sx, (band.off + a + 0.5) * F,
+            u[0] * sy, u[1] * sy, u[2] * sy, (vi + 0.5) * F,
+            d[0] * sz, d[1] * sz, d[2] * sz, 0,
+            0, 0, 0, 1);
+          const mesh = new THREE.Mesh(v.geo, mat);
+          mesh.matrixAutoUpdate = false; mesh.frustumCulled = false;
+          mesh.matrix.copy(b).multiply(m.makeTranslation(0, -v.hc, 0));
+          mesh.updateMatrixWorld(true);
+          scene.add(mesh);
+        }
       }
     });
     // Save and restore what the frame in progress depends on, as three's own mirror objects do.
-    const prevRT = renderer.getRenderTarget(), prevClear = renderer.getClearColor(new THREE.Color()), prevAlpha = renderer.getClearAlpha();
+    const prevRT = renderer.getRenderTarget(), prevClear = renderer.getClearColor(tmpShadeCol), prevAlpha = renderer.getClearAlpha();
     const prevAuto = renderer.autoClear, prevShadow = renderer.shadowMap.autoUpdate, prevXr = renderer.xr.enabled;
     renderer.xr.enabled = false; renderer.shadowMap.autoUpdate = false; renderer.autoClear = true;
     renderer.setClearColor(0x000000, 0);
@@ -1105,25 +1393,21 @@ export class Trees {
     renderer.setRenderTarget(prevRT);
     renderer.setClearColor(prevClear, prevAlpha);
     renderer.autoClear = prevAuto; renderer.shadowMap.autoUpdate = prevShadow; renderer.xr.enabled = prevXr;
-    mat.dispose();
     this.atlas?.dispose();
     this.atlas = rt; this.baked = F;
     this.uni.tTreeA.value = rt.textures[0]; this.uni.tTreeB.value = rt.textures[1];
     // The mip chain is usable down to where a frame is a whole number of texels: one a frame for 64 and 128, three for 96.
-    this.uni.uAtlas.value.set(1 / (NA * NE), 1 / NV, F, Math.log2(F & -F));
+    this.uni.uAtlas.value.set(1 / COLS, 1 / NV, F, Math.log2(F & -F));
   }
 
-  /** Geometry shared by the cards and shadows of one patch or tile: a card per instance, plus values held once for all of them. */
-  pack(base, count, A, B, C, born, quarters) {
+  /** Geometry shared by the cards and shadows of one patch or tile: a card per instance. */
+  pack(base, count, A, B, C) {
     const g = new THREE.InstancedBufferGeometry();
     g.setAttribute('position', new THREE.BufferAttribute(base, 3));
     if (base === QUAD) g.setIndex(new THREE.BufferAttribute(QUAD_INDEX, 1));
     g.setAttribute('aA', new THREE.InstancedBufferAttribute(A, 4, true));
     g.setAttribute('aB', new THREE.InstancedBufferAttribute(B, 4, false));
     g.setAttribute('aC', new THREE.InstancedBufferAttribute(C, 4, true));
-    // one element with a divisor no instance count reaches: every instance reads the same value
-    g.setAttribute('aP', new THREE.InstancedBufferAttribute(new Float32Array([born, 0, 0, 0]), 4, false, 1 << 24));
-    if (quarters) g.setAttribute('aQ', new THREE.InstancedBufferAttribute(quarters, 4, false, 1 << 24));
     g.instanceCount = count;
     return g;
   }
@@ -1138,16 +1422,17 @@ export class Trees {
     const now = this.live ? this.now : -NEVER;      // only a patch that arrives in flight fades in
     this.arrive(x0, z0, now);
     if (!count) return null;
-    const p = { x0, z0, size, lo, yr, count, A: t.A, B: t.B, C: t.C, start: t.start, list: t.list };
+    const p = { x0, z0, size, lo, yr, count, A: t.A, B: t.B, C: t.C, start: t.start, list: t.list, treeP: new THREE.Vector4(now, 0, 0, 0) };
 
     // One quad per tree; the impostors and the shade they throw (drawn into the shade maps, never on the screen) are two meshes over the same instances.
-    const g = p.geo = this.pack(QUAD, count, p.A, p.B, p.C, now);
+    const g = p.geo = this.pack(QUAD, count, p.A, p.B, p.C);
     g.boundingSphere = new THREE.Sphere(new THREE.Vector3(0.5, 0.5, 0.5), 0.75 + 90 / size);
     const mesh = (mat, into) => {
       const o = new THREE.Mesh(g, mat);
+      o.userData.treeP = p.treeP;
       o.position.set(x0, lo, z0); o.scale.set(size, yr, size);       // the instances hold positions as fractions of the patch
       o.matrixAutoUpdate = false; o.updateMatrix(); o.updateMatrixWorld(true); o.visible = false; o.renderOrder = -1;
-      if (into !== this.group) o.frustumCulled = false;             // (the shade pass places its vertices itself: see SHADE_VERT)
+      if (into !== this.group) o.frustumCulled = false;             // (the shade pass places its vertices itself: see makeShadeMaterial)
       into.add(o);
       return o;
     };
@@ -1169,9 +1454,8 @@ export class Trees {
     const key = x0 + ',' + z0;
     if (when === NEVER) this.fine.delete(key); else this.fine.set(key, when);
     const fx = Math.floor(x0 / FAR_SIZE) * FAR_SIZE, fz = Math.floor(z0 / FAR_SIZE) * FAR_SIZE, t = this.far.get(fx + ',' + fz);
-    if (!t || !t.geo) return;
-    const a = t.geo.attributes.aQ;
-    a.array[(z0 > fz ? 2 : 0) + (x0 > fx ? 1 : 0)] = when; a.needsUpdate = true;
+    if (!t || !t.quarters) return;
+    t.quarters.setComponent((z0 > fz ? 2 : 0) + (x0 > fx ? 1 : 0), when);
   }
 
   /**
@@ -1206,14 +1490,22 @@ export class Trees {
     t.coarse = coarse; t.count = n; t.built = true;
     if (!n) return;
     const { lo, yr } = r;
-    const quarters = new Float32Array(4);
-    for (let q = 0; q < 4; q++) quarters[q] = this.fine.get((x0 + (q & 1) * PATCH) + ',' + (z0 + (q >> 1) * PATCH)) ?? NEVER;
+    const quarters = new THREE.Vector4(
+      this.fine.get(x0 + ',' + z0) ?? NEVER,
+      this.fine.get((x0 + PATCH) + ',' + z0) ?? NEVER,
+      this.fine.get(x0 + ',' + (z0 + PATCH)) ?? NEVER,
+      this.fine.get((x0 + PATCH) + ',' + (z0 + PATCH)) ?? NEVER,
+    );
+    t.quarters = quarters;
+    const born = t.born ?? (t.born = this.live ? this.now : -NEVER);
     // a tile rebuilt on a different mesh is already showing: only a new one fades in
-    const g = t.geo = this.pack(FAR_TRI, n, r.A, r.B, r.C, t.born ?? (t.born = this.live ? this.now : -NEVER), quarters);
+    const g = t.geo = this.pack(FAR_TRI, n, r.A, r.B, r.C);
     g.boundingSphere = new THREE.Sphere(new THREE.Vector3(0.5, 0.5, 0.5), 0.75 + 220 / S);
     const o = t.mesh = new THREE.Mesh(g, this.farMat);
+    o.userData.treeP = new THREE.Vector4(born, 0, 0, 0);
+    o.userData.treeQ = quarters;
     o.position.set(x0, lo, z0); o.scale.set(S, yr, S);
-    o.matrixAutoUpdate = false; o.updateMatrix(); o.visible = false; o.renderOrder = 1;      // after the terrain, which they blend over
+    o.matrixAutoUpdate = false; o.updateMatrix(); o.updateMatrixWorld(true); o.visible = false; o.renderOrder = 1;      // after the terrain, which they blend over
     this.group.add(o);
     t.A = r.A; t.lo = lo; t.yr = yr;
     this.upload?.(g);
@@ -1254,6 +1546,8 @@ export class Trees {
   reset() {
     for (const t of this.far.values()) if (t.mesh) { this.group.remove(t.mesh); t.geo.dispose(); }
     this.far.clear(); this.farDone.length = 0;
+    this.fine.clear();
+    for (const s of this.shadeLevels) { s.half = 0; s.x = 1e12; s.z = 1e12; }
   }
 
   updateFar(cam, shared = true) {
@@ -1299,8 +1593,8 @@ export class Trees {
       todo.sort((a, b) => a.prio - b.prio);
       for (const t of todo) {
         if (this.farFlying >= pool.size || (!free && (uploads.behind || this.farSent === this.frame))) break;      // one a frame, none on a late one
-        this.farSent = this.frame;
-        if (!this.sendFar(t, t.want)) t.wait = this.frame + (this.live ? 20 : 2);           // its elevation is on the way
+        if (this.sendFar(t, t.want)) this.farSent = this.frame;
+        else t.wait = this.frame + (this.live ? 20 : 2);           // its elevation is on the way; try the next ready tile
       }
       perf.cpuEnd();
     } else if (todo.length && (!this.live || this.frame - this.builtAt > 1)) {
@@ -1328,8 +1622,8 @@ export class Trees {
       if (!t.mesh) continue;
       const dy = Math.max(t.lo - cam.y, 0, cam.y - (t.lo + t.yr + 60)), d = Math.hypot(dh, dy);
       // nothing to draw if the tile is past the range, or wholly inside the hand-over distance with fine patches over all of it
-      const q = t.geo.attributes.aQ.array, now = this.uni.uNow.value;
-      const covered = now - q[0] > FADE_IN && now - q[1] > FADE_IN && now - q[2] > FADE_IN && now - q[3] > FADE_IN;
+      const q = t.quarters, now = this.uni.uNow.value;
+      const covered = now - q.x > FADE_IN && now - q.y > FADE_IN && now - q.z > FADE_IN && now - q.w > FADE_IN;
       const farthest = Math.hypot(Math.max(Math.abs(cam.x - t.x0), Math.abs(cam.x - t.x0 - S)), Math.max(Math.abs(cam.z - t.z0), Math.abs(cam.z - t.z0 - S)), Math.max(Math.abs(cam.y - t.lo), Math.abs(cam.y - t.lo - t.yr)));
       if (d > R || (covered && farthest < inner)) { t.mesh.visible = false; continue; }
       const wantRank = this.keep(covered ? Math.max(d, inner) : d) * 65535;
@@ -1387,33 +1681,28 @@ export class Trees {
    * texels), so the redrawing itself cannot be seen.
    */
   shade(renderer, eye, sunny = 1) {
-    const P = ENV.uTreeShadeP.value, A = ENV.uTreeShadeA.value, N = this.shadeSize, R = this.tier.decal;
+    // Bake the impostor atlas cleanly outside the main scene render pass (WebGPU-safe).
+    if (this.baked !== this.frameSize(renderer)) this.bake(renderer);
+    const gpu = isWebGPU(renderer);
+    const P = ENV.uTreeShadeP.value, A = ENV.uTreeShadeA.array, R = this.tier.decal;
+    const N = gpu && this.tier !== TIERS.ultra ? Math.min(this.shadeSize, 1024) : this.shadeSize;
     if (!this.shadeOn || !this.atlas || !(R > 0)) { P.x = 0; return; }
     perf.begin('tree shade');
-    if (!this.shadeRT || this.shadeN !== N) {
+    if (!this.shadeArrayRT || this.shadeN !== N) {
+      this.shadeArrayRT?.dispose();
       this.shadeRT?.dispose();
-      const rt = this.shadeRT = new THREE.WebGLArrayRenderTarget(N, N, TREE_SHADE_LEVELS, {
+      const arrRT = this.shadeArrayRT = new THREE.RenderTarget(N, N, {
+        depth: TREE_SHADE_LEVELS, format: THREE.RedFormat, type: THREE.UnsignedByteType, depthBuffer: false,
+        generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter,
+      });
+      arrRT.texture.anisotropy = Math.min(8, renderer.getMaxAnisotropy?.() ?? renderer.capabilities?.getMaxAnisotropy?.() ?? 8);
+      arrRT.texture.mipmapsAutoUpdate = false;
+      renderer.initRenderTarget(arrRT);
+      this.shadeRT = new THREE.RenderTarget(N, N, {
         format: THREE.RedFormat, type: THREE.UnsignedByteType, depthBuffer: false,
         generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter,
       });
-      rt.texture.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
-      renderer.initRenderTarget(rt);               // (this makes the whole chain of smaller copies once, which gives them their storage)
-      rt.texture.generateMipmaps = false;          // from here on they are made by hand, for the one map drawn: see below
-      // Only the first few smaller copies are kept up to date and only they are ever read: ground is never seen
-      // from so far that a map's texel is under a sixteenth of a pixel, the next map out has it long before.
-      const gl = renderer.getContext(), tex = renderer.properties.get(rt.texture).__webglTexture;
-      renderer.state.bindTexture(gl.TEXTURE_2D_ARRAY, tex);
-      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAX_LEVEL, SHADE_MIPS);
-      renderer.state.unbindTexture();
-      for (const f of this.shadeFbo) gl.deleteFramebuffer(f);
-      this.shadeFbo = [];
-      for (let l = 0; l < TREE_SHADE_LEVELS; l++) for (let m = 0; m <= SHADE_MIPS; m++) {
-        const f = gl.createFramebuffer();
-        renderer.state.bindFramebuffer(gl.FRAMEBUFFER, f);
-        gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, tex, m, l);
-        this.shadeFbo.push(f);
-      }
-      this.shadeN = N; ENV.tTreeShade.value = rt.texture;
+      this.shadeN = N; ENV.tTreeShade.value = arrRT.texture;
       for (const L of this.shadeLevels) L.half = 0;
     }
     // Where the light comes from: the sun (never lower than eight degrees: a very low sun would throw the shade to
@@ -1425,34 +1714,63 @@ export class Trees {
     this.shadeDrawnSun.copy(this.shadeSun);
     // which maps to draw: any that the camera has left the middle of, or that has never been drawn; else the next in turn
     const todo = [], last = TREE_SHADE_LEVELS - 1, outer = R * 1.04;
+    let cold = false;
     for (let l = 0; l <= last; l++) {
       const S = this.shadeLevels[l], half = SHADE_INNER * Math.pow(outer / SHADE_INNER, l / last);
+      if (S.half !== half) cold = true;
       if (turned || S.half !== half || Math.max(Math.abs(eye.x - S.x), Math.abs(eye.z - S.z)) > 0.2 * half) todo.push(l);
     }
-    if (!todo.length && (this.shadeTurn = !this.shadeTurn)) { todo.push(this.shadeNext); this.shadeNext = (this.shadeNext + 1) % TREE_SHADE_LEVELS; }
+    if (!turned && !cold && todo.length > 2) todo.length = 2;
+    // Rotate background cascade refreshes every 6 frames (~10 Hz) instead of every 2 frames; camera motion & sun jumps still update immediately.
+    if (!todo.length && (this.shadeTurn = (this.shadeTurn + 1) % 6) === 0) { todo.push(this.shadeNext); this.shadeNext = (this.shadeNext + 1) % TREE_SHADE_LEVELS; }
     P.set(1, 1 - k, 1 / N, Math.pow(outer / SHADE_INNER, 1 / last));
     if (!todo.length) { perf.end(); return; }
-    const prevRT = renderer.getRenderTarget(), prevClear = renderer.getClearColor(new THREE.Color()), prevAlpha = renderer.getClearAlpha();
-    const prevAuto = renderer.autoClear, prevShadow = renderer.shadowMap.autoUpdate, gl = renderer.getContext();
+    const prevRT = renderer.getRenderTarget(), prevClear = renderer.getClearColor(tmpShadeCol), prevAlpha = renderer.getClearAlpha();
+    const prevAuto = renderer.autoClear, prevShadow = renderer.shadowMap.autoUpdate;
     renderer.shadowMap.autoUpdate = false; renderer.autoClear = true; renderer.setClearColor(0x000000, 0);
     this.uni.uShadeEye.value.copy(eye);
+    const maxMip = Math.floor(Math.log2(N));
     for (const l of todo) {
       const S = this.shadeLevels[l], half = SHADE_INNER * Math.pow(outer / SHADE_INNER, l / last), texel = 2 * half / N;
+      const wasCold = S.half !== half;
       S.half = half; S.x = Math.round(eye.x / texel) * texel; S.z = Math.round(eye.z / texel) * texel;
       this.uni.uShadeM.value.set(S.x, S.z, 1 / half, texel);
       const reach = half + SHADE_REACH;
-      for (const p of this.shown) p.shade.visible = !!p.inReach && p.x0 < S.x + reach && p.x0 + p.size > S.x - reach && p.z0 < S.z + reach && p.z0 + p.size > S.z - reach;
-      renderer.setRenderTarget(this.shadeRT, l);
-      renderer.render(this.shadeScene, this.shadeCam);
-      // The smaller copies of this map, for ground seen far off or at a shallow angle: each the average of four
-      // texels of the one before. (Done for this map alone: the texture's own mipmap call would redo all of them.)
-      for (let m = 1, w = N; m <= SHADE_MIPS; m++, w >>= 1) {
-        renderer.state.bindFramebuffer(gl.READ_FRAMEBUFFER, this.shadeFbo[l * (SHADE_MIPS + 1) + m - 1]);
-        renderer.state.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.shadeFbo[l * (SHADE_MIPS + 1) + m]);
-        gl.blitFramebuffer(0, 0, w, w, 0, 0, w >> 1, w >> 1, gl.COLOR_BUFFER_BIT, gl.LINEAR);
+      let anyVis = false;
+      for (const p of this.shown) {
+        const v = !!p.inReach && p.x0 < S.x + reach && p.x0 + p.size > S.x - reach && p.z0 < S.z + reach && p.z0 + p.size > S.z - reach;
+        p.shade.visible = v;
+        if (v) anyVis = true;
       }
-      renderer.state.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
       A[l].set(S.x, S.z, 0.5 / half, half);
+      // Skip rendering, mipmap generation, and layer copy when this cascade has no trees and is already cleared (e.g. open water/desert).
+      if (!anyVis && S.empty && !wasCold) continue;
+      S.empty = !anyVis;
+      // Render this cascade level into the 2D target (generating its mip chain once), then copy all mips into layer l.
+      renderer.setRenderTarget(this.shadeRT);
+      renderer.render(this.shadeScene, this.shadeCam);
+      const b = isWebGPU(renderer) ? renderer.backend : null;
+      const srcGPU = b?.get?.(this.shadeRT.texture)?.texture;
+      const dstGPU = b?.get?.(this.shadeArrayRT.texture)?.texture;
+      if (b?.device && srcGPU && dstGPU) {
+        // Batch all mip copies into one WebGPU command encoder instead of 10+ separate queue.submit() flushes.
+        const enc = b.device.createCommandEncoder({ label: 'treeShadeMips' });
+        for (let m = 0; m <= maxMip; m++) {
+          const w = N >> m;
+          enc.copyTextureToTexture(
+            { texture: srcGPU, mipLevel: m, origin: { x: 0, y: 0, z: 0 } },
+            { texture: dstGPU, mipLevel: m, origin: { x: 0, y: 0, z: l } },
+            { width: w, height: w, depthOrArrayLayers: 1 },
+          );
+        }
+        b.device.queue.submit([enc.finish()]);
+      } else {
+        for (let m = 0; m <= maxMip; m++) {
+          const w = N >> m;
+          tmpShadeBox.min.set(0, 0); tmpShadeBox.max.set(w, w);
+          renderer.copyTextureToTexture(this.shadeRT.texture, this.shadeArrayRT.texture, tmpShadeBox, tmpShadeDst.set(0, 0, l), m, m);
+        }
+      }
     }
     for (const p of this.shown) p.shade.visible = false;
     renderer.setRenderTarget(prevRT); renderer.setClearColor(prevClear, prevAlpha);
@@ -1495,7 +1813,7 @@ export class Trees {
       n.mesh.visible = n.n > 0;
       if (!n.n) continue;
       n.geo.instanceCount = n.n;
-      n.mesh.position.set(ox, 0, oz); n.mesh.updateMatrix();
+      n.mesh.position.set(ox, 0, oz); n.mesh.updateMatrix(); n.mesh.updateMatrixWorld(true);
       for (const k of ['iA', 'iB', 'iC']) { const a = n.geo.attributes[k]; a.clearUpdateRanges(); a.addUpdateRange(0, n.n * 4); a.needsUpdate = true; }
     }
   }

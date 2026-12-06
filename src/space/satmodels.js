@@ -13,7 +13,9 @@ import { TAU, D2R, revolve, box, cyl, ball, Beams, meshOf, rng, disposeTree, can
 
 const WHITE = lin('#e6e6e2'), GRAY = lin('#8b8e92'), DARK = lin('#2a2b2e'), RUSSIAN = lin('#b9b6a8'), SILVER = [0.8, 0.81, 0.82];
 
+let CELL_TEX = null, CRINKLE_TEX = null;
 function cellTexture() {
+  if (CELL_TEX) return CELL_TEX;
   const N = 256, [C, g] = canvas(N, N, '#0a1030'), rnd = rng(3);
   for (let y = 0; y < 8; y++) for (let x = 0; x < 4; x++) {
     const v = rnd() * 10;
@@ -23,17 +25,18 @@ function cellTexture() {
   g.fillStyle = 'rgba(190,196,210,0.55)';
   for (let k = 0; k <= 4; k++) g.fillRect(k * 64 - 0.75, 0, 1.5, N);
   for (let k = 0; k <= 8; k++) g.fillRect(0, k * 32 - 0.75, N, 1.5);
-  const t = tex(C, true, true); t.wrapS = THREE.RepeatWrapping;
-  return t;
+  const t = tex(C, true, true); t.wrapS = THREE.RepeatWrapping; t.userData.shared = true;
+  return (CELL_TEX = t);
 }
 function crinkleTexture() {
+  if (CRINKLE_TEX) return CRINKLE_TEX;
   const N = 256, [Hc, g] = canvas(N, N, '#808080'), rnd = rng(8);
   for (let i = 0; i < 900; i++) {
     const x = rnd() * N, y = rnd() * N, w = 6 + rnd() * 30, h = 6 + rnd() * 30, v = Math.round(60 + rnd() * 140);
     g.fillStyle = `rgba(${v},${v},${v},0.5)`; g.beginPath(); g.moveTo(x, y); g.lineTo(x + w, y + (rnd() - 0.5) * h); g.lineTo(x + w * rnd(), y + h); g.closePath(); g.fill();
   }
-  const t = tex(normalFromHeight(Hc, 1.6), false, true); t.wrapS = THREE.RepeatWrapping;
-  return t;
+  const t = tex(normalFromHeight(Hc, 1.6), false, true); t.wrapS = THREE.RepeatWrapping; t.userData.shared = true;
+  return (CRINKLE_TEX = t);
 }
 
 function materials() {
@@ -69,7 +72,7 @@ function module(x, y, z0, z1, r, rgb, axis = 'z', seg = 24) {
 }
 const finish = (M, o) => {
   const root = new THREE.Group();
-  for (const k of ['cells', 'gold', 'foil', 'paint', 'metal']) { const m = meshOf(o[k], M[k]); if (m) root.add(m); }
+  for (const k of ['cells', 'gold', 'foil', 'paint', 'metal']) { const m = meshOf(o[k], M[k]); if (m) root.add(m); else M[k].dispose(); }
   root.updateMatrixWorld(true);
   const b = new THREE.Box3().setFromObject(root), s = b.getBoundingSphere(new THREE.Sphere());
   return { root, radius: s.center.length() + s.radius, dispose() { disposeTree(root); } };

@@ -54,8 +54,10 @@ function standIn(id) {
   return { id, root, height: h, radius: r, stages, setStage(k) { stages.forEach((s, i) => { s.group.visible = i >= k; }); }, spent(k) { const o = stages[k].group.clone(); o.visible = true; return o; }, update() {}, dispose() { mat.dispose(); } };
 }
 
-const B = new Array(9), rel = [0, 0, 0], vrel = [0, 0, 0], rm = [0, 0, 0], mv = [0, 0, 0], tmpA = [0, 0, 0], geo = {}, gacc = [0, 0, 0];
-const v1 = new THREE.Vector3(), v2 = new THREE.Vector3(), v3 = new THREE.Vector3(), q1 = new THREE.Quaternion(), q2 = new THREE.Quaternion(), m1 = new THREE.Matrix4(), UP = new THREE.Vector3(0, 1, 0);
+const B = new Array(9), rel = [0, 0, 0], vrel = [0, 0, 0], rm = [0, 0, 0], mv = [0, 0, 0], tmpA = [0, 0, 0], geo = {}, gacc = [0, 0, 0], sunArr = [0, 0, 0];
+const v1 = new THREE.Vector3(), v2 = new THREE.Vector3(), v3 = new THREE.Vector3(), v4 = new THREE.Vector3(), v5 = new THREE.Vector3(), v6 = new THREE.Vector3();
+const q1 = new THREE.Quaternion(), q2 = new THREE.Quaternion(), m1 = new THREE.Matrix4(), eu1 = new THREE.Euler(), UP = new THREE.Vector3(0, 1, 0), tmpSunSaved = new THREE.Vector3();
+const bE = [0, 0, 0], bN = [0, 0, 0], bU = [0, 0, 0];
 const miles = (m) => m / 1609.344;
 const fmt = (n) => Math.round(n).toLocaleString('en-US');
 
@@ -67,9 +69,9 @@ export class Mission {
     this.voy = null;                       // a starship's flight, while one is flown (voyage.js)
     this.rk = new Rocket('saturnv');
     this.clock = makeClock(0, 80, 12, 0.375);
-    this.cosmos = new Cosmos(g.renderer, g.tier());
-    this.sats = new Satellites(this.cosmos, mods);
-    this.map = new OrbitMap(this.cosmos, this);
+    this.cosmos = null;
+    this.sats = null;
+    this.map = null;
     this.vehicle = null; this.plume = null; this.trail = null; this.pad = null; this.site = null;
     this.spent = [];                       // dropped stages still in sight: { obj, r, v, q (local world), spin, age }
     this.mix = 0; this.groundOK = true;
@@ -92,6 +94,25 @@ export class Mission {
 
   get ready() { return !!mods.vehicles; }
 
+  /** Lazily construct the space renderer, satellite tracker, and orbit map on first space use. */
+  ensureCosmos() {
+    if (!this.cosmos) {
+      this.cosmos = new Cosmos(this.g.renderer, this.g.tier());
+      this.sats = new Satellites(this.cosmos, mods);
+      this.map = new OrbitMap(this.cosmos, this);
+    }
+    return this.cosmos;
+  }
+
+  /** Build the crew cabin lazily on the first switch to cockpit view. */
+  ensureCabin() {
+    if (this.cabinBuilt || !this.vehicle || !mods.cabin) return this.cabin;
+    this.cabinBuilt = true;
+    try { this.cabin = mods.cabin.buildCabin(this.rk.id); this.cabin.root.visible = false; this.vehicle.root.add(this.cabin.root); }
+    catch (e) { console.warn('The cabin could not be built:', e); this.cabin = null; }
+    return this.cabin;
+  }
+
   /** Terrain height (m above the sphere) under a place, where the game's window of the world holds it. */
   groundAt(lat, lon) {
     if (!this.groundOK) return 0;
@@ -103,6 +124,7 @@ export class Mission {
 
   /** Stand a vehicle on a pad at a site ({ lat, lon, name, az }). The game's window must already hold the place. */
   start(vehicleId, site) {
+    this.ensureCosmos();
     // A starship is not flown as a rocket: its flight is voyage.js's, which sets what the rest of this class draws from.
     if (isStarship(vehicleId)) { this.stop(true); this.voy = new Voyage(this); this.voy.start(vehicleId, site); return; }
     const g = this.g, id = ROCKETS[vehicleId] ? vehicleId : 'saturnv';
@@ -117,9 +139,8 @@ export class Mission {
     if (this.trail) { this.trail.setQuality?.(g.tier()); this.trail.terrainAt = groundHeight; this.trailTier = g.tier(); }      // (the land the pad cloud rolls out over, and how many puffs it may spend)
     if (this.plume) this.vehicle.root.add(this.plume.group);
     this.glow = new ReentryGlow(); this.vehicle.root.add(this.glow.mesh);
-    // The crew's cabin (space/cabin.js), for the view from the commander's seat: inside the vehicle, shown only in that view.
-    this.cabin = null; this.cabinShown = false;
-    if (mods.cabin) { try { this.cabin = mods.cabin.buildCabin(id); this.cabin.root.visible = false; this.vehicle.root.add(this.cabin.root); } catch (e) { console.warn('The cabin could not be built:', e); this.cabin = null; } }
+    // The crew's cabin (space/cabin.js) is built lazily on first entry into cockpit view.
+    this.cabin = null; this.cabinBuilt = false; this.cabinShown = false;
     if (this.trail) g.scene.add(this.trail.object);
     g.scene.add(this.vehicle.root);
     // The pad stands on the highest ground under its hardstand, so no hillock comes up through the concrete (its walls reach down the rest).
@@ -181,12 +202,12 @@ export class Mission {
     if (!restarting) g.cities?.setKeepClear([]);
     if (this.plume) { this.plume.dispose?.(); this.plume = null; }
     if (this.glow) { this.glow.dispose(); this.glow = null; }
-    if (this.cabin) { this.cabin.dispose?.(); this.cabin = null; } this.cabinShown = false;
+    if (this.cabin) { this.cabin.dispose?.(); this.cabin = null; } this.cabinBuilt = false; this.cabinShown = false;
     if (this.padCaster) { const cr = g.sunShadows.casterRoots, i = cr.indexOf(this.padCaster); if (i >= 0) cr.splice(i, 1); this.padCaster = null; }
     if (this.trail) { g.scene.remove(this.trail.object); this.trail.dispose?.(); this.trail = null; }
     for (const s of this.spent) g.scene.remove(s.obj);
     this.spent.length = 0;
-    this.cosmos.near.children.length = 5;            // (its own lights stay)
+    if (this.cosmos) this.cosmos.near.children.length = 5;            // (its own lights stay)
     this.snd.silence();
     this.setMap(false);
     this.active = false; this.mix = 0; g.clouds.mixIn = null;
@@ -230,9 +251,11 @@ export class Mission {
     if (rk.crashed) return;
     if (rk.landed && rk.held) { rk.held = false; if (rk.throttle < 0.5) rk.throttle = 1; this.say('ignite', 'Ignition. Liftoff!', 3); return; }
     if (rk.landed) { if (rk.throttle < 0.5) rk.throttle = 1; return; }
+    this.manual();
     this.dropStage();
   }
   dropStage() {
+    if (this.boosterOnly) { this.g.toast('Nothing left to drop.', 2); return; }
     const rk = this.rk, was = rk.stageNext();
     if (was < 0) { this.g.toast('Nothing left to drop.', 2); return; }
     const v = this.vehicle, name = ROCKETS[rk.id].stages[was].name;
@@ -376,18 +399,19 @@ export class Mission {
     if (this.voy) { this.voy.setMap(on); return; }
     if (on === this.mapOpen) return;
     this.mapOpen = on; document.body.classList.toggle('orbit-map', on);
-    if (on) { this.cam.focus = 'body'; this.map.fit(); }
-    this.map.setVisible(on);
+    if (on) { this.cam.focus = 'body'; this.map?.fit(); }
+    this.map?.setVisible(on);
   }
-  cycleFocus() { const c = this.cam, order = ['body', 'craft', 'earth', 'moon']; c.focus = order[(order.indexOf(c.focus) + 1) % order.length]; this.map.fit(); this.g.toast(`Map centered on ${c.focus === 'body' ? (this.rk.body === 'moon' ? 'the Moon' : 'the Earth') : c.focus === 'craft' ? 'your craft' : c.focus === 'earth' ? 'the Earth' : 'the Moon'}.`, 2); }
+  cycleFocus() { const c = this.cam, order = ['body', 'craft', 'earth', 'moon']; c.focus = order[(order.indexOf(c.focus) + 1) % order.length]; this.map?.fit(); this.g.toast(`Map centered on ${c.focus === 'body' ? (this.rk.body === 'moon' ? 'the Moon' : 'the Earth') : c.focus === 'craft' ? 'your craft' : c.focus === 'earth' ? 'the Earth' : 'the Moon'}.`, 2); }
   /** C: the chase view, the commander's seat, the camera on the vehicle's skin, the tracking camera by the pad, and round again. */
   toggleView() {
     if (this.voy) { this.voy.toggleView(); return; }
     const order = ['chase'];
-    if (this.cabin && !this.boosterOnly) order.push('cockpit');
+    if (mods.cabin && !this.boosterOnly) order.push('cockpit');
     order.push('onboard');
     if (this.canTrack) order.push('track');
     this.view = order[(order.indexOf(this.view) + 1) % order.length];
+    if (this.view === 'cockpit' && !this.ensureCabin()) this.view = 'onboard';
     this.cam.headYaw = 0; this.cam.headPitch = 0; this.g.input.zoom = this.g.input.zoomTarget = 1; this.aimSet = false;
     if (this.view === 'track') this.g.toast('Tracking camera: a long lens a mile from the pad. Drag to walk it round, wheel for the lens.', 5);
   }
@@ -582,11 +606,12 @@ export class Mission {
     const nose = v1;
 
     // The stand-in airplane: position, attitude as a compass heading, and the numbers the rest of the game reads.
+    bE[0] = B[0]; bE[1] = B[1]; bE[2] = B[2]; bN[0] = B[3]; bN[1] = B[4]; bN[2] = B[5]; bU[0] = B[6]; bU[1] = B[7]; bU[2] = B[8];
     if (this.groundOK) {
       this.posW.set(p.x, rk.alt, p.z);
       ac.pos.copy(this.posW);
       ac.quat.setFromAxisAngle(UP, -rk.hdg * D2R);
-      const ve = dot(vrel, [B[0], B[1], B[2]]) - (onEarth ? 7.2921159e-5 * Math.hypot(rk.r[0], rk.r[1]) : 0), vn = dot(vrel, [B[3], B[4], B[5]]), vu = dot(vrel, [B[6], B[7], B[8]]);
+      const ve = dot(vrel, bE) - (onEarth ? 7.2921159e-5 * Math.hypot(rk.r[0], rk.r[1]) : 0), vn = dot(vrel, bN), vu = dot(vrel, bU);
       ac.vel.set(ve, vu, -vn);
       ac.agl = Math.max(rk.agl, 0); ac.maxAgl = rk.maxAlt; ac.tas = rk.speedSurf; ac.ias = rk.speedSurf * Math.sqrt(airPressure(rk.alt)); ac.onGround = !!rk.landed;
       ac.gLoad = rk.gLoad; ac.throttle = rk.throttle; ac.thrustLevel = rk.thrustLevel; ac.crashed = null; ac.stall = 0; ac.surface = 'paved';
@@ -595,6 +620,7 @@ export class Mission {
 
     // ---- cameras
     // Free look accumulates (the rocket's camera stays where it is left); the wheel sets the distance.
+    if (this.view === 'cockpit' && !this.cabinBuilt) this.ensureCabin();
     const c = this.cam, look = input.look;
     if (this.mapOpen) {
       c.mapYaw += look.yaw; c.mapPitch = clamp(c.mapPitch + look.pitch, -1.5, 1.5);
@@ -619,14 +645,14 @@ export class Mission {
       v3.x += shake * Math.sin(t * 47.0); v3.y += shake * Math.sin(t * 61.3 + 1.0); v3.z += shake * Math.sin(t * 53.7 + 2.0);
       eyeW.copy(v3).applyQuaternion(this.qLocal);
       m1.lookAt(v3.set(0, 0, 0), cb.look, cb.up); qW.setFromRotationMatrix(m1);
-      qW.multiply(q1.setFromEuler(new THREE.Euler(c.headPitch, c.headYaw, 0, 'YXZ'))).premultiply(this.qLocal);
+      qW.multiply(q1.setFromEuler(eu1.set(c.headPitch, c.headYaw, 0, 'YXZ'))).premultiply(this.qLocal);
       fov = clamp((cb.fov || 62) * input.zoom, 28, 95);
     } else if (this.view === 'onboard' && !this.mapOpen) {
       // On the vehicle's skin, looking back down its length at the flame and whatever is being left behind.
       const rad = (this.vehicle?.radius || 5) * 1.35;
       v3.set(rad, (this.vehicle ? this.vehicle.stages[rk.stage].topY - 4 : 60) - rk.pivot, 0).applyQuaternion(this.qLocal);
       eyeW.copy(v3);
-      const back = new THREE.Vector3(0.22, -1, 0).normalize().applyQuaternion(this.qLocal), side = new THREE.Vector3(1, 0, 0).applyQuaternion(this.qLocal);
+      const back = v4.set(0.22, -1, 0).normalize().applyQuaternion(this.qLocal), side = v5.set(1, 0, 0).applyQuaternion(this.qLocal);
       m1.lookAt(eyeW, v3.copy(eyeW).add(back), side); qW.setFromRotationMatrix(m1); fov = 70;
     } else if (this.view === 'track' && !this.mapOpen && this.canTrack) {
       // A camera standing some way from the pad, following the vehicle through a long lens: how the real ones are filmed. The mouse
@@ -640,15 +666,15 @@ export class Mission {
       }
       eyeW.copy(v3).sub(this.posW);
       // The aim: the middle of the vehicle, a little late (the operator's hands), or a point given by the shot.
-      const mid = new THREE.Vector3().copy(nose).multiplyScalar(size / 2 + (rk.baseY || 0) - rk.pivot).add(this.posW);
+      const mid = v4.copy(nose).multiplyScalar(size / 2 + (rk.baseY || 0) - rk.pivot).add(this.posW);
       if (sh && sh.look) { const f = sh.follow ?? 0; mid.multiplyScalar(f).add(v3.set(pp.x + sh.look[0], this.padY + sh.look[1], pp.z + sh.look[2]).multiplyScalar(1 - f)); }
       if (!this.aimSet || dt <= 0) { this.aimW.copy(mid); this.aimSet = true; } else this.aimW.lerp(mid, 1 - Math.exp(-dt * (sh?.rate ?? 7)));
-      const tgt = new THREE.Vector3().copy(this.aimW).sub(this.posW), dist = tgt.distanceTo(eyeW);
+      const tgt = v5.copy(this.aimW).sub(this.posW), dist = tgt.distanceTo(eyeW);
       m1.lookAt(eyeW, tgt, UP); qW.setFromRotationMatrix(m1);
       fov = clamp((sh && sh.fov ? sh.fov : 2 * Math.atan(size / (2 * (sh?.fill ?? 0.3) * dist)) / D2R) * (sh ? 1 : input.zoom), 0.5, 70);
       // (a long lens shows every tremor of its mount)
       const k = (sh?.shake ?? 1) * fov * D2R * 0.0035;
-      qW.multiply(q1.setFromEuler(new THREE.Euler(k * (Math.sin(t * 5.1) + 0.6 * Math.sin(t * 12.7 + 1)), k * (Math.sin(t * 4.3 + 2) + 0.6 * Math.sin(t * 10.9)), 0.3 * k * Math.sin(t * 3.1))));
+      qW.multiply(q1.setFromEuler(eu1.set(k * (Math.sin(t * 5.1) + 0.6 * Math.sin(t * 12.7 + 1)), k * (Math.sin(t * 4.3 + 2) + 0.6 * Math.sin(t * 10.9)), 0.3 * k * Math.sin(t * 3.1), 'XYZ')));
     } else {
       const dist = clamp(size * 2.3 * c.dist * input.zoom, size * 0.6, 60000);
       const dir = v3.set(Math.sin(c.yaw) * Math.cos(c.pitch), Math.sin(c.pitch), -Math.cos(c.yaw) * Math.cos(c.pitch));
@@ -658,7 +684,7 @@ export class Mission {
         const floor = groundHeight(this.posW.x + eyeW.x, this.posW.z + eyeW.z) + 2.5 - this.posW.y;
         if (eyeW.y < floor) eyeW.y = floor;
       }
-      const tgt = new THREE.Vector3(0, size * (rk.landed ? 0.12 : 0.02), 0);
+      const tgt = v4.set(0, size * (rk.landed ? 0.12 : 0.02), 0);
       m1.lookAt(eyeW, tgt, UP); qW.setFromRotationMatrix(m1);
     }
     this.camDist = eyeW.length();
@@ -683,7 +709,7 @@ export class Mission {
       const st = v.stages[rk.stage], pres = onEarth ? airPressure(rk.alt) : 0, night = ENV.uNight.value;
       v.update(dt, { throttle: rk.thrustLevel, stage: rk.stage, gimbal: { x: this.ctl.yaw * 0.5, y: this.ctl.pitch * 0.5 }, altitude: rk.alt, mach: rk.mach, q: rk.q, night, time: g.S.time, heat: rk.heat, flaps: this.flapPose(dt) });
       const back = rk.lifted && rk.met > 40;                     // (coming home, not leaving)
-      this.plume?.update(dt, { nozzles: this.burning(st, pres), nozzleRadius: st.nozzleRadius, throttle: rk.thrustLevel, pressure: pres, propellant: st.propellant, speed: rk.speedSurf, time: g.S.time, night });
+      this.plume?.update(dt, { nozzles: this.burning(st, pres), nozzleRadius: st.nozzleRadius, nozzleRadii: st.nozzleRadii, throttle: rk.thrustLevel, pressure: pres, propellant: st.propellant, speed: rk.speedSurf, time: g.S.time, night });
       if (this.trail) {
         if (this.groundOK && this.mix < 1) {
           const nz = st.nozzles, cy = nz.length ? nz[0].y : st.bottomY;
@@ -692,8 +718,8 @@ export class Mission {
           // Everything the smoke needs to know about the vehicle this frame (it decides what, if anything, to make of it).
           if (dt > 0) {
             this.trail.emit(dt, {
-              pos: v3, dir: nose.clone().negate(), vel: g.ac.vel, throttle: rk.thrustLevel, pressure: pres, propellant: st.propellant, radius: v.radius,
-              wind: new THREE.Vector3(g.wx.x, g.wx.y, g.wx.z), onPad: rk.agl < 40, groundY: this.padY + (rk.agl < 200 ? 0 : -1e4),
+              pos: v3, dir: v4.copy(nose).negate(), vel: g.ac.vel, throttle: rk.thrustLevel, pressure: pres, propellant: st.propellant, radius: v.radius,
+              wind: v5.set(g.wx.x, g.wx.y, g.wx.z), onPad: rk.agl < 40, groundY: this.padY + (rk.agl < 200 ? 0 : -1e4),
               vehicle: rk.id, stage: rk.stage, landed: !!rk.landed, held: rk.held, met: rk.lifted ? rk.met : -1, agl: rk.agl, mach: rk.mach, q: rk.q,
               padY: this.padY, standY: this.standY, hasPad: !!this.pad && rk.agl < 400, padPos: this.pad?.root.position, base: this.baseW, nose, height: v.height, heat: rk.heat,
               shade: g.wx.shade, flameLen: this.plume?.length || undefined,
@@ -706,8 +732,8 @@ export class Mission {
       }
       // The cabin's instruments, while the player is looking at them.
       if (inCabin) {
-        const o = rk.orbit(this.clock), sun = sunDir(this.clock, rk.t, [0, 0, 0]);
-        const sl = new THREE.Vector3(dot(sun, [B[0], B[1], B[2]]), dot(sun, [B[6], B[7], B[8]]), -dot(sun, [B[3], B[4], B[5]])).applyQuaternion(q1.copy(this.qLocal).invert());
+        const o = rk.orbit(this.clock), sun = sunDir(this.clock, rk.t, sunArr);
+        const sl = v4.set(dot(sun, bE), dot(sun, bU), -dot(sun, bN)).applyQuaternion(q1.copy(this.qLocal).invert());
         this.cabin.update(dt, {
           time: g.S.time, met: rk.lifted ? rk.met : -1, throttle: rk.throttle, thrust: rk.thrustLevel, stage: rk.stage, stageName: rk.stageSpec.name, stages: rk.spec.stages.length,
           alt: rk.landed ? Math.max(rk.agl, 0) : rk.alt, vs: rk.vs, speedSurf: rk.speedSurf, speedOrb: rk.speedOrb, pitch: rk.pitch, hdg: rk.hdg, roll: rk.roll, gLoad: rk.gLoad, mach: rk.mach, q: rk.q,
@@ -719,7 +745,7 @@ export class Mission {
       // The glow of reentry: which way the craft is going through the air, in its own axes.
       if (this.glow) {
         const wE = onEarth ? 7.2921159e-5 * Math.hypot(rk.r[0], rk.r[1]) : 0;
-        const fl = new THREE.Vector3(dot(vrel, [B[0], B[1], B[2]]) - wE, dot(vrel, [B[6], B[7], B[8]]), -dot(vrel, [B[3], B[4], B[5]]));
+        const fl = v6.set(dot(vrel, bE) - wE, dot(vrel, bU), -dot(vrel, bN));
         if (fl.lengthSq() > 1) fl.normalize().applyQuaternion(q1.copy(this.qLocal).invert()); else fl.set(0, 1, 0);
         const len0 = v.height - (rk.baseY || 0);
         this.glow.update(dt, { heat: onEarth && !rk.landed ? rk.heat : 0, flow: fl, length: len0, radius: v.radius, centerY: (rk.baseY || 0) + len0 / 2, time: g.S.time });
@@ -776,9 +802,16 @@ export class Mission {
     cs.begin({ pos: this.eye, quat: this.eyeQuat, fov: this.fov, aspect: g.camera.aspect }, this.clock, this.rk.t, dt);
     // The craft and its debris are children of the game's scene; the view from space borrows them for its own pass.
     const kids = cs.near.children; kids.length = 5;
-    const hideCraft = this.mapOpen && len([this.eye[0] - this.rk.r[0], this.eye[1] - this.rk.r[1], this.eye[2] - this.rk.r[2]]) > 40000;
-    cs.nearClip = this.inCabin ? 0.06 : 2;
-    if (v && !hideCraft) { this.spacePose(); cs.shadowAround(v3.set(0, this.rk.pivot, 0).applyQuaternion(v.root.quaternion).add(v.root.position), this.shadowHalf || 70); kids.push(v.root); for (const s of this.spent) kids.push(s.obj); v.root.updateMatrixWorld(true); for (const s of this.spent) s.obj.updateMatrixWorld(true); }
+    const hideCraft = this.mapOpen && Math.hypot(this.eye[0] - this.rk.r[0], this.eye[1] - this.rk.r[1], this.eye[2] - this.rk.r[2]) > 40000;
+    const inCab = this.inCabin;
+    cs.nearClip = inCab ? 0.06 : 2;
+    cs.nearLights.sun.castShadow = !inCab;
+    if (v && !hideCraft) {
+      this.spacePose();
+      if (!inCab) cs.shadowAround(v3.set(0, this.rk.pivot, 0).applyQuaternion(v.root.quaternion).add(v.root.position), this.shadowHalf || 70);
+      kids.push(v.root); for (const s of this.spent) kids.push(s.obj);
+      v.root.updateMatrixWorld(true); for (const s of this.spent) s.obj.updateMatrixWorld(true);
+    }
     this.sats.draw(this.eye, kids, this.mapOpen);
     this.map.update(dt);
     if (this.voy) this.voy.chartFrame(dt);
@@ -793,7 +826,7 @@ export class Mission {
   renderSpace(dt) {
     const g = this.g, cs = this.cosmos, fx = g.clouds.fx;
     const tex = this.drawSpace(dt);
-    const sun = ENV.uSunDir.value.clone(), fog = ENV.uFogDensity.value, night = ENV.uNight.value;
+    const sun = tmpSunSaved.copy(ENV.uSunDir.value), fog = ENV.uFogDensity.value, night = ENV.uNight.value;
     ENV.uSunDir.value.copy(cs.u.uSun.value); ENV.uFogDensity.value = 1e-6; ENV.uNight.value = 0;
     fx.time = g.S.time; fx.rain = 0; fx.snow = 0; fx.ice = 0; fx.cockpit = this.inCabin ? 1 : 0; fx.airspeed = 0; fx.flash = g.clouds.uFlashScreen.value; fx.clearance = 1e6;
     // The eye carries over from the climb (the ground view opens its exposure as the sky darkens) and settles to space's own.

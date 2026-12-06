@@ -30,7 +30,6 @@
   --shadow: 0 0.6rem 2.2rem rgba(0, 0, 0, 0.38);
   --t-xs: max(0.66rem, 10px);
   --t-s: max(0.8rem, 11.5px);
-  --chart-w: min(46vw, 40rem);
 }
 
 * { box-sizing: border-box; }
@@ -98,7 +97,38 @@ kbd { display: inline-block; min-width: 1.6rem; padding: 0.08rem 0.4rem; font: 6
 /* ---------- title screen ---------- */
 #splash, #pause { position: fixed; inset: 0; z-index: 40; display: none; }
 #splash.show { display: flex; flex-direction: column; justify-content: flex-end; gap: 1rem; padding: 3rem 4rem 2rem; background: linear-gradient(180deg, rgba(6, 9, 13, 0) 34%, rgba(6, 9, 13, 0.5) 68%, rgba(6, 9, 13, 0.86) 100%); }
-#splash.loading { background: #0a0e13; }
+#splash.loading {
+  justify-content: space-between;
+  background: radial-gradient(ellipse 75% 50% at 50% 45%, rgba(28, 62, 86, 0.24), transparent 72%), #090d13;
+}
+#splash:not(.loading) #preflight { display: none; }
+#splash.loading .title-block { display: none; }
+#splash.loading .foot { min-height: 0; justify-content: flex-end; }
+#splash.loading #blurb { display: none; }
+
+/* ---------- loading screen ---------- */
+#preflight {
+  flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 0.7rem; width: 100%; max-width: 24rem; margin: 0 auto; text-align: center;
+}
+.pre-title { margin: 0; font-size: clamp(1.5rem, 3vw, 2.1rem); font-weight: 300; letter-spacing: 0.14em; text-transform: uppercase; color: #f4f8fb; }
+.pre-loc { margin: -0.25rem 0 0.25rem; min-height: 1.2em; font-size: var(--t-s); color: var(--dim); }
+.pre-bar { width: min(19rem, 78vw); height: 2px; background: rgba(255, 255, 255, 0.12); border-radius: 999px; overflow: hidden; }
+.pre-bar i { display: block; height: 100%; width: 0; background: var(--accent); transition: width 0.16s ease-out; }
+.pre-msg { margin: 0; min-height: 1.4em; font-size: var(--t-s); color: var(--faint); }
+
+/* ---------- GPU device-lost recovery overlay ---------- */
+#gpuLost {
+  position: fixed; inset: 0; z-index: 90; display: grid; place-items: center; padding: 1.5rem;
+  background: rgba(6, 9, 13, 0.86); -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
+}
+.gpu-lost-card {
+  display: grid; gap: 0.85rem; width: min(28rem, 100%); padding: 1.6rem 1.8rem;
+  background: var(--solid); border: 1px solid var(--line-2); border-radius: 0.6rem; box-shadow: var(--shadow);
+}
+.gpu-lost-card h2 { font-size: 1.25rem; font-weight: 500; }
+.gpu-lost-card p { margin: 0; line-height: 1.5; }
+.gpu-lost-card .row { margin-top: 0.35rem; flex-wrap: wrap; }
 .title-block { max-width: 100%; }
 .eyebrow { display: flex; align-items: center; gap: 0.75rem; margin: 0 0 1.2rem; font-size: var(--t-s); font-weight: 600; letter-spacing: 0.22em; text-transform: uppercase; color: var(--text); text-shadow: 0 1px 0.6rem rgba(0, 0, 0, 0.6); }
 .eyebrow::before { content: ""; width: 1.8rem; height: 2px; background: var(--accent); }
@@ -176,7 +206,7 @@ kbd { display: inline-block; min-width: 1.6rem; padding: 0.08rem 0.4rem; font: 6
 #warn { position: absolute; top: 21%; left: 50%; transform: translateX(-50%); padding: 0.4rem 1.1rem 0.4rem 1.5rem; font-size: 1.3rem; font-weight: 700; letter-spacing: 0.34em; line-height: 1.3; text-align: center; white-space: pre-line;
   color: #fff; background: color-mix(in srgb, var(--alert) 86%, #000); border-radius: 0.3rem; box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.3), var(--shadow); animation: warn 0.9s ease-in-out infinite; }
 #warn:empty { display: none; }
-@keyframes warn { 50% { background: color-mix(in srgb, var(--alert) 55%, #000); } }
+@keyframes warn { 50% { opacity: 0.68; } }
 
 /* The flight panel: a low strip along the bottom in the chase view. */
 #fp { position: absolute; left: 50%; bottom: 0.9rem; transform: translateX(-50%); display: flex; flex-direction: column; align-items: center; gap: 0.35rem; }
@@ -249,8 +279,7 @@ body.pit .val b { font-size: 1.05rem; }
 body.pit .fp-cell.alert::before { inset: 0.2rem 0.15rem; }
 body.pit .ann { padding: 0.3rem 0.65rem; }
 
-/* With the map open the HUD keeps to what is left of the picture; a narrow picture gets the short panel. */
-body.chart-open #hud { right: var(--chart-w); }
+/* On a narrow window, keep the flight panel compact. */
 @container hud (max-width: 62rem) { .fp-side { display: none; } }
 @container hud (max-width: 37rem) { .fp-att, .fp-vs { display: none; } }
 @container hud (max-width: 30rem) { .chipbtn.quiet { display: none; } }
@@ -287,18 +316,15 @@ body.chart-open #hud { right: var(--chart-w); }
 .slider input::-webkit-slider-thumb { -webkit-appearance: none; width: 0.95rem; height: 0.95rem; margin-top: calc(2px - 0.475rem); border: 0; border-radius: 50%; background: #fff; box-shadow: 0 0 0 0.2rem rgba(10, 14, 19, 0.55); }
 .slider input::-moz-range-thumb { width: 0.95rem; height: 0.95rem; border: 0; border-radius: 50%; background: #fff; box-shadow: 0 0 0 0.2rem rgba(10, 14, 19, 0.55); }
 
-/* ---------- the map ---------- */
-#chartPanel { position: fixed; z-index: 20; top: 0; right: 0; bottom: 0; width: var(--chart-w); display: flex; flex-direction: column; background: #0d1218; border-left: 1px solid var(--line-2); box-shadow: -1rem 0 3rem rgba(0, 0, 0, 0.45); }
-#chartPanel header { display: flex; gap: 0.5rem; align-items: center; padding: 0.5rem 0.5rem 0.5rem 1rem; border-bottom: 1px solid var(--line); }
+/* ---------- the map (full-screen interactive chart & satellite explorer) ---------- */
+#chartPanel { position: fixed; z-index: 45; inset: 0; width: 100%; height: 100%; display: flex; flex-direction: column; background: #0a1017; }
+#chartPanel header { display: flex; gap: 0.5rem; align-items: center; padding: 0.55rem 0.75rem 0.55rem 1.1rem; background: var(--solid); border-bottom: 1px solid var(--line); }
 #chartInfo { flex: 0 1 auto; min-width: 0; margin-left: 0.4rem; font-size: var(--t-s); color: var(--dim); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 #chart { flex: 1; width: 100%; min-height: 0; cursor: grab; touch-action: none; }
 #chart:active { cursor: grabbing; }
 #chartPanel header .chip { flex: none; white-space: nowrap; }
 #chartPanel .chip.go { color: var(--on-accent); background: var(--accent); border-color: var(--accent); font-weight: 600; }
 #chartPanel .chip.go:hover { background: #a3e6f9; border-color: #a3e6f9; }
-body.title.chart-open #splash { right: var(--chart-w); }    /* the title screen makes room for it */
-body.title #chartPanel { z-index: 45; }                     /* over the title screen, where the map picks the place to start */
-@media (max-width: 760px) { :root { --chart-w: 100vw; } body.chart-open #hud { right: 0; } }
 
 /* ---------- debug tools: deliberately not dressed like the game ---------- */
 .dev { position: fixed; z-index: 30; top: 3.4rem; right: 0.75rem; width: 20rem; max-width: calc(100vw - 1.5rem); max-height: calc(100vh - 4.2rem - clamp(0rem, (104rem - 100vw) * 1000, 4.6rem)); overflow: auto; display: grid; gap: 0.45rem; padding: 0.5rem 0.6rem 0.7rem;

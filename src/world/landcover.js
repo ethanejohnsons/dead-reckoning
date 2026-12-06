@@ -12,8 +12,10 @@
 // Tiles are kept while they are on the map, and asked for again a while after a failure; if Overture cannot be
 // reached at all the map stays empty and nothing changes.
 
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import * as TSL from 'three/tsl';
 import { ENV } from '../core/env.js';
+import { uSharedTex, uSharedVal } from '../render/tsl.js';
 import { pixelX, pixelY, metersPerPixel } from './geo.js';
 
 const Z = 12;                    // the zoom read (Overture's base tiles go to 13, five times the bytes for the same land)
@@ -21,9 +23,23 @@ const N = 2048, M = 18;          // texels across the map, meters a texel
 const SNAP = 1024;               // the map's middle moves in steps of this (m)
 const MAX_JOBS = 3;              // tiles being fetched at once
 
-const hold = (k, v) => ENV[k] || (ENV[k] = { value: v });
-hold('tLandCover', null); hold('uLandCover', new THREE.Vector4(0, 0, 1 / (N * M), 0));
+if (!ENV.tLandCover) ENV.tLandCover = uSharedTex(null);
+if (!ENV.uLandCover) ENV.uLandCover = uSharedVal(new THREE.Vector4(0, 0, 1 / (N * M), 0));
 export const LAND_COVER_UNIFORMS = ['tLandCover', 'uLandCover'];
+
+/**
+ * TSL: landCoverTSL(worldXZ) -> vec2(woods, open), each 0..1.
+ * RenderTarget top-left (v=0) holds -Z (cam.up = (0,0,-1)), so v = 0.5 + q.y maps -Z -> 0 and +Z -> 1 on both WebGPU & WebGL2.
+ */
+export const landCoverTSL = TSL.Fn(([xz]) => {
+  const lc = ENV.uLandCover;
+  const q = xz.sub(lc.xy).mul(lc.z);
+  const m = TSL.max(TSL.abs(q.x), TSL.abs(q.y));
+  const active = lc.w.greaterThanEqual(0.5).and(m.lessThanEqual(0.495));
+  const s = ENV.tLandCover.sample(TSL.vec2(q.x.add(0.5), q.y.add(0.5))).level(0).rg;
+  const fade = TSL.float(1.0).sub(TSL.smoothstep(0.45, 0.495, m));
+  return TSL.select(active, s.mul(fade), TSL.vec2(0.0));
+});
 /**
  * GLSL: landCover(worldXZ) -> (woods, open), each 0..1: how far the map says the ground here is woods, and how far
  * it is open country. (0, 0) where it says neither or nothing (and it fades to that at the edge of the map).
@@ -43,13 +59,19 @@ const tmpC = new THREE.Color();
 export class LandCover {
   constructor(renderer) {
     this.renderer = renderer;
-    this.rt = new THREE.WebGLRenderTarget(N, N, { format: THREE.RGFormat, type: THREE.UnsignedByteType, depthBuffer: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, generateMipmaps: false });
+    this.rt = new THREE.RenderTarget(N, N, { format: THREE.RGFormat, type: THREE.UnsignedByteType, depthBuffer: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, generateMipmaps: false });
     ENV.tLandCover.value = this.rt.texture;
     this.cam = new THREE.OrthographicCamera(-N * M / 2, N * M / 2, N * M / 2, -N * M / 2, 1, 20000);
     this.cam.up.set(0, 0, -1);
     this.scene = new THREE.Scene(); this.scene.matrixWorldAutoUpdate = false;
     // the woods in red, the open country in green; where a place is both, both (the shaders let the woods win)
-    const mat = (color) => new THREE.MeshBasicMaterial({ color, side: THREE.DoubleSide, depthTest: false, depthWrite: false, blending: THREE.CustomBlending, blendEquation: THREE.MaxEquation });
+    const mat = (color) => new THREE.MeshBasicNodeMaterial({
+      color, side: THREE.DoubleSide, depthTest: false, depthWrite: false,
+      blending: THREE.CustomBlending,
+      blendEquation: THREE.MaxEquation, blendEquationAlpha: THREE.MaxEquation,
+      blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor,
+      blendSrcAlpha: THREE.OneFactor, blendDstAlpha: THREE.OneFactor,
+    });
     this.woodsMat = mat(0xff0000); this.openMat = mat(0x00ff00);
     this.tiles = new Map();            // key -> { tx, ty, x0, z0, state: 'queued' | 'loading' | 'ready' | 'failed', meshes, retry, tries }
     this.jobs = new Map();             // id -> { t, gen }
@@ -61,8 +83,15 @@ export class LandCover {
     this.worker = null;
     try {
       this.worker = new Worker(new URL('./landcover.worker.js', import.meta.url), { type: 'module', name: 'land cover' });
+      const fail = (e) => {
+        console.warn('Land cover worker failed:', e?.message || e);
+        this.worker?.terminate?.(); this.worker = null;
+        this.jobs.clear();
+        for (const t of this.tiles.values()) if (t.state === 'loading') t.state = 'failed';
+      };
       this.worker.onmessage = (e) => this.onMessage(e.data);
-      this.worker.onerror = (e) => { console.warn('Land cover worker failed:', e.message); this.worker = null; };
+      this.worker.onerror = fail;
+      this.worker.onmessageerror = fail;
     } catch (e) { console.warn('No land cover (no worker):', e.message); }
   }
 

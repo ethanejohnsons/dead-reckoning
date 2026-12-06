@@ -28,9 +28,10 @@ import {
   hardwareTextures, GLOW_RGB, engineSet, assembleVehicle, prim, rod, canvas, tex, normalFromHeight, BLANK, lerp, sstep, loftGrid,
 } from './model-kit.js';
 
-const R = 4.5, RING = 1.83;
+export const R_HULL = 4.5;
+const R = R_HULL, RING = 1.83;
 const B = { skirt: 1.1, top: 69.2, ringTop: 71.0, fins: 66.2 };                 // booster heights (m above the engine exit plane)
-const SHIP0 = B.ringTop, SHIP_CYL = SHIP0 + 31.5, TIP = SHIP0 + 50.3;           // ship: base, top of the barrel, nose tip
+export const SHIP0 = B.ringTop, SHIP_CYL = SHIP0 + 31.5, TIP = SHIP0 + 50.3;    // ship: base, top of the barrel, nose tip
 const RAPTOR = { len: 3.1, exitR: 0.65, max: 12 * D2R }, RVAC = { len: 4.6, exitR: 1.2 };
 const CAP = 1.9;                                                                // the steel's texture stops this far under the tip: everything above is tiled all round
 const HEX = (TAU * R) / 96, ROW = 0.75 * HEX * 1.1547, TILE_U = 8 * HEX, TILE_V = 8 * ROW;      // a tile (96 round the barrel), the pitch of its rows, the span of the 8 x 8 tile texture
@@ -48,7 +49,7 @@ const METAL = 0.72;
 const pbr = (rough, metal) => `rgb(0,${Math.round(rough * 255)},${Math.round(metal * 255)})`;           // a roughness / metalness map's color
 
 /** Nose radius at height y: a tangent ogive off the barrel, blunted at the tip. */
-function noseR(y) {
+export function noseR(y) {
   if (y <= SHIP_CYL) return R;
   const L = TIP + 0.9 - SHIP_CYL, rho = (R * R + L * L) / (2 * R), d = y - SHIP_CYL;
   return Math.max(0, Math.sqrt(Math.max(0, rho * rho - d * d)) - (rho - R));

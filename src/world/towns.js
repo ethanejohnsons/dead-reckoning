@@ -5,13 +5,16 @@
 // is worked out from how many live there and how closely that part of the world builds (density).
 // Only the towns inside the game's window of the world are kept, and they are laid out again when it moves.
 
-import * as THREE from 'three';
-import * as dem from './dem.js';
+import * as THREE from 'three/webgpu';
+import * as TSL from 'three/tsl';
 import { toWorld, WORLD_HALF } from './geo.js';
-import { baseHeight, baseWater, isWater, setTownDensity, BN } from './terrain.js';
+import { baseHeight, baseWater, groundHeight, isWater, setTownDensity, BN } from './terrain.js';
 import { mulberry32 } from '../core/noise.js';
+import { ENV } from '../core/env.js';
+import { atmosphereTransmittanceTSL } from './atmosphere.js';
+import { uVal, tslMaterial, makePointQuadGeo, billboardClip } from '../render/tsl.js';
 
-const DATA_URL = `${import.meta.env.BASE_URL}data/towns.json`;
+const DATA_URL = `${import.meta.env?.BASE_URL ?? '/'}data/towns.json`;
 /** The credit for the towns that are not OpenStreetMap's (tools/fetch-towns.mjs --geonames), for the title screen. */
 export const TOWNS_ATTRIBUTION = 'Towns and cities beyond the United States, Canada and northern Mexico: GeoNames (geonames.org), CC BY 4.0';
 const CN = 128;                       // coarse "is there a town about" grid (4 km cells)
@@ -97,18 +100,54 @@ export const townList = () => TOWNS;
 /** Every town of the data: [name, lat, lon, population], biggest first down to 30,000 people (for the map, which names no smaller ones). */
 export const allTowns = () => ALL;
 
+function makeTownLightsMaterial(uYield, uColor, uOpacity) {
+  const aPos = TSL.attribute('aPos', 'vec3');
+  const aCol = TSL.attribute('aCol', 'vec3');
+  const aCorner = TSL.attribute('aCorner', 'vec2');
+
+  const yieldDist = TSL.distance(aPos.xz, uYield.xy);
+  const yieldMul = TSL.float(1.0).sub(uYield.w.mul(TSL.float(1.0).sub(TSL.smoothstep(uYield.z.mul(0.75), uYield.z, yieldDist))));
+  const wp = TSL.modelWorldMatrix.mul(TSL.vec4(aPos, 1.0));
+  const mv = TSL.cameraViewMatrix.mul(wp);
+  const clip = TSL.cameraProjectionMatrix.mul(mv);
+  const dist = TSL.length(mv.xyz);
+  const trans = atmosphereTransmittanceTSL(TSL.cameraPosition, wp.xyz);
+  // Attenuate distant lights smoothly by atmospheric transmittance + range so dense horizon towns glow softly instead of stacking into bright white bars.
+  const farDim = TSL.float(1.0).div(TSL.float(1.0).add(dist.div(18000.0).mul(dist.div(18000.0))));
+  const litCol = aCol.mul(yieldMul).mul(uColor).mul(trans).mul(farDim).mul(uOpacity);
+  const sizePx = TSL.select(aPos.y.greaterThan(-400.0), TSL.float(2.4), TSL.float(0.0));
+
+  const vCol = TSL.varying(litCol, 'vTownCol');
+  const vQ = TSL.varying(aCorner.mul(2.0), 'vTownQ');
+  const mat = tslMaterial({
+    vertexNode: billboardClip(clip, sizePx, aCorner),
+    fragmentNode: TSL.Fn(() => {
+      const r2 = TSL.dot(vQ, vQ);
+      TSL.If(r2.greaterThan(1.0), () => { TSL.Discard(); });
+      const spot = TSL.exp(r2.mul(-3.6)).sub(0.0273);
+      return TSL.vec4(vCol.mul(spot), 0.0);
+    })(),
+    transparent: true, depthWrite: false, side: THREE.DoubleSide,
+    blending: THREE.CustomBlending,
+    blendEquation: THREE.AddEquation,
+    blendSrc: THREE.OneFactor,
+    blendDst: THREE.OneFactor,
+    blendSrcAlpha: THREE.ZeroFactor,
+    blendDstAlpha: THREE.OneFactor,
+  });
+  mat.uniforms = { uCityYield: uYield, uColor, uOpacity };
+  return mat;
+}
+
 export class TownLights {
   constructor(scene) {
-    this.scene = scene; this.points = null; this.t = 0; this.cursor = 0;
-    this.material = new THREE.PointsMaterial({ size: 2.2, sizeAttenuation: false, vertexColors: true, transparent: true, opacity: 0, depthWrite: false });
+    this.scene = scene; this.points = null; this.t = 0; this.cursor = 0; this.total = 0;
     // Where the real buildings are drawn with their own lit windows (world/cities.js), these scattered lights
     // stand back, so the town is not lit twice: x, z of the camera, the radius the buildings reach, how much to dim.
-    this.uYield = { value: new THREE.Vector4(0, 0, 1, 0) };
-    this.material.onBeforeCompile = (sh) => {
-      sh.uniforms.uCityYield = this.uYield;
-      sh.vertexShader = sh.vertexShader.replace('void main() {', 'uniform vec4 uCityYield;\nvoid main() {')
-        .replace('#include <color_vertex>', '#include <color_vertex>\n  vColor.rgb *= 1.0 - uCityYield.w * (1.0 - smoothstep(0.75 * uCityYield.z, uCityYield.z, distance(position.xz, uCityYield.xy)));');
-    };
+    this.uYield = uVal(new THREE.Vector4(0, 0, 1, 0));
+    this.uColor = uVal(new THREE.Color(1, 1, 1));
+    this.uOpacity = uVal(0);
+    this.material = makeTownLightsMaterial(this.uYield, this.uColor, this.uOpacity);
     this.rebuild();
   }
 
@@ -121,7 +160,8 @@ export class TownLights {
     const thin = Math.min(1, MAX_LIGHTS / Math.max(total, 1));
     total = 0;
     for (const t of TOWNS) { t.lights = Math.max(6, Math.round(t.lights * thin)); t.start = total; total += t.lights; }
-    const pos = new Float32Array(total * 3), col = new Float32Array(total * 3);
+    const cap = Math.max(1, total);
+    const pos = new Float32Array(cap * 3), col = new Float32Array(cap * 3);
     for (const t of TOWNS) {
       for (let i = 0; i < t.lights; i++) {
         // Denser toward the center, on the square street grid of an American town.
@@ -134,11 +174,15 @@ export class TownLights {
         col[k] = b; col[k + 1] = b * (0.62 + 0.3 * warm); col[k + 2] = b * (0.3 + 0.55 * warm * warm);
       }
     }
-    const g = new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-    g.setAttribute('color', new THREE.BufferAttribute(col, 3));
-    this.points = new THREE.Points(g, this.material);
+    const g = makePointQuadGeo();
+    g.setAttribute('aPos', new THREE.InstancedBufferAttribute(pos, 3));
+    g.setAttribute('aCol', new THREE.InstancedBufferAttribute(col, 3));
+    g.instanceCount = total;
+    g.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e9);
+    this.total = total;
+    this.points = new THREE.Mesh(g, this.material);
     this.points.frustumCulled = false; this.points.visible = false;
+    this.points.matrixAutoUpdate = false; this.points.matrixWorldAutoUpdate = false; this.points.updateMatrixWorld(true);
     this.scene.add(this.points);
     this.near = []; this.cursor = 0; this.t = 0;
   }
@@ -148,12 +192,12 @@ export class TownLights {
    * cities: the layer of real buildings, if there is one (it says how far its lit houses reach and how many are in).
    */
   update(dt, dark, cam, exposure = 1, cities = null) {
-    const on = dark > 0.03;
+    const on = dark > 0.03 && this.total > 0;
     this.points.visible = on;
     if (!on) return;
     if (cities) this.uYield.value.set(cam.x, cam.z, cities.R0, 0.5 * cities.nearShare()); else this.uYield.value.w = 0;
-    this.material.opacity = Math.min(1, dark * 1.3);
-    this.material.color.setScalar(1 / Math.sqrt(exposure));   // keep lights from burning out as the eye adapts
+    this.uOpacity.value = Math.min(1, dark * dark * 1.4);
+    this.uColor.value.setScalar(1 / Math.sqrt(exposure));   // keep lights from burning out as the eye adapts
     if (!this.near.length) {
       if ((this.t -= dt) > 0) return;
       this.t = 2.5;
@@ -161,18 +205,22 @@ export class TownLights {
       this.cursor = 0;
       if (!this.near.length) return;
     }
-    const p = this.points.geometry.attributes.position;
-    let changed = false, budget = 2500;
+    const p = this.points.geometry.attributes.aPos;
+    let changed = false, budget = 2500, minI = Infinity, maxI = -1;
     while (budget > 0 && this.near.length) {
       const t = this.near[this.near.length - 1], end = t.start + t.lights;
       let i = Math.max(this.cursor, t.start);
       for (; i < end && budget > 0; i++, budget--) {
         const x = p.getX(i), z = p.getZ(i);
-        const y = isWater(x, z) ? -500 : dem.heightAt(x, z) + 6;
-        if (Math.abs(y - p.getY(i)) > 0.5) { p.setY(i, y); changed = true; }
+        const y = isWater(x, z) ? -500 : groundHeight(x, z) + 6;
+        if (Math.abs(y - p.getY(i)) > 0.5) {
+          p.setY(i, y); changed = true;
+          if (i < minI) minI = i;
+          if (i > maxI) maxI = i;
+        }
       }
       if (i >= end) { this.near.pop(); this.cursor = 0; } else this.cursor = i;
     }
-    if (changed) p.needsUpdate = true;
+    if (changed) { p.clearUpdateRanges(); p.addUpdateRange(minI * 3, (maxI - minI + 1) * 3); p.needsUpdate = true; }
   }
 }

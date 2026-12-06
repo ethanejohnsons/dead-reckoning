@@ -32,7 +32,9 @@ const ML_GRAY = lin('#878b90'), LUT_RED = lin('#a8321e'), STEEL = lin('#5e6166')
 
 // ---------------------------------------------------------------- shared pieces
 
+let cachedConcreteTex = null, cachedEarthTex = null;
 function concreteTexture() {
+  if (cachedConcreteTex) return cachedConcreteTex;
   const N = 512, [C, g] = canvas(N, N, '#ffffff'), rnd = rng(5);
   for (let i = 0; i < 2600; i++) { const v = rnd() < 0.5 ? 0 : 255; g.fillStyle = `rgba(${v},${v},${v},${0.012 + rnd() * 0.02})`; g.fillRect(rnd() * N, rnd() * N, 2 + rnd() * 26, 2 + rnd() * 26); }
   for (let i = 0; i < 26; i++) {                     // stains
@@ -41,8 +43,8 @@ function concreteTexture() {
   }
   g.strokeStyle = 'rgba(40,40,40,0.3)'; g.lineWidth = 1.2;
   for (let k = 0; k <= 4; k++) { g.beginPath(); g.moveTo(k * 128, 0); g.lineTo(k * 128, N); g.moveTo(0, k * 128); g.lineTo(N, k * 128); g.stroke(); }
-  const t = tex(C, true, true); t.wrapS = THREE.RepeatWrapping;
-  return t;
+  const t = tex(C, true, true); t.wrapS = THREE.RepeatWrapping; t.userData.shared = true;
+  return (cachedConcreteTex = t);
 }
 const UV_SCALE = 24;          // meters a tile of the concrete canvas covers
 
@@ -277,10 +279,11 @@ function valueNoise(seed) {
 }
 /** A plain tiling grain for bare ground: gravel, sand, asphalt (their color is on the corners). */
 function earthTexture() {
+  if (cachedEarthTex) return cachedEarthTex;
   const N = 256, [C, g] = canvas(N, N, '#f2f2f2'), rnd = rng(11);
   for (let i = 0; i < 6000; i++) { const v = rnd() < 0.55 ? 0 : 255, sz = 1 + rnd() * 4; g.fillStyle = `rgba(${v},${v},${v},${0.03 + rnd() * 0.06})`; g.fillRect(rnd() * N, rnd() * N, sz, sz); }
-  const t = tex(C, true, true); t.wrapS = THREE.RepeatWrapping;
-  return t;
+  const t = tex(C, true, true); t.wrapS = THREE.RepeatWrapping; t.userData.shared = true;
+  return (cachedEarthTex = t);
 }
 const EARTH_SCALE = 14;        // meters a tile of the grain covers
 

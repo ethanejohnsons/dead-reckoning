@@ -13,6 +13,7 @@
 // The craft's position r is the point the vehicle turns about (spec.pivot above its base).
 // On the ground (`landed`) it rides the turning Earth; guidance() is the "fly me to orbit" autopilot.
 
+import { clamp } from '../core/noise.js';
 import {
   D2R, RE, RM, MU_E, MU_M, ATMO_TOP, G0, geoToEci, eciToGeo, groundVel, enu, moonPos, moonVel, MOON_SOI, dot, len,
 } from './frames.js';
@@ -41,7 +42,6 @@ export const airDensity = (alt) => (alt < ATMO_TOP ? 1.225 * Math.exp(-Math.max(
 export const airPressure = (alt) => (alt < ATMO_TOP ? Math.exp(-Math.max(alt, 0) / 7200) : 0);      // against sea level
 
 const B = new Array(9), g = [0, 0, 0], va = [0, 0, 0], gv = [0, 0, 0], rm = [0, 0, 0], mv = [0, 0, 0], rel = [0, 0, 0], vrel = [0, 0, 0], geo = {}, el = {};
-const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
 
 export class Rocket {
   constructor(id = 'saturnv') {
@@ -236,8 +236,8 @@ export class Rocket {
     if (this.crashed) return;
     const c = env.clock;
     if (this.landed) { this.t += dt; this.ride(c); this.data(c, env); return; }
-    coast(c, this.t, this.r, this.v, dt);
-    this.t += dt; if (this.lifted) this.met += dt;
+    const done = coast(c, this.t, this.r, this.v, dt);
+    this.t += done; if (this.lifted) this.met += done;
     this.heat = 0; this.q = 0; this.mach = 0; this.accel = 0; this.gLoad = 0;
     this.aim(c);
     this.contact(c, env);

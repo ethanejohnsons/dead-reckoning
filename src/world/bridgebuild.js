@@ -19,6 +19,8 @@
 // Every tile that holds part of a bridge assembles all of it and reaches the same heights, so the parts
 // built by different tiles join.
 
+import { inRing } from './mvt.js';
+
 const KIND_ROAD = 0, KIND_RAIL = 1, KIND_PATH = 2;
 // class -> kind, half the width of the made way (m), rank (0 lane .. 3 freeway)
 const SPEC = {
@@ -256,7 +258,7 @@ function meet(ax, az, bx, bz, cx, cz, dx, dz) {
 }
 function inRings(x, z, rings) {
   let c = false;
-  for (const p of rings) for (let i = 0, n = p.length, j = n - 2; i < n; j = i, i += 2) if ((p[i + 1] > z) !== (p[j + 1] > z) && x < p[i] + ((z - p[i + 1]) / (p[j + 1] - p[i + 1])) * (p[j] - p[i])) c = !c;
+  for (const p of rings) if (inRing(x, z, p)) c = !c;
   return c;
 }
 const tkey = (dx, dy) => dx + ',' + dy;
@@ -468,8 +470,9 @@ export function assemble(tiles, size, maxR = 3, origin = null) {
           let best = Infinity;
           for (let a = 0, m = p.length, b = m - 2; a < m; b = a, a += 2) {
             const ex = p[a] - p[b], ez = p[a + 1] - p[b + 1], l2 = ex * ex + ez * ez || 1, t = Math.min(1, Math.max(0, ((lx - p[b]) * ex + (lz - p[b + 1]) * ez) / l2));
-            // (an edge that lies along the tile's rim is where the outline was cut, not the side of the bridge)
-            if ((Math.abs(p[a]) < 0.5 && Math.abs(p[b]) < 0.5) || (Math.abs(p[a + 1]) < 0.5 && Math.abs(p[b + 1]) < 0.5)) continue;
+            // (an edge that lies along any of the tile's 4 rims is where the outline was cut, not the side of the bridge)
+            if ((Math.abs(p[a]) < 0.5 && Math.abs(p[b]) < 0.5) || (Math.abs(p[a + 1]) < 0.5 && Math.abs(p[b + 1]) < 0.5)
+              || (Math.abs(p[a] - size) < 0.5 && Math.abs(p[b] - size) < 0.5) || (Math.abs(p[a + 1] - size) < 0.5 && Math.abs(p[b + 1] - size) < 0.5)) continue;
             const dd = Math.hypot(p[b] + ex * t - lx, p[b + 1] + ez * t - lz); if (dd < best) best = dd;
           }
           d.push(best); const id = dx + ',' + dy + ',' + k; ids.set(id, (ids.get(id) || 0) + 1);
@@ -871,14 +874,14 @@ export function buildBridges(plan, H, detail, o, urban = true) {
   // A narrow deck that runs along a wider one (the sidewalk of a road bridge, mapped as a line of its own) is part of
   // that structure: it takes that deck's height, easing back to its own where the two part.
   {
-    const e = [0, 0, 0, 0, 0, 0, 0, 0];
+    const e = [0, 0, 0, 0, 0, 0, 0, 0, 0];
     for (const c of chains) {
       if (c.box[0] > size + 400 || c.box[2] < -400 || c.box[1] > size + 400 || c.box[3] < -400) continue;
-      const n = c.n, dh = new Float32Array(n).fill(NaN); let on = 0, id = -1; const votes = new Map();
+      const n = c.n, dh = new Float32Array(n).fill(NaN); let on = 0;
       for (let i = 0; i < n; i++) {
         const a = Math.max(0, i - 1), b = Math.min(n - 1, i + 1), tx = c.X[b] - c.X[a], tz = c.Z[b] - c.Z[a], l = Math.hypot(tx, tz) || 1;
         beside(c, c.X[i], c.Z[i], -tz / l, tx / l, c.h[i], e, c.S[i]);
-        if (e[5] >= 0 && e[7] && chains[e[5]].hw > c.hw + 0.5) { dh[i] = e[6] - c.h[i]; on++; votes.set(e[5], (votes.get(e[5]) || 0) + 1); }
+        if (e[5] >= 0 && e[7] && chains[e[5]].hw > c.hw + 0.5) { dh[i] = e[6] - c.h[i]; on++; }
       }
       if (on < 0.6 * n) continue;
       // carry the offset out from the stretch that runs alongside, fading over 40 m

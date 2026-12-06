@@ -30,13 +30,78 @@
 //
 // The CPU mirror reads back a small copy of the sky-view table (the probe), a frame or two late.
 
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import * as TSL from 'three/tsl';
 import { ENV } from '../core/env.js';
 import { PROBE_W, PROBE_H, SKY_HORIZON_V } from './skylut.js';
 
 export const ATMO_UNIFORMS = ['uSkySun', 'uSkyOvc', 'uSkyP', 'uHaze', 'uHorizon', 'tAtmSky', 'tAtmAP', 'uAtmSky', 'uAtmAP', 'uSkySH'];
 
 const SLOT_K = 26;        // how fast the overcast closes in above the horizon (per unit of dir.y)
+
+/** TSL: Sky light on a surface facing `n` (world axes), as irradiance / pi. */
+export const skyIrradianceTSL = TSL.Fn(([n]) => {
+  const sh = ENV.uSkySH;
+  const e = sh.element(0)
+    .add(sh.element(1).mul(n.y))
+    .add(sh.element(2).mul(n.z))
+    .add(sh.element(3).mul(n.x))
+    .add(sh.element(4).mul(n.x.mul(n.y)))
+    .add(sh.element(5).mul(n.y.mul(n.z)))
+    .add(sh.element(6).mul(n.z.mul(n.z).mul(3.0).sub(1.0)))
+    .add(sh.element(7).mul(n.x.mul(n.z)))
+    .add(sh.element(8).mul(n.x.mul(n.x).sub(n.y.mul(n.y))));
+  return TSL.max(e, sh.element(0).mul(0.12));
+});
+
+/** TSL: The sky radiance in world direction `dir` (from the sky-view LUT, mixed with overcast/murk). */
+export const skyRadianceTSL = TSL.Fn(([dir]) => {
+  const dip = ENV.uAtmSky.x;
+  const s = dir.y.add(dip);
+  const vUp = TSL.float(SKY_HORIZON_V).add(TSL.float(1 - SKY_HORIZON_V).mul(TSL.sqrt(TSL.max(s, 0.0).div(dip.add(1.0)))));
+  const vDn = TSL.float(SKY_HORIZON_V).sub(TSL.float(SKY_HORIZON_V).mul(TSL.sqrt(TSL.max(s.negate(), 0.0).div(TSL.float(1.0).sub(dip)))));
+  const v = TSL.select(s.greaterThanEqual(0.0), vUp, vDn);
+  const u = TSL.atan(dir.x, dir.z.add(1e-6)).mul(0.15915494).add(0.5);
+  const col = ENV.tAtmSky.sample(TSL.vec2(u, v)).level(0).rgb.mul(ENV.uSkyP.y);
+  const cz = TSL.max(dir.y, 0.0);
+  const ovc = ENV.uSkyOvc.mul(cz.mul(0.25).add(0.75));
+  const w = ENV.uSkyP.z.mul(TSL.float(1.0).sub(ENV.uAtmSky.y.mul(TSL.exp(cz.mul(-SLOT_K)))));
+  return TSL.mix(col, ovc, w);
+});
+
+/** TSL: Fraction of light surviving the path from `worldPos` to `camPos`, per RGB channel. */
+export const atmosphereTransmittanceTSL = TSL.Fn(([camPos, worldPos]) => {
+  const d = TSL.distance(camPos, worldPos);
+  const H = ENV.uHaze.y;
+  const dy = worldPos.y.sub(camPos.y);
+  const a0 = TSL.exp(TSL.max(camPos.y, 0.0).negate().div(H));
+  const a1 = TSL.exp(TSL.max(worldPos.y, 0.0).negate().div(H));
+  const avg = TSL.select(TSL.abs(dy).lessThan(5.0), a0, a0.sub(a1).mul(H).div(TSL.select(TSL.abs(dy).lessThan(1e-4), TSL.float(1.0), dy)));
+  const ray = TSL.exp(TSL.max(camPos.y, 0.0).add(TSL.max(worldPos.y, 0.0)).mul(-0.5 / 8000.0));
+  const ext = ENV.uHaze.x.mul(avg).add(ENV.uHaze.z.mul(ray).mul(TSL.vec3(5.802e-6, 13.558e-6, 33.1e-6)));
+  return TSL.exp(ext.mul(d.negate()));
+});
+
+/** TSL: Color of the haze between camera and distance `dist` along unit direction `dir`. */
+export const atmosphereInscatterTSL = TSL.Fn(([dir, dist]) => {
+  const slices = ENV.uAtmAP.x;
+  const w = TSL.clamp(TSL.log(TSL.max(dist, 1.0)).sub(ENV.uAtmAP.y).mul(ENV.uAtmAP.z), 0.0, slices.sub(1.0));
+  const k = TSL.floor(w);
+  const u = TSL.atan(dir.x, dir.z.add(1e-6)).mul(0.15915494).add(0.5);
+  const v = TSL.clamp(TSL.float(0.5).add(TSL.sign(dir.y).mul(TSL.sqrt(TSL.abs(dir.y))).mul(0.5)), ENV.uAtmAP.w, TSL.float(1.0).sub(ENV.uAtmAP.w));
+  const a = ENV.tAtmAP.sample(TSL.vec2(u, k.add(v).div(slices))).level(0).rgb;
+  const b = ENV.tAtmAP.sample(TSL.vec2(u, TSL.min(k.add(1.0), slices.sub(1.0)).add(v).div(slices))).level(0).rgb;
+  return TSL.mix(a, b, w.sub(k)).mul(ENV.uSkyP.y);
+});
+
+/** TSL: Apply aerial perspective & transmittance to `col` seen from `camPos` at `worldPos`. */
+export const applyAtmosphereTSL = TSL.Fn(([col, camPos, worldPos]) => {
+  const T = atmosphereTransmittanceTSL(camPos, worldPos);
+  const v = worldPos.sub(camPos);
+  const d = TSL.length(v);
+  const ins = atmosphereInscatterTSL(v.div(TSL.max(d, 1e-3)), d);
+  return col.mul(T).add(ins.mul(TSL.vec3(1.0).sub(T)));
+});
 
 /** Sky light alone (a part of ATMO_GLSL): for a shader stage that wants skyIrradiance() and nothing else. Needs the uniform uSkySH. */
 export const SKY_SH_GLSL = /* glsl */`
@@ -195,40 +260,69 @@ export function skyMeans(out) {
 
 const SH_OUT = [1 * 0.282095, (2 / 3) * 0.488603, (2 / 3) * 0.488603, (2 / 3) * 0.488603, 0.25 * 1.092548, 0.25 * 1.092548, 0.25 * 0.315392, 0.25 * 1.092548, 0.25 * 0.546274];
 const acc = new Float64Array(27);
-/**
- * Fit order-2 spherical harmonics to the sky as it is now (murk and gain included) with the ground's
- * bounce (a THREE.Color: radiance of the lower hemisphere) below, and publish them cosine-convolved in
- * ENV.uSkySH so that skyIrradiance(n) is irradiance / pi. scale and gray tune the result (see sky.js).
- */
-export function fitSkyIrradiance(ground, scale = 1, gray = 0) {
-  acc.fill(0);
+const skyAcc = new Float64Array(27);
+const shB = new Float64Array(9);
+// Precomputed upper-hemisphere sample directions & quadrature weights for fitSkyIrradiance (zero per-frame trig/allocs).
+const SH_SAMPLES = new Float64Array(PROBE_H * PROBE_W * 13);
+{
   const dA = (2 * Math.PI) / PROBE_W;
+  let o = 0;
   for (let j = 0; j < PROBE_H; j++) {
     const y0 = (j / PROBE_H) ** 2, y1 = ((j + 1) / PROBE_H) ** 2, y = ((j + 0.5) / PROBE_H) ** 2, h = Math.sqrt(1 - y * y), w = (y1 - y0) * dA;
     for (let i = 0; i < PROBE_W; i++) {
       const az = ((i + 0.5) / PROBE_W - 0.5) * 2 * Math.PI, x = Math.sin(az) * h, z = Math.cos(az) * h;
-      skyRadiance(x, y, z, tmp);
-      const b = [0.282095, 0.488603 * y, 0.488603 * z, 0.488603 * x, 1.092548 * x * y, 1.092548 * y * z, 0.315392 * (3 * z * z - 1), 1.092548 * x * z, 0.546274 * (x * x - y * y)];
-      for (let k = 0; k < 9; k++) { acc[k * 3] += tmp.r * b[k] * w; acc[k * 3 + 1] += tmp.g * b[k] * w; acc[k * 3 + 2] += tmp.b * b[k] * w; }
+      SH_SAMPLES[o++] = x; SH_SAMPLES[o++] = y; SH_SAMPLES[o++] = z; SH_SAMPLES[o++] = w;
+      SH_SAMPLES[o++] = 0.282095 * w; SH_SAMPLES[o++] = 0.488603 * y * w; SH_SAMPLES[o++] = 0.488603 * z * w;
+      SH_SAMPLES[o++] = 0.488603 * x * w; SH_SAMPLES[o++] = 1.092548 * x * y * w; SH_SAMPLES[o++] = 1.092548 * y * z * w;
+      SH_SAMPLES[o++] = 0.315392 * (3 * z * z - 1) * w; SH_SAMPLES[o++] = 1.092548 * x * z * w; SH_SAMPLES[o++] = 0.546274 * (x * x - y * y) * w;
     }
   }
-  // The ground: constant over the lower hemisphere, which only the first two terms see.
-  const g = [ground.r, ground.g, ground.b];
-  for (let c = 0; c < 3; c++) { acc[c] += g[c] * 0.282095 * 2 * Math.PI; acc[3 + c] += g[c] * 0.488603 * -Math.PI; }
-  const u = ENV.uSkySH.value;
+}
+
+function publishSH(src, ground, scale, gray) {
+  const gr = ground.r, gg0 = ground.g, gb = ground.b;
+  const c0 = 0.282095 * 2 * Math.PI, c1 = 0.488603 * -Math.PI;
+  const u = ENV.uSkySH.array;
   for (let k = 0; k < 9; k++) {
-    let r = acc[k * 3] * SH_OUT[k] * scale, gg = acc[k * 3 + 1] * SH_OUT[k] * scale, b = acc[k * 3 + 2] * SH_OUT[k] * scale;
-    const l = r * 0.25 + gg * 0.6 + b * 0.15;
-    r += (l - r) * gray; gg += (l - gg) * gray; b += (l - b) * gray;
-    st.sh[k * 3] = r; st.sh[k * 3 + 1] = gg; st.sh[k * 3 + 2] = b;
-    u[k].set(r, gg, b);
+    const k3 = k * 3, f = SH_OUT[k] * scale;
+    let r = (src[k3] + (k === 0 ? gr * c0 : k === 1 ? gr * c1 : 0)) * f;
+    let g = (src[k3 + 1] + (k === 0 ? gg0 * c0 : k === 1 ? gg0 * c1 : 0)) * f;
+    let b = (src[k3 + 2] + (k === 0 ? gb * c0 : k === 1 ? gb * c1 : 0)) * f;
+    const l = r * 0.25 + g * 0.6 + b * 0.15;
+    r += (l - r) * gray; g += (l - g) * gray; b += (l - b) * gray;
+    st.sh[k3] = r; st.sh[k3 + 1] = g; st.sh[k3 + 2] = b;
+    u[k].set(r, g, b);
   }
+}
+
+/**
+ * Fit order-2 spherical harmonics to the sky as it is now (murk and gain included) with the ground's
+ * bounce (a THREE.Color: radiance of the lower hemisphere) below, and publish them cosine-convolved in
+ * ENV.uSkySH so that skyIrradiance(n) is irradiance / pi. When reuseSky is true, reuses the upper-hemisphere
+ * sky integral just computed and only updates the lower-hemisphere ground bounce term.
+ */
+export function fitSkyIrradiance(ground, scale = 1, gray = 0, reuseSky = false) {
+  if (!reuseSky) {
+    acc.fill(0);
+    for (let o = 0; o < SH_SAMPLES.length; o += 13) {
+      skyRadiance(SH_SAMPLES[o], SH_SAMPLES[o + 1], SH_SAMPLES[o + 2], tmp);
+      const r = tmp.r, g = tmp.g, b = tmp.b;
+      for (let k = 0; k < 9; k++) {
+        const bw = SH_SAMPLES[o + 4 + k], k3 = k * 3;
+        acc[k3] += r * bw; acc[k3 + 1] += g * bw; acc[k3 + 2] += b * bw;
+      }
+    }
+    skyAcc.set(acc);
+  }
+  publishSH(skyAcc, ground, scale, gray);
 }
 
 /** CPU mirror of skyIrradiance(). */
 export function skyIrradiance(nx, ny, nz, out) {
-  const s = st.sh, b = [1, ny, nz, nx, nx * ny, ny * nz, 3 * nz * nz - 1, nx * nz, nx * nx - ny * ny];
+  const s = st.sh;
+  shB[0] = 1; shB[1] = ny; shB[2] = nz; shB[3] = nx; shB[4] = nx * ny;
+  shB[5] = ny * nz; shB[6] = 3 * nz * nz - 1; shB[7] = nx * nz; shB[8] = nx * nx - ny * ny;
   let r = 0, g = 0, bl = 0;
-  for (let k = 0; k < 9; k++) { r += s[k * 3] * b[k]; g += s[k * 3 + 1] * b[k]; bl += s[k * 3 + 2] * b[k]; }
+  for (let k = 0; k < 9; k++) { const bk = shB[k], k3 = k * 3; r += s[k3] * bk; g += s[k3 + 1] * bk; bl += s[k3 + 2] * bk; }
   return out.setRGB(Math.max(r, s[0] * 0.12), Math.max(g, s[1] * 0.12), Math.max(bl, s[2] * 0.12));
 }

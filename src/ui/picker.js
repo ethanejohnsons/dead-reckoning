@@ -5,9 +5,10 @@
 const picks = [];
 let openPick = null;
 const SEARCH_FROM = 16;        // lists at least this long get a search box
+const RENDER_CAP = 200;        // cap DOM rows for huge lists (5,000+ airfields) so open/search stay instant
 /** Lower case, without accents or periods: "montreal" finds Montréal, "st paul" finds St. Paul. */
 const fold = (s) => String(s).normalize('NFD').replace(/[\u0300-\u036f.]/g, '').toLowerCase();
-const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+export const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
 class Pick {
   constructor(sel, o) {
@@ -32,28 +33,33 @@ class Pick {
   open() {
     openPick?.close();
     const sel = this.sel, search = sel.options.length >= SEARCH_FROM;
-    const item = (op) => {
-      const sub = this.o.describe?.(op.value);
-      // A hint beside the code (an airfield's city), left out where the name already says it.
+    // Build a lightweight item index once per open so 5,000-entry lists only mount <= RENDER_CAP DOM nodes.
+    const items = this.items = [];
+    const addOpt = (op, group) => {
+      const sub = this.o.describe?.(op.value) || '', text = op.textContent;
       let hint = this.o.hint?.(op.value) || '';
-      if (hint && fold(op.textContent).includes(fold(hint))) hint = '';
-      return `<div class="pick-opt${op.selected ? ' sel' : ''}" role="option" aria-selected="${op.selected}" data-v="${esc(op.value)}" data-find="${esc(op.dataset.find || '')}"><span class="pick-n">${esc(op.textContent)}</span>` +
-        `${this.o.code ? `<span class="pick-c">${hint ? `<span class="pick-h">${esc(hint)}</span>` : ''}${esc(op.value)}</span>` : ''}${sub ? `<span class="pick-s">${esc(sub)}</span>` : ''}</div>`;
+      const fText = fold(text);
+      if (hint && fText.includes(fold(hint))) hint = '';
+      const find = op.dataset.find || '';
+      items.push({ v: op.value, text, hint, sub, group, sel: op.selected, hay: search ? fold(`${text} ${op.value} ${find} ${group}`) : '' });
     };
-    let html = '';
-    for (const ch of sel.children) html += ch.tagName === 'OPTGROUP' ? `<div class="pick-g">${esc(ch.label)}</div>` + [...ch.children].map(item).join('') : item(ch);
+    for (const ch of sel.children) {
+      if (ch.tagName === 'OPTGROUP') { for (const op of ch.children) addOpt(op, ch.label); }
+      else addOpt(ch, '');
+    }
     const pop = this.pop = document.createElement('div');
     pop.className = 'pick-pop';
     pop.innerHTML = (search ? `<input class="pick-q" type="search" placeholder="${esc(this.o.placeholder || 'Search')}" aria-label="${esc(this.o.placeholder || 'Search')}" autocomplete="off" spellcheck="false" />` : '') +
-      `<div class="pick-list" role="listbox" tabindex="-1">${html}<div class="pick-none" hidden>Nothing matches.</div></div>`;
+      '<div class="pick-list" role="listbox" tabindex="-1"></div>';
     document.body.appendChild(pop);
     this.list = pop.querySelector('.pick-list'); this.q = pop.querySelector('.pick-q'); this.typed = ''; this.typedAt = 0;
-    this.rows = [...this.list.querySelectorAll('.pick-opt')];
+    this.renderRows('');
     this.place();
-    this.setActive(this.rows.findIndex((r) => r.classList.contains('sel')), true);
+    const selIdx = this.rows.findIndex((r) => r.classList.contains('sel'));
+    if (selIdx >= 0) this.setActive(selIdx, true);
 
     pop.addEventListener('click', (e) => { const r = e.target.closest('.pick-opt'); if (r) this.choose(r.dataset.v); });
-    pop.addEventListener('pointermove', (e) => { const r = e.target.closest('.pick-opt'); if (r) this.setActive(this.rows.indexOf(r)); });
+    pop.addEventListener('pointermove', (e) => { const r = e.target.closest('.pick-opt'); if (r) this.setActive(+r.dataset.i); });
     pop.addEventListener('keydown', (e) => this.key(e));
     this.q?.addEventListener('input', () => this.filter(this.q.value));
     this.outside = (e) => { if (!pop.contains(e.target) && !this.btn.contains(e.target) && !this.btn.parentElement.contains(e.target)) this.close(); };
@@ -64,25 +70,53 @@ class Pick {
     (this.q || this.list).focus({ preventScroll: true });
   }
 
+  renderRows(query) {
+    const words = query ? fold(query).split(/\s+/).filter(Boolean) : [];
+    const cap = this.items.length > RENDER_CAP ? RENDER_CAP : this.items.length;
+    const matched = [];
+    let total = 0, selItem = null;
+    for (let i = 0; i < this.items.length; i++) {
+      const it = this.items[i];
+      if (words.length && !words.every((w) => it.hay.includes(w))) continue;
+      total++;
+      if (matched.length < cap) matched.push(it);
+      else if (it.sel) selItem = it;
+    }
+    if (selItem) matched.unshift(selItem);
+    let html = '', lastG = null, idx = 0;
+    for (const it of matched) {
+      if (it.group && it.group !== lastG) { html += `<div class="pick-g">${esc(it.group)}</div>`; lastG = it.group; }
+      html += `<div class="pick-opt${it.sel ? ' sel' : ''}" role="option" aria-selected="${it.sel}" data-i="${idx++}" data-v="${esc(it.v)}"><span class="pick-n">${esc(it.text)}</span>` +
+        `${this.o.code ? `<span class="pick-c">${it.hint ? `<span class="pick-h">${esc(it.hint)}</span>` : ''}${esc(it.v)}</span>` : ''}${it.sub ? `<span class="pick-s">${esc(it.sub)}</span>` : ''}</div>`;
+    }
+    if (!matched.length) html = '<div class="pick-none">Nothing matches.</div>';
+    else if (total > matched.length) html += `<div class="pick-none">Showing ${matched.length} of ${total.toLocaleString('en-US')} — type to search</div>`;
+    this.list.innerHTML = html;
+    this.rows = [...this.list.querySelectorAll('.pick-opt')];
+    this.act = -1;
+  }
+
   /** Put the list under the button, or above it when there is more room there (the title screen's sit at the bottom). */
   place() {
     // Sideways it lines up with the button; up and down it clears the whole labeled field the button sits in.
     const r = this.btn.getBoundingClientRect(), f = (this.btn.closest('label') || this.btn).getBoundingClientRect();
     const s = this.pop.style, vh = innerHeight, vw = innerWidth, gap = 6, edge = 8;
+    const popH = this.pop.scrollHeight, popW = Math.max(r.width, this.pop.offsetWidth);
     const below = vh - f.bottom - gap - edge, above = f.top - gap - edge;
-    const up = below < Math.min(this.pop.scrollHeight, vh * 0.5) && above > below;
+    const up = below < Math.min(popH, vh * 0.5) && above > below;
     this.pop.classList.toggle('up', up);
     s.minWidth = `${Math.round(r.width)}px`;
     s.maxHeight = `${Math.round(Math.max(140, Math.min(up ? above : below, vh * 0.66)))}px`;
-    s.left = `${Math.round(Math.max(edge, Math.min(r.left, vw - this.pop.offsetWidth - edge)))}px`;
+    s.left = `${Math.round(Math.max(edge, Math.min(r.left, vw - popW - edge)))}px`;
     if (up) { s.top = 'auto'; s.bottom = `${Math.round(vh - f.top + gap)}px`; } else { s.bottom = 'auto'; s.top = `${Math.round(f.bottom + gap)}px`; }
   }
 
-  visible() { return this.rows.filter((r) => !r.hidden); }
+  visible() { return this.rows; }
 
   setActive(i, center) {
     const row = this.rows[i];
-    if (!row || row.hidden) return;
+    if (!row) return;
+    if (i === this.act && !center) return;
     this.rows[this.act]?.classList.remove('act');
     this.act = i; row.classList.add('act');
     // Keep it in view by moving the list alone (scrollIntoView would also try to scroll the page).
@@ -94,20 +128,8 @@ class Pick {
 
   /** Show the rows whose name, code, group or search words (an option's data-find: an airfield's city) hold every word typed. */
   filter(text) {
-    const words = fold(text).split(/\s+/).filter(Boolean);
-    let group = null, groupName = '', any = false, anyAtAll = false;
-    for (const el of this.list.children) {
-      if (el.classList.contains('pick-g')) { if (group) group.hidden = !any; group = el; groupName = el.textContent; any = false; continue; }
-      if (!el.classList.contains('pick-opt')) continue;
-      const hay = el._hay || (el._hay = fold(`${el.textContent} ${el.dataset.v} ${el.dataset.find} ${groupName}`));
-      el.hidden = !words.every((w) => hay.includes(w));
-      if (!el.hidden) { any = true; anyAtAll = true; }
-    }
-    if (group) group.hidden = !any;
-    this.list.querySelector('.pick-none').hidden = anyAtAll;
-    this.rows[this.act]?.classList.remove('act'); this.act = -1;
-    const first = this.rows.findIndex((r) => !r.hidden);
-    if (first >= 0) this.setActive(first);
+    this.renderRows(text);
+    if (this.rows.length) this.setActive(0);
     this.list.scrollTop = 0;
   }
 

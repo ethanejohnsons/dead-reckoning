@@ -24,70 +24,60 @@
 //
 // Tiles are fetched, decoded and reduced to their mip chains in a worker; the frame only pays for the upload.
 
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import * as TSL from 'three/tsl';
 import { pixelX, pixelY, metersPerPixel, toLatLon, REGION } from './geo.js';
 import { groundHeight } from './terrain.js';
 import { uploads } from '../render/budget.js';
 import { ENV } from '../core/env.js';
+import { uSharedVal, uSharedArr as uArr, uSharedTexArray, isWebGPU } from '../render/tsl.js';
 
 export const IMAGERY_ATTRIBUTION = 'Imagery: Sentinel-2 cloudless (s2maps.eu) by EOX IT Services GmbH, contains modified Copernicus Sentinel data 2016 & 2017'
-  + '<br>Aerial imagery: USDA NAIP orthoimagery. Map services and data available from U.S. Geological Survey, National Geospatial Program';
+  + '<br>Aerial imagery: Esri, Maxar, Earthstar Geographics, USDA, USGS, and the GIS User Community';
 
 export const IMG_LEVELS = 7;          // satellite levels: zoom 14 (about 7 m per pixel here) down to zoom 8
 export const IMG_FINE_Z = 14;
-const FINE_MAX = 3;                   // aerial levels at most: zoom 17, 16, 15
-const TILE = 256, MIPS = 6;           // each tile carries mips down to 8 x 8
+const FINE_MAX = 4;                   // aerial levels at most: zoom 18, 17, 16, 15
+const TILE = 256, MIPS = 7;           // each tile carries mips down to 4 x 4 (covers LOW_M cleanly even at z18)
 const XOFF = 262144;                  // see Imagery.key
 const PYRAMID = (() => { let n = 0; for (let k = 0; k < MIPS; k++) n += (TILE >> k) ** 2 * 4; return n; })();
-const LOW_M = 27;                     // meters: the scale at which the satellite's color and the survey's detail are joined
-const FADE_S = 0.6;                   // seconds a tile takes to appear
-const EDGE = 0.72;                    // a level starts giving way to the next at this fraction of the radius it is sure to cover
+const LOW_M = 20;                     // meters: the scale at which the satellite's color and the aerial detail are joined
+const DETAIL_CUTOFF_M = 28;           // screen pixel footprint beyond which aerial detail adds nothing
+const FADE_S = 0.5;                   // seconds a tile takes to appear
+const EDGE = 0.80;                    // a level starts giving way to the next at this fraction of the radius it is sure to cover
+const MIP_BIAS = 0.62;                // sharper than 1:1 footprint under TAA + anisotropic filtering
 const LEAD_S = 6, LEAD_MAX = 0.3;     // the aerial levels are centered this many seconds of flight ahead (at most this fraction of their half-width)
-const MAX_UPLOADS = 8, UPLOAD_MS = 3; // tiles a frame, and the time they may take
-const MERC = 2 * Math.PI * 6378137;
+const MAX_UPLOADS = 12, UPLOAD_MS = 4; // tiles a frame, and the time they may take
 
-// Where the aerial surveys reach: the United States and its territories, as boxes [south, north, west, east]
-// (generous at the borders: the servers answer "no such tile" just beyond them, and that is remembered).
-// The contiguous states, Alaska (and the Aleutians beyond the 180th meridian), Hawaii, Puerto Rico and the
-// Virgin Islands, Guam and the Northern Marianas, American Samoa.
-const COVERAGE = [[24.3, 49.6, -125.5, -66.5], [51, 71.8, -180, -129.5], [51, 54, 172, 180], [18.5, 22.6, -161, -154.5], [17.5, 18.8, -67.6, -64.3], [13, 20.8, 144.4, 146.3], [-14.7, -10.9, -171.3, -168]];
-/** Is this place where the aerial surveys have pictures? */
-export const aerialCovers = (lat, lon) => COVERAGE.some((b) => lat > b[0] && lat < b[1] && lon > b[2] && lon < b[3]);
+/** Is this place where the global Web Mercator aerial layer has pictures? */
+export const aerialCovers = (lat, _lon) => lat > -85 && lat < 85;
 /** A tile's column in its zoom's grid: the columns of a window across the 180th meridian run on round the earth (geo.js). */
 const col = (x, z) => { const n = 2 ** z; return ((x % n) + n) % n; };
 
 // One entry per server. `max` caps the requests in flight; `n` is tiles per side of one request.
 const SOURCES = {
   s2: { max: 6, timeout: 20000, n: 1, url: (z, x, y) => `https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless_3857/default/g/${z}/${y}/${col(x, z)}.jpg` },
-  // The National Map's cached base map: fast, but it stops at zoom 16 (1.7 m per pixel at 45 N).
-  usgs: { max: 6, timeout: 20000, n: 1, url: (z, x, y) => `https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/${z}/${y}/${col(x, z)}` },
-  // Zoom 17 only exists as a dynamic service: slow (2 to 30 s a request), so it is asked for a block of 4 x 4
-  // tiles at a time, two requests at once at the most, and the game never waits for it.
-  naip: {
-    max: 2, timeout: 40000, n: 4,
-    url: (z, x, y) => {
-      const w = MERC / 2 ** z, x0 = -MERC / 2 + col(x, z) * w, y1 = MERC / 2 - y * w;
-      return 'https://imagery.nationalmap.gov/arcgis/rest/services/USGSNAIPPlus/ImageServer/exportImage'
-        + `?bbox=${x0.toFixed(3)},${(y1 - 4 * w).toFixed(3)},${(x0 + 4 * w).toFixed(3)},${y1.toFixed(3)}`
-        + '&bboxSR=3857&imageSR=3857&size=1024,1024&format=jpg&interpolation=RSP_BilinearInterpolation&f=image';
-    },
-  },
+  // Global pre-cached high-res aerial/satellite mosaic (0.3-1.7 m/px across z18-z15).
+  // `blankTile=false` makes uncached ocean/remote high-zoom tiles return 404 instead of a placeholder graphic,
+  // so the shader seamlessly falls through to the next coarser cached zoom level.
+  esri: { max: 8, timeout: 15000, n: 1, url: (z, x, y) => `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${z}/${y}/${col(x, z)}?blankTile=false` },
 };
 
 /** What each graphics setting buys: tiles per side of every level's window, the aerial zooms, the filtering. */
 const QUALITY = {
-  low: { tiles: 4, fine: [16, 15], aniso: 4 },          //  48 MB of texture
-  med: { tiles: 6, fine: [16, 15], aniso: 8 },          // 108 MB
-  high: { tiles: 8, fine: [17, 16, 15], aniso: 16 },    // 213 MB
+  low: { tiles: 4, fine: [16, 15], aniso: 4 },              //  48 MB of texture
+  med: { tiles: 6, fine: [17, 16, 15], aniso: 8 },          // 120 MB
+  high: { tiles: 8, fine: [18, 17, 16, 15], aniso: 16 },    // 235 MB (0.42 m/px on runway / low flight)
+  ultra: { tiles: 8, fine: [18, 17, 16, 15], aniso: 16 },   // 235 MB
 };
 
 // Uniforms of its own, beside the ones core/env.js already holds (tImagery, uImgA, uImgC, uImgOn, uPixAngle).
 Object.assign(ENV, {
-  tImgFade: { value: null },                                                                  // r: how far each slot has faded in (one texel a tile, one layer a level)
-  uImgFA: { value: Array.from({ length: FINE_MAX }, () => new THREE.Vector4(0, 0, 1, 0)) },   // aerial levels: x0, z0, 1/extent, radius covered for certain (0: no such level)
-  uImgFC: { value: Array.from({ length: FINE_MAX }, () => new THREE.Vector4()) },             // their center x, z; the mip that holds LOW_M; their layer
-  uImgCam: { value: new THREE.Vector2() },                                                    // the camera, on the ground plane
-  uImgM: { value: new THREE.Vector3(7, 6000, 2) },                                            // satellite level 0: meters per texel, radius covered for certain, the mip that holds LOW_M
+  tImgFade: uSharedTexArray(null),                                                            // r: how far each slot has faded in (one texel a tile, one layer a level)
+  uImgFA: uArr(Array.from({ length: FINE_MAX }, () => new THREE.Vector4(0, 0, 1, 0))),   // aerial levels: x0, z0, 1/extent, radius covered for certain (0: no such level)
+  uImgFC: uArr(Array.from({ length: FINE_MAX }, () => new THREE.Vector4())),             // their center x, z; the mip that holds LOW_M; their layer
+  uImgCam: uSharedVal(new THREE.Vector2()),                                              // the camera, on the ground plane
+  uImgM: uSharedVal(new THREE.Vector3(7, 6000, 2)),                                      // satellite level 0: meters per texel, radius covered for certain, the mip that holds LOW_M
 });
 
 // The worker: fetch one image (a tile, or a block of n x n tiles), cut it into tiles and give each its mip chain.
@@ -118,11 +108,15 @@ function pyramid(src, stride, ox, oy) {
   }
   return out;
 }
+const activeStops = new Set();
 onmessage = async (e) => {
+  if (e.data.type === 'abort') { for (const s of activeStops) s.abort(); activeStops.clear(); return; }
   const { id, url, n, timeout } = e.data, stop = new AbortController(), timer = setTimeout(() => stop.abort(), timeout);
+  activeStops.add(stop);
   try {
     const r = await fetch(url, { signal: stop.signal });
     if (!r.ok) throw r.status;
+    if (r.headers.get('blank-tile') === 'true') throw 404;
     const blob = await r.blob();
     if (!blob.type.startsWith('image/')) throw 415;             // the map servers report some errors as JSON under a 200
     const bmp = await createImageBitmap(blob, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' }), S = TILE * n;
@@ -133,15 +127,18 @@ onmessage = async (e) => {
     for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) tiles.push(pyramid(px, S, i * TILE, j * TILE));
     postMessage({ id, ok: true, bytes: blob.size, tiles }, tiles.map((t) => t.buffer));
   } catch (err) { postMessage({ id, ok: false, status: typeof err === 'number' ? err : 0 }); }
+  activeStops.delete(stop);
   clearTimeout(timer);
 };`;
 
 const now = () => performance.now() / 1000;
 
+const _dstPos = new THREE.Vector3();
+
 export class Imagery {
   /** quality: 'low' | 'med' | 'high' (S.settings.quality). */
   constructor(renderer, quality = 'high') {
-    this.renderer = renderer; this.gl = renderer.getContext();
+    this.renderer = renderer;
     this.queue = new Map();            // request key -> {L, x, y, n, active, prio}: waiting or in flight
     this.ready = [];                   // tiles decoded and waiting for their upload slot
     this.spare = new Map();            // tiles that came in a block but lay outside the window: they may be wanted in a moment
@@ -153,15 +150,31 @@ export class Imagery {
     this.enabled = true; this.epoch = 0; this.msgId = 0;
     this.vel = new THREE.Vector2(); this.prev = null;
     this.blank = new Uint8Array(PYRAMID);
+    this.mipTiles = Array.from({ length: MIPS }, (_, k) => {
+      const w = TILE >> k;
+      const t = new THREE.DataTexture(new Uint8Array(w * w * 4), w, w, THREE.RGBAFormat);
+      t.colorSpace = THREE.SRGBColorSpace;
+      t.flipY = false;
+      t.generateMipmaps = false;
+      t.minFilter = t.magFilter = THREE.LinearFilter;
+      return t;
+    });
     for (const s of Object.values(SOURCES)) { s.active = 0; s.streak = 0; s.pauses = 0; s.pauseUntil = 0; }
     try {
-      this.worker = new Worker(URL.createObjectURL(new Blob([WORKER_SRC], { type: 'text/javascript' })));
+      const blobUrl = URL.createObjectURL(new Blob([WORKER_SRC], { type: 'text/javascript' }));
+      this.worker = new Worker(blobUrl);
+      URL.revokeObjectURL(blobUrl);
+      const fail = () => {
+        this.enabled = false;
+        this.queue.clear(); this.inFlight.clear(); this.ready.length = 0; this.active = 0; this.fading = 0;
+        for (const s of Object.values(SOURCES)) s.active = 0;
+      };
       this.worker.onmessage = (e) => this.arrived(e.data);
-      this.worker.onerror = () => { this.enabled = false; };
+      this.worker.onerror = fail;
+      this.worker.onmessageerror = fail;
     } catch { this.worker = null; this.enabled = false; }      // no workers here: the ground keeps its procedural surface
-    this.texture = new THREE.DataArrayTexture(null, 1, 1, 1);  // handles only: the storage is made (and remade) in alloc()
-    this.fadeTexture = new THREE.DataArrayTexture(null, 1, 1, 1);
-    ENV.tImagery.value = this.texture; ENV.tImgFade.value = this.fadeTexture;
+    this.texture = null;
+    this.fadeTexture = null;
     this.setQuality(quality);
   }
 
@@ -175,7 +188,7 @@ export class Imagery {
     this.T = q.tiles; this.S = q.tiles * TILE;
     this.levels = [];
     for (let l = 0; l < IMG_LEVELS; l++) this.levels.push({ layer: l, src: SOURCES.s2, z: IMG_FINE_Z - l, fine: -1 });
-    q.fine.forEach((z, f) => this.levels.push({ layer: IMG_LEVELS + f, src: z > 16 ? SOURCES.naip : SOURCES.usgs, z, fine: f }));
+    q.fine.forEach((z, f) => this.levels.push({ layer: IMG_LEVELS + f, src: SOURCES.esri, z, fine: f }));
     const n = this.T * this.T;
     for (const L of this.levels) Object.assign(L, { key: new Float64Array(n), state: new Uint8Array(n), arrive: new Float64Array(n), want: true, tx0: null, ty0: null });
     this.fade = new Uint8Array(n * this.levels.length);
@@ -190,6 +203,7 @@ export class Imagery {
   /** Forget everything (the window of the world has moved, or the quality changed): empty textures, nothing in flight counts. */
   reset() {
     this.epoch++;
+    this.worker?.postMessage({ type: 'abort' });
     this.queue.clear(); this.ready.length = 0; this.spare.clear(); this.fails.clear(); this.inFlight.clear();
     this.active = 0; this.fading = 0; this.prev = null; this.vel.set(0, 0);
     for (const s of Object.values(SOURCES)) { s.active = 0; s.streak = 0; s.pauses = 0; s.pauseUntil = 0; }
@@ -199,32 +213,47 @@ export class Imagery {
     const shape = this.S * 100 + this.levels.length;
     if (this.stale !== false || shape !== this.shape) this.alloc();        // (textures nothing has been written to are as good as new)
     this.stale = false; this.shape = shape;
-    for (let f = 0; f < FINE_MAX; f++) ENV.uImgFA.value[f].set(0, 0, 1, 0);
+    for (let f = 0; f < FINE_MAX; f++) ENV.uImgFA.array[f].set(0, 0, 1, 0);
   }
 
-  /** (Re)make the two textures. Storage from texStorage3D starts out zero: transparent black, which reads as "no picture here". */
+  /** (Re)make the two array textures cleanly for both WebGPU and WebGL2 backends. */
   alloc() {
-    const gl = this.gl, r = this.renderer, A = gl.TEXTURE_2D_ARRAY, layers = this.levels.length;
-    const make = (tex, old, levels, format, size, linear) => {
-      if (old) gl.deleteTexture(old);
-      const t = gl.createTexture();
-      r.state.activeTexture(gl.TEXTURE0); r.state.bindTexture(A, t);
-      gl.texStorage3D(A, levels, format, size, size, layers);
-      gl.texParameteri(A, gl.TEXTURE_WRAP_S, gl.REPEAT); gl.texParameteri(A, gl.TEXTURE_WRAP_T, gl.REPEAT);
-      gl.texParameteri(A, gl.TEXTURE_MIN_FILTER, linear ? gl.LINEAR : gl.LINEAR_MIPMAP_LINEAR); gl.texParameteri(A, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-      // The browser clears a level of the storage the first time part of it is written (tens of milliseconds for the
-      // big ones): have that happen now, behind the loading screen, not when the first tile lands in flight.
-      this.renderer.state.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false); this.renderer.state.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false); this.renderer.state.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-      for (let k = 0; k < levels; k++) for (let l = 0; l < layers; l++) gl.texSubImage3D(A, k, 0, 0, l, 1, 1, 1, format === gl.R8 ? gl.RED : gl.RGBA, gl.UNSIGNED_BYTE, this.blank, 0);
-      this.renderer.state.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
-      r.properties.get(tex).__webglTexture = t;          // three binds this as it is: the texture's version stays 0, so it never uploads over it
-      return t;
-    };
-    this.glTex = make(this.texture, this.glTex, MIPS, gl.SRGB8_ALPHA8, this.S, false);
-    const ext = r.extensions.get('EXT_texture_filter_anisotropic');
-    if (ext) gl.texParameterf(A, ext.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(QUALITY[this.quality].aniso, r.capabilities.getMaxAnisotropy()));
-    this.glFade = make(this.fadeTexture, this.glFade, 1, gl.R8, this.T, true);
-    r.state.bindTexture(A, null);
+    const r = this.renderer, layers = this.levels.length;
+    this.texture?.dispose();
+    this.fadeTexture?.dispose();
+    // Allocate exactly MIPS (6) mip levels (0..5) to match the tile pyramids upload() writes.
+    // Leaving generateMipmaps=true with empty mipmaps[] would allocate 11 levels (6..10 transparent black),
+    // causing grazing-angle terrain and NAIP detail to sample alpha=0 and fall back to procedural ground.
+    // Both WebGPU createTexture and WebGL2 texStorage3D zero-initialize storage, so dataReady=false avoids
+    // any ~134 MB CPU staging allocation at boot.
+    const tex = new THREE.DataArrayTexture(null, this.S, this.S, layers);
+    tex.format = THREE.RGBAFormat;
+    tex.type = THREE.UnsignedByteType;
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+    tex.minFilter = THREE.LinearMipmapLinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.mipmaps = Array.from({ length: MIPS }, (_, k) => ({ data: null, width: this.S >> k, height: this.S >> k, depth: layers }));
+    tex.generateMipmaps = false;
+    tex.mipmapsAutoUpdate = false;
+    tex.anisotropy = Math.min(QUALITY[this.quality].aniso, r.getMaxAnisotropy?.() ?? r.capabilities?.getMaxAnisotropy?.() ?? 16);
+    tex.source.dataReady = false;
+    tex.needsUpdate = true;
+    r.initTexture(tex);
+    this.texture = tex;
+
+    const fadeTex = new THREE.DataArrayTexture(this.fade, this.T, this.T, layers);
+    fadeTex.format = THREE.RedFormat;
+    fadeTex.type = THREE.UnsignedByteType;
+    fadeTex.wrapS = fadeTex.wrapT = THREE.RepeatWrapping;
+    fadeTex.minFilter = fadeTex.magFilter = THREE.LinearFilter;
+    fadeTex.generateMipmaps = false;
+    fadeTex.needsUpdate = true;
+    r.initTexture(fadeTex);
+    this.fadeTexture = fadeTex;
+
+    ENV.tImagery.value = this.texture;
+    ENV.tImgFade.value = this.fadeTexture;
   }
 
   // (a tile's column may lie beyond either end of the grid, across the 180th meridian: it is kept with XOFF added, so the key stays positive)
@@ -244,8 +273,8 @@ export class Imagery {
       const dt = t - this.prev.t, dx = cam.x - this.prev.x, dz = cam.z - this.prev.z;
       if (Math.hypot(dx, dz) > 3000) this.vel.set(0, 0);                    // put somewhere else
       else if (dt > 0.004 && dt < 1) { const k = 1 - Math.exp(-dt / 1.5); this.vel.x += (dx / dt - this.vel.x) * k; this.vel.y += (dz / dt - this.vel.y) * k; }
-    }
-    this.prev = { x: cam.x, z: cam.z, t };
+      this.prev.x = cam.x; this.prev.z = cam.z; this.prev.t = t;
+    } else this.prev = { x: cam.x, z: cam.z, t };
     // An aerial level is only worth its download while its texels are no smaller than a pixel straight down.
     const foot = Math.max(cam.y - groundHeight(cam.x, cam.z), 0) * pix;
     // ... and where there is a survey at all (asked a few times a minute: the camera crosses a border slowly).
@@ -257,7 +286,7 @@ export class Imagery {
       if (L.fine >= 0) {
         const lead = Math.min(LEAD_S, (LEAD_MAX * half) / Math.max(this.vel.length(), 1e-3));
         cx += this.vel.x * lead; cz += this.vel.y * lead;
-        L.want = this.covered && foot < mpp * (L.want ? 2.8 : 2.2);
+        L.want = this.covered && foot < mpp * (L.want ? 3.5 : 2.8);
       }
       const px = pixelX(cx, z), py = pixelY(cz, z);
       const tx0 = Math.round(px / TILE - T / 2), ty0 = Math.round(py / TILE - T / 2);
@@ -291,16 +320,16 @@ export class Imagery {
       const x0 = (Math.floor(px / S) * S - pixelX(0, z)) * mpp, z0 = (Math.floor(py / S) * S - pixelY(0, z)) * mpp;
       if (L.fine < 0) {
         // (uImgA.w and uImgC keep their meaning for imagery(): the half-width that is inside the window, about its center)
-        ENV.uImgA.value[L.layer].set(x0, z0, 1 / (S * mpp), half - 3 * mpp);
-        ENV.uImgC.value[L.layer].set(((tx0 + T / 2) * TILE - pixelX(0, z)) * mpp, ((ty0 + T / 2) * TILE - pixelY(0, z)) * mpp);
+        ENV.uImgA.array[L.layer].set(x0, z0, 1 / (S * mpp), half - 3 * mpp);
+        ENV.uImgC.array[L.layer].set(((tx0 + T / 2) * TILE - pixelX(0, z)) * mpp, ((ty0 + T / 2) * TILE - pixelY(0, z)) * mpp);
       } else {
-        ENV.uImgFA.value[L.fine].set(x0, z0, 1 / (S * mpp), (T / 2 - 0.5) * TILE * mpp - 3 * mpp);
-        ENV.uImgFC.value[L.fine].set(cx, cz, Math.max(Math.log2(LOW_M / mpp), 0), L.layer);
+        ENV.uImgFA.array[L.fine].set(x0, z0, 1 / (S * mpp), (T / 2 - 0.5) * TILE * mpp - 3 * mpp);
+        ENV.uImgFC.array[L.fine].set(cx, cz, Math.min(Math.max(Math.log2(LOW_M / mpp), 0), MIPS - 1), L.layer);
       }
     }
     const m0 = metersPerPixel(IMG_FINE_Z);
     ENV.uImgCam.value.set(cam.x, cam.z);
-    ENV.uImgM.value.set(m0, (T / 2 - 0.5) * TILE * m0 - 3 * m0, Math.max(Math.log2(LOW_M / m0), 0));
+    ENV.uImgM.value.set(m0, (T / 2 - 0.5) * TILE * m0 - 3 * m0, Math.min(Math.max(Math.log2(LOW_M / m0), 0), MIPS - 1));
 
     this.startFetches(cam);
     this.uploadReady(t);
@@ -318,9 +347,13 @@ export class Imagery {
       // no longer wanted: the window has moved off it, or the camera has climbed out of this level's use
       if (!L.want || q.x + q.n <= L.tx0 || q.x >= L.tx0 + T || q.y + q.n <= L.ty0 || q.y >= L.ty0 + T) { this.queue.delete(k); continue; }
       if (L.src.active >= L.src.max || t < L.src.pauseUntil) continue;
-      const mpp = metersPerPixel(L.z), c = L.fine >= 0 ? ENV.uImgFC.value[L.fine] : cam, cz = L.fine >= 0 ? c.y : cam.z;
+      const mpp = metersPerPixel(L.z), half = (T / 2) * TILE * mpp;
+      const c = L.fine >= 0 ? ENV.uImgFC.array[L.fine] : cam, cz = L.fine >= 0 ? c.y : cam.z;
       const dx = ((q.x + q.n / 2) * TILE - pixelX(c.x, L.z)) * mpp, dz = ((q.y + q.n / 2) * TILE - pixelY(cz, L.z)) * mpp;
-      q.prio = (20 - L.z) * 1e7 - Math.hypot(dx, dz);
+      const dist = Math.hypot(dx, dz), rNorm = dist / Math.max(half, 1);
+      // Load inner tiles directly under/ahead of the camera across all active zooms before distant border rings.
+      const ring = rNorm < 0.42 ? 2e9 : rNorm < 0.85 ? 1e9 : 0;
+      q.prio = ring + (20 - L.z) * 1e7 - dist;
       waiting.push(q);
     }
     waiting.sort((a, b) => b.prio - a.prio);
@@ -348,9 +381,8 @@ export class Imagery {
       f.tries++; f.until = t + (m.status === 404 ? 600 : Math.min(15 * 2 ** f.tries, 300));
       if (this.fails.size > 2000) this.fails.clear();
       this.fails.set(q.key, f);
-      // Eight failures in a row: the server is down or drowning. Leave it alone for half a minute, then a minute,
-      // up to five, until it answers again; the ground meanwhile shows the next coarser level, or the rules.
-      if (++s.streak >= 8) { s.streak = 0; s.pauseUntil = t + Math.min(30 * 2 ** s.pauses++, 300); }
+      // Eight transient errors in a row: the server is down or drowning (404s are normal for uncached ocean/remote high-zoom tiles).
+      if (m.status !== 404 && ++s.streak >= 8) { s.streak = 0; s.pauseUntil = t + Math.min(30 * 2 ** s.pauses++, 300); }
       return;
     }
     s.streak = 0; s.pauses = 0; this.bytes += m.bytes; this.fails.delete(q.key);
@@ -368,33 +400,47 @@ export class Imagery {
   uploadReady(t) {
     if (!this.ready.length) { this.uploadMs = 0; return; }
     const t0 = performance.now();
-    for (let i = 0; i < MAX_UPLOADS && this.ready.length; i++) {
+    for (let i = 0; i < MAX_UPLOADS && this.ready.length; ) {
+      const r = this.ready[0], s = this.slot(r.x, r.y);
+      if (r.L.key[s] !== r.key || r.L.state[s] !== 1) { this.ready.shift(); continue; }   // drop stale tiles before debiting upload budget
       if (!uploads.take(350000)) break;                                     // the frame's shared upload budget (render/budget.js)
-      const r = this.ready.shift(), s = this.slot(r.x, r.y);
-      if (r.L.key[s] !== r.key || r.L.state[s] !== 1) continue;             // its slot has gone to another tile meanwhile
+      this.ready.shift();
+      const u0 = performance.now();
       this.upload(r.L, s, r.buf);
-      r.L.state[s] = 2; r.L.arrive[s] = t; this.count++; this.fading++;
+      uploads.spend(performance.now() - u0);
+      r.L.state[s] = 2; r.L.arrive[s] = t; this.count++; this.fading++; i++;
       if (performance.now() - t0 > UPLOAD_MS) break;
     }
     this.uploadMs = performance.now() - t0;
     if (this.uploadMs > this.uploadMax) this.uploadMax = this.uploadMs;
   }
 
-  /** Write one tile and its mips (or blank them) into a slot of a level. */
+  /** Write one tile and its mips (or blank them) into a slot of a level (direct queue.writeTexture on WebGPU). */
   upload(L, slot, buf) {
-    const gl = this.gl, T = this.T, A = gl.TEXTURE_2D_ARRAY;
-    this.renderer.state.activeTexture(gl.TEXTURE0);
-    this.renderer.state.bindTexture(A, this.glTex);
-    this.renderer.state.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-    this.renderer.state.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
-    this.renderer.state.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
-    this.renderer.state.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
-    const sx = (slot % T) * TILE, sy = Math.floor(slot / T) * TILE, src = buf || this.blank;
+    const T = this.T, sx = (slot % T) * TILE, sy = Math.floor(slot / T) * TILE, src = buf || this.blank;
     this.stale = true;
+    if (isWebGPU(this.renderer)) {
+      const b = this.renderer.backend, dstGPU = b?.get?.(this.texture)?.texture;
+      if (b?.device && dstGPU) {
+        for (let k = 0, o = 0; k < MIPS; k++) {
+          const w = TILE >> k, bytes = w * w * 4;
+          b.device.queue.writeTexture(
+            { texture: dstGPU, mipLevel: k, origin: { x: sx >> k, y: sy >> k, z: L.layer } },
+            src,
+            { offset: o, bytesPerRow: w * 4, rowsPerImage: w },
+            { width: w, height: w, depthOrArrayLayers: 1 },
+          );
+          o += bytes;
+        }
+        return;
+      }
+    }
     for (let k = 0, o = 0; k < MIPS; k++) {
-      const w = TILE >> k;
-      gl.texSubImage3D(A, k, sx >> k, sy >> k, L.layer, w, w, 1, gl.RGBA, gl.UNSIGNED_BYTE, src, o);
-      o += w * w * 4;
+      const w = TILE >> k, bytes = w * w * 4, mt = this.mipTiles[k];
+      mt.image.data.set(src.subarray(o, o + bytes));
+      mt.needsUpdate = true;
+      this.renderer.copyTextureToTexture(mt, this.texture, null, _dstPos.set(sx >> k, sy >> k, L.layer), 0, k);
+      o += bytes;
     }
   }
 
@@ -413,16 +459,114 @@ export class Imagery {
       }
     }
     this.fading = fading; this.fadeDirty = false;
-    const gl = this.gl, A = gl.TEXTURE_2D_ARRAY;
-    this.renderer.state.activeTexture(gl.TEXTURE0);
-    this.renderer.state.bindTexture(A, this.glFade);
-    this.renderer.state.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-    this.renderer.state.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
-    this.renderer.state.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    gl.texSubImage3D(A, 0, 0, 0, 0, this.T, this.T, this.levels.length, gl.RED, gl.UNSIGNED_BYTE, f);
-    this.renderer.state.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+    this.fadeTexture.needsUpdate = true;
   }
 }
+
+/** TSL imagery sampling helpers mirroring IMAGERY_GLSL. */
+export const imageryTSL = TSL.Fn(([xz, level]) => {
+  const out = TSL.vec4(0.0).toVar();
+  TSL.If(ENV.uImgOn.greaterThanEqual(0.5), () => {
+    const l0 = TSL.int(TSL.clamp(level, 0.0, IMG_LEVELS - 1));
+    TSL.Loop({ start: l0, end: TSL.int(IMG_LEVELS), type: 'int' }, ({ i: l }) => {
+      const A = ENV.uImgA.element(l);
+      const C = ENV.uImgC.element(l);
+      const d = TSL.abs(xz.sub(C));
+      TSL.If(TSL.max(d.x, d.y).lessThan(A.w), () => {
+        const s = ENV.tImagery.sample(xz.sub(A.xy).mul(A.z)).depth(l).level(0);
+        TSL.If(s.a.greaterThan(0.98), () => {
+          out.assign(s);
+          TSL.Break();
+        });
+      });
+    });
+  });
+  return out;
+});
+
+export const imageryLevelTSL = TSL.Fn(([dist]) => TSL.log2(TSL.max(dist, 1.0).mul(ENV.uPixAngle).div(ENV.uImgM.x)));
+
+export const imageryViewTSL = TSL.Fn(([xz, gx, gy]) => {
+  const out = TSL.vec4(0.0).toVar();
+  TSL.If(ENV.uImgOn.greaterThanEqual(0.5), () => {
+    const dc = TSL.abs(xz.sub(ENV.uImgCam));
+    const d = TSL.max(dc.x, dc.y);
+    const rem = TSL.float(1.0).toVar();
+    const acc = TSL.vec3(0.0).toVar();
+    const l0 = TSL.int(TSL.clamp(TSL.ceil(TSL.log2(TSL.max(d, 1.0).div(ENV.uImgM.y))), 0.0, IMG_LEVELS - 1));
+    TSL.Loop({ start: l0, end: TSL.int(IMG_LEVELS), type: 'int' }, ({ i: l }) => {
+      const r = ENV.uImgM.y.mul(TSL.exp2(TSL.float(l)));
+      const e = TSL.float(1.0).sub(TSL.smoothstep(r.mul(EDGE), r, d));
+      TSL.If(e.greaterThan(0.0), () => {
+        const A = ENV.uImgA.element(l);
+        const uv = xz.sub(A.xy).mul(A.z);
+        const k = A.z.mul(MIP_BIAS);
+        const s = ENV.tImagery.sample(uv).depth(l).grad(gx.mul(k), gy.mul(k));
+        const w = e.mul(ENV.tImgFade.sample(uv).depth(l).level(0).r);
+        acc.addAssign(rem.mul(w).mul(s.rgb));
+        rem.mulAssign(TSL.float(1.0).sub(w.mul(s.a)));
+        TSL.If(rem.lessThan(0.004), () => { TSL.Break(); });
+      });
+    });
+    const cov = TSL.float(1.0).sub(rem);
+    out.assign(TSL.vec4(acc.div(TSL.max(cov, 0.004)), cov));
+  });
+  return out;
+});
+
+export const imageryLowTSL = TSL.Fn(([xz, fallback]) => {
+  const out = fallback.toVar();
+  TSL.Loop({ start: TSL.int(0), end: TSL.int(3), type: 'int' }, ({ i: l }) => {
+    const A = ENV.uImgA.element(l);
+    const C = ENV.uImgC.element(l);
+    const d = TSL.abs(xz.sub(C));
+    TSL.If(TSL.max(d.x, d.y).lessThan(A.w), () => {
+      const lod = TSL.max(ENV.uImgM.z.sub(TSL.float(l)), 0.0);
+      const s = ENV.tImagery.sample(xz.sub(A.xy).mul(A.z)).depth(l).level(lod);
+      TSL.If(s.a.greaterThan(0.9), () => {
+        out.assign(s.rgb.div(s.a));
+        TSL.Break();
+      });
+    });
+  });
+  return out;
+});
+
+export const imageryDetailTSL = TSL.Fn(([xz, gx, gy]) => {
+  const out = TSL.vec4(1.0, 1.0, 1.0, 0.0).toVar();
+  const fineFoot = TSL.min(TSL.dot(gx, gx), TSL.dot(gy, gy));
+  TSL.If(ENV.uImgOn.greaterThanEqual(0.5).and(fineFoot.lessThanEqual(DETAIL_CUTOFF_M * DETAIL_CUTOFF_M)), () => {
+    const rem = TSL.float(1.0).toVar();
+    const acc = TSL.vec3(0.0).toVar();
+    TSL.Loop({ start: TSL.int(0), end: TSL.int(FINE_MAX), type: 'int' }, ({ i: f }) => {
+      const FA = ENV.uImgFA.element(f);
+      const FC = ENV.uImgFC.element(f);
+      const r = FA.w;
+      TSL.If(r.greaterThan(0.0), () => {
+        const dc = TSL.abs(xz.sub(FC.xy));
+        const e = TSL.float(1.0).sub(TSL.smoothstep(r.mul(EDGE), r, TSL.max(dc.x, dc.y)));
+        TSL.If(e.greaterThan(0.0), () => {
+          const uv = xz.sub(FA.xy).mul(FA.z);
+          const layer = TSL.int(FC.w);
+          const w0 = e.mul(ENV.tImgFade.sample(uv).depth(layer).level(0).r);
+          TSL.If(w0.greaterThanEqual(0.004), () => {
+            const k = FA.z.mul(MIP_BIAS);
+            const s = ENV.tImagery.sample(uv).depth(layer).grad(gx.mul(k), gy.mul(k));
+            const lo = ENV.tImagery.sample(uv).depth(layer).level(FC.z);
+            const w = w0.mul(s.a).mul(TSL.step(0.5, lo.a));
+            const ratio = s.rgb.div(TSL.max(s.a, 0.004)).add(0.006).div(lo.rgb.div(TSL.max(lo.a, 0.004)).add(0.006));
+            acc.addAssign(rem.mul(w).mul(ratio));
+            rem.mulAssign(TSL.float(1.0).sub(w));
+            TSL.If(rem.lessThan(0.004), () => { TSL.Break(); });
+          });
+        });
+      });
+    });
+    const cov = TSL.float(1.0).sub(rem);
+    out.assign(TSL.vec4(acc.div(TSL.max(cov, 0.004)), cov));
+  });
+  return out;
+});
 
 /**
  * GLSL.
@@ -470,7 +614,7 @@ vec4 imageryView(vec2 xz, vec2 gx, vec2 gy) {
     float r = uImgM.y * exp2(float(l)), e = 1.0 - smoothstep(${EDGE} * r, r, d);
     if (e <= 0.0) continue;
     vec3 P = vec3((xz - uImgA[l].xy) * uImgA[l].z, float(l));
-    float k = uImgA[l].z * 0.75;                                 // a little sharper than the footprint asks: the frame is resolved over several jittered samples
+    float k = uImgA[l].z * ${MIP_BIAS};                           // a little sharper than the footprint asks: the frame is resolved over several jittered samples
     vec4 s = textureGrad(tImagery, P, gx * k, gy * k);           // (rgb comes weighted by a: a blank neighbor bleeds no black in)
     float w = e * textureLod(tImgFade, P, 0.0).r;
     acc += rem * w * s.rgb; rem *= 1.0 - w * s.a;
@@ -493,7 +637,7 @@ vec3 imageryLow(vec2 xz, vec3 fallback) {
 
 vec4 imageryDetail(vec2 xz, vec2 gx, vec2 gy) {
   // (nothing to add once a pixel is wider than the scale the detail starts at)
-  if (uImgOn < 0.5 || min(dot(gx, gx), dot(gy, gy)) > ${(LOW_M * LOW_M).toFixed(1)}) return vec4(1.0, 1.0, 1.0, 0.0);
+  if (uImgOn < 0.5 || min(dot(gx, gx), dot(gy, gy)) > ${(DETAIL_CUTOFF_M * DETAIL_CUTOFF_M).toFixed(1)}) return vec4(1.0, 1.0, 1.0, 0.0);
   float rem = 1.0;
   vec3 acc = vec3(0.0);
   for (int f = 0; f < ${FINE_MAX}; f++) {
@@ -505,7 +649,7 @@ vec4 imageryDetail(vec2 xz, vec2 gx, vec2 gy) {
     vec3 P = vec3((xz - uImgFA[f].xy) * uImgFA[f].z, uImgFC[f].w);
     float w = e * textureLod(tImgFade, P, 0.0).r;
     if (w < 0.004) continue;
-    float k = uImgFA[f].z * 0.75;
+    float k = uImgFA[f].z * ${MIP_BIAS};
     vec4 s = textureGrad(tImagery, P, gx * k, gy * k), lo = textureLod(tImagery, P, uImgFC[f].z);
     w *= s.a * step(0.5, lo.a);
     // the survey over its own blur: what is in it that the satellite could not see

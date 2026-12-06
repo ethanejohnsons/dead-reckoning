@@ -21,7 +21,7 @@
 // building's middle + 128, or 128, 128 to sample under the pixel itself).
 
 import earcut from 'three/src/extras/lib/earcut.js';
-import { decodeTile, ringArea2 } from './mvt.js';
+import { decodeTile, ringArea2, inRing } from './mvt.js';
 import { parseBridges, towerSites, byTower } from './bridgebuild.js';
 
 export const TALL = 35, MID_AREA = 350, MID_H = 12;
@@ -43,12 +43,6 @@ const frac = (h, k) => (((h >>> (k * 5)) ^ Math.imul(h, 0x9e3779b1 + k * 2)) >>>
 
 /** Shoelace area of a ring [x0, z0, ...] (positive for an outer ring as the tiles wind them). */
 function area(p) { let a = 0; for (let i = 0, n = p.length, j = n - 2; i < n; j = i, i += 2) a += p[j] * p[i + 1] - p[i] * p[j + 1]; return a / 2; }
-
-function inRing(x, z, p) {
-  let c = false;
-  for (let i = 0, n = p.length, j = n - 2; i < n; j = i, i += 2) if ((p[i + 1] > z) !== (p[j + 1] > z) && x < p[i] + ((z - p[i + 1]) / (p[j + 1] - p[i + 1])) * (p[j] - p[i])) c = !c;
-  return c;
-}
 
 /** Sutherland-Hodgman: the part of a ring with a * x + b * z + c >= 0. */
 function clipHalf(p, a, b, c) {
@@ -238,7 +232,8 @@ function addBuildings(L, size, blds) {
   const ext = L.extent, k = size / ext, lo = -0.0155 * ext, hi = ext * 1.0155;
   for (const f of L.features) {
     if (f.type !== 3 || f.props.hide_3d) continue;
-    const h = +f.props.render_height || 5, mh = Math.max(0, +f.props.render_min_height || 0);
+    const hasH = f.props.render_height != null && +f.props.render_height > 0;
+    const h = hasH ? +f.props.render_height : 5, mh = Math.max(0, +f.props.render_min_height || 0);
     if (h - mh < 0.8) continue;
     const col = parseColor(f.props.colour);
     let cur = null;
@@ -265,7 +260,7 @@ function addBuildings(L, size, blds) {
       if (!(cx >= x0 && cx <= x1 && cz >= z0 && cz <= z1)) { cx = (x0 + x1) / 2; cz = (z0 + z1) / 2; }
       // A building whole in this tile's margin belongs to the neighbor its middle lies in.
       if (!cut && (cx < 0 || cx >= size || cz < 0 || cz >= size)) { cur = null; continue; }
-      cur = { ring: Float32Array.from(p), holes: [], h, mh, known: h !== 5, col, area: A, cx: Math.min(size - 0.01, Math.max(0, cx)), cz: Math.min(size - 0.01, Math.max(0, cz)), box: [x0, z0, x1, z1], cut };
+      cur = { ring: Float32Array.from(p), holes: [], h, mh, known: hasH, col, area: A, cx: Math.min(size - 0.01, Math.max(0, cx)), cz: Math.min(size - 0.01, Math.max(0, cz)), box: [x0, z0, x1, z1], cut };
       blds.push(cur);
     }
   }

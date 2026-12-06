@@ -10,6 +10,8 @@
 // plane fitted through it, so pavement lies on the ground and buildings neither float nor sink.
 
 import * as dem from './dem.js';
+import { smoothstep as smooth } from '../core/noise.js';
+import { inRing } from './mvt.js';
 import { toWorld, scaleAt, LAND_HALF } from './geo.js';
 import { AIRFIELD_INDEX, DEFAULT_FIELD } from './airfield-index.js';
 import { setFlats, gradeHeight } from './terrain.js';
@@ -40,18 +42,10 @@ const OVERRUN = 60;         // graded strip past each runway end
 const PAVED = (s) => s === 'asphalt' || s === 'concrete';
 const SURFACE = (s) => (PAVED(s) ? 'paved' : s);          // what the wheels feel: paved | gravel | grass
 
-const smooth = (a, b, x) => { const t = Math.max(0, Math.min(1, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
 function segDist(px, pz, ax, az, bx, bz) {
   const dx = bx - ax, dz = bz - az, l2 = dx * dx + dz * dz;
   const t = l2 ? Math.max(0, Math.min(1, ((px - ax) * dx + (pz - az) * dz) / l2)) : 0;
   return Math.hypot(px - ax - t * dx, pz - az - t * dz);
-}
-function inRing(px, pz, r) {
-  let c = false;
-  for (let i = 0, j = r.length - 2; i < r.length; j = i, i += 2) {
-    if ((r[i + 1] > pz) !== (r[j + 1] > pz) && px < ((r[j] - r[i]) * (pz - r[i + 1])) / (r[j + 1] - r[i + 1]) + r[i]) c = !c;
-  }
-  return c;
 }
 function bounds(p, pad = 0) {
   let x0 = Infinity, z0 = Infinity, x1 = -Infinity, z1 = -Infinity;
@@ -133,14 +127,13 @@ function fallbackData(f) {
 async function fetchData(f) {
   if (raw.has(f.id)) return raw.get(f.id);
   if (f.world) return worldData(f);                 // (made again each time: cheap, and there are thousands)
-  let d;
   try {
     const r = await fetch(`${DATA_URL}${f.id}.json`);
     if (!r.ok) throw new Error('HTTP ' + r.status);
-    d = await r.json();
-  } catch (e) { console.warn(`Airfield ${f.id} could not be loaded, using its main runway alone:`, e.message); d = fallbackData(f); }
-  raw.set(f.id, d);
-  return d;
+    const d = await r.json();
+    raw.set(f.id, d);
+    return d;
+  } catch (e) { console.warn(`Airfield ${f.id} could not be loaded, using its main runway alone:`, e.message); return fallbackData(f); }
 }
 /**
  * A field's file is in true meters at the field; the world is true to scale only at its window's center.
@@ -299,36 +292,40 @@ export function clearAirports() { generation++; AIRPORTS.length = 0; setFlats([]
 export async function loadAirports(onProgress) {
   const mine = ++generation, list = [], flats = [];
   const wanted = FIELDS.filter((f) => inWindow(f));
-  let done = 0;
-  await Promise.all(wanted.map(async (f) => {
-    const file = await fetchData(f), s = scaleAt(file.ll[0]), data = scaled(file, s), o = toWorld(file.ll[0], file.ll[1]);
-    // The main runway (first in the data) faces the way the index lists its designators.
-    const runways = data.rw.map((r, i) => makeRunway(r, i === 0 && r.n[0] !== f.numbers[0] && r.n[1] === f.numbers[0]));
-    const main = runways[0], ox = o.x, oz = o.z;
-    const a = {
-      id: f.id, name: f.name, city: f.city, state: f.state, blurb: f.blurb, lat: f.lat, lon: f.lon, ox, oz,
-      // The fields the rest of the game reads describe the main runway, in world coordinates.
-      x: ox + main.lx, z: oz + main.lz, elev: 0, hdg: main.hdg, ux: main.ux, uz: main.uz, len: main.len, width: main.width, surface: main.surface, numbers: main.numbers,
-      traffic: f.traffic ?? 0.15, big: !!f.big, plain: !!f.world,          // plain: runways alone (a field of the world file)
-      runways,
-      taxiways: data.tw.map((t) => ({ p: t.p, w: t.w, kind: t.s, surface: SURFACE(t.s), lane: !!t.lane, stop: !!t.stop, box: bounds(t.p, t.w / 2) })),
-      aprons: data.ap.map((p) => ({ p: p.p, kind: p.s, surface: SURFACE(p.s), box: bounds(p.p) })),
-      buildings: data.bd.map((b) => ({ p: b.p, kind: b.k, h: b.h })),
-      helipads: data.hp, windsocks: data.ws, holds: data.hold, papis: data.papi, als: data.als, stands: data.park, fence: data.fence,
-    };
-    const g = gradeGrid(a);
-    await dem.loadArea(FIT_Z, g.x0 + BLEND, g.z0 + BLEND, g.x1 - BLEND, g.z1 - BLEND, 1);
-    if (mine !== generation) return;                         // the world moved again while this was loading
-    fitPlane(a, g);
-    a.flat = g;
-    a.box = [g.x0, g.z0, g.x1, g.z1];
-    /** Height of the field's graded plane at a world position. */
-    a.heightAt = (x, z) => gradeHeight(g, x, z);
-    a.elev = a.heightAt(a.x, a.z);
-    for (const r of runways) { r.x = ox + r.lx; r.z = oz + r.lz; r.elev = a.heightAt(r.x, r.z); }
-    list.push(a); flats.push(g);
-    onProgress?.(++done / wanted.length);
-  }));
+  let done = 0, next = 0;
+  const worker = async () => {
+    while (next < wanted.length && mine === generation) {
+      const f = wanted[next++];
+      const file = await fetchData(f), s = scaleAt(file.ll[0]), data = scaled(file, s), o = toWorld(file.ll[0], file.ll[1]);
+      // The main runway (first in the data) faces the way the index lists its designators.
+      const runways = data.rw.map((r, i) => makeRunway(r, i === 0 && r.n[0] !== f.numbers[0] && r.n[1] === f.numbers[0]));
+      const main = runways[0], ox = o.x, oz = o.z;
+      const a = {
+        id: f.id, name: f.name, city: f.city, state: f.state, blurb: f.blurb, lat: f.lat, lon: f.lon, ox, oz,
+        // The fields the rest of the game reads describe the main runway, in world coordinates.
+        x: ox + main.lx, z: oz + main.lz, elev: 0, hdg: main.hdg, ux: main.ux, uz: main.uz, len: main.len, width: main.width, surface: main.surface, numbers: main.numbers,
+        traffic: f.traffic ?? 0.15, big: !!f.big, plain: !!f.world,          // plain: runways alone (a field of the world file)
+        runways,
+        taxiways: data.tw.map((t) => ({ p: t.p, w: t.w, kind: t.s, surface: SURFACE(t.s), lane: !!t.lane, stop: !!t.stop, box: bounds(t.p, t.w / 2) })),
+        aprons: data.ap.map((p) => ({ p: p.p, kind: p.s, surface: SURFACE(p.s), box: bounds(p.p) })),
+        buildings: data.bd.map((b) => ({ p: b.p, kind: b.k, h: b.h })),
+        helipads: data.hp, windsocks: data.ws, holds: data.hold, papis: data.papi, als: data.als, stands: data.park, fence: data.fence,
+      };
+      const g = gradeGrid(a);
+      await dem.loadArea(FIT_Z, g.x0 + BLEND, g.z0 + BLEND, g.x1 - BLEND, g.z1 - BLEND, 1);
+      if (mine !== generation) return;                         // the world moved again while this was loading
+      fitPlane(a, g);
+      a.flat = g;
+      a.box = [g.x0, g.z0, g.x1, g.z1];
+      /** Height of the field's graded plane at a world position. */
+      a.heightAt = (x, z) => gradeHeight(g, x, z);
+      a.elev = a.heightAt(a.x, a.z);
+      for (const r of runways) { r.x = ox + r.lx; r.z = oz + r.lz; r.elev = a.heightAt(r.x, r.z); }
+      list.push(a); flats.push(g);
+      onProgress?.(++done / wanted.length);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(8, wanted.length) }, worker));
   if (mine !== generation) return AIRPORTS;
   list.sort((p, q) => byId.get(p.id).order - byId.get(q.id).order);
   AIRPORTS.length = 0; AIRPORTS.push(...list);
@@ -346,7 +343,8 @@ export function runwayCoords(a, x, z) {
 export function nearestAirport(x, z) {
   let best = null, bd = Infinity;
   for (const a of AIRPORTS) {
-    if (Math.hypot(a.x - x, a.z - z) - 2500 > bd) continue;
+    const reach = a.box ? Math.max(a.box[2] - a.box[0], a.box[3] - a.box[1]) : 6000;
+    if (Math.hypot(a.x - x, a.z - z) - reach > bd) continue;
     for (const r of a.runways) {
       const d = segDist(x - a.ox, z - a.oz, r.ax, r.az, r.bx, r.bz);
       if (d < bd) { bd = d; best = a; }

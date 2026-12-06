@@ -5,13 +5,17 @@
 // times a second and only when their text has changed, everything else four times a second.
 
 import { FT, KT, G, RHO0, SPEC } from '../aircraft/physics.js';
+import { clamp } from '../core/noise.js';
 
 const R2D = 180 / Math.PI;
 const $ = (id) => document.getElementById(id);
-const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
 
 /** 12345 -> "12,345" (a true minus sign for negatives, so the figure keeps its width). */
-export const thousands = (n) => { const a = Math.abs(n), s = a < 1000 ? String(a) : `${Math.floor(a / 1000)},${String(a % 1000).padStart(3, '0')}`; return n < 0 ? '−' + s : s; };
+export const thousands = (n) => {
+  if (!Number.isFinite(n)) return '0';
+  const r = Math.round(n), s = Math.abs(r).toLocaleString('en-US');
+  return r < 0 ? '−' + s : s;
+};
 /** A heading the way it is spoken: three digits, 360 for north. */
 export const hdg3 = (deg) => String(Math.round(((deg % 360) + 360) % 360) || 360).padStart(3, '0');
 
@@ -131,7 +135,8 @@ export class FlightPanel {
         t.NavLbl(nav.label);
         t.NavHdg(hdg3(Math.atan2(dx, -dz) * R2D - d.magVar) + '°');
         t.NavDist(`${nm < 10 ? nm.toFixed(1) : Math.round(nm)} NM`);
-        t.NavEte(mins < 0 ? '' : mins < 1 ? 'under a min' : mins < 90 ? `${Math.round(mins)} min` : `${Math.floor(mins / 60)} h ${String(Math.round(mins % 60)).padStart(2, '0')}`);
+        const rMins = Math.round(mins);
+        t.NavEte(mins < 0 ? '' : mins < 1 ? 'under a min' : rMins < 90 ? `${rMins} min` : `${Math.floor(rMins / 60)} h ${String(rMins % 60).padStart(2, '0')}`);
       }
       this.apShown(ap.on);
       if (ap.on) { t.ApHdg(hdg3(ap.hdg - d.magVar) + '°'); t.ApAlt(thousands(Math.round((ap.alt * FT) / 100) * 100) + ' ft'); }
@@ -166,7 +171,7 @@ export function visibilityWords(m) {
   if (mi >= 1.25) return `${(Math.round(mi * 2) / 2).toString()} miles`;
   if (mi >= 0.875) return '1 mile';
   if (mi >= 0.2) return `${['1/4', '1/2', '3/4'][Math.min(2, Math.max(0, Math.round(mi * 4) - 1))]} mile`;
-  return `${Math.max(100, Math.round((m * 3.281) / 100) * 100).toLocaleString()} ft`;
+  return `${Math.max(100, Math.round((m * FT) / 100) * 100).toLocaleString('en-US')} ft`;
 }
 
 /**
@@ -215,10 +220,10 @@ export function passRows(passes) {
 
 /** Averages frame times over half a second. Call frame() once a frame; text() gives the readout. */
 export class FrameMeter {
-  constructor() { this.last = 0; this.n = 0; this.sum = 0; this.max = 0; this.jsN = 0; this.jsSum = 0; this.hudSum = 0; this.out = null; }
+  constructor() { this.last = -1; this.n = 0; this.sum = 0; this.max = 0; this.jsN = 0; this.jsSum = 0; this.hudSum = 0; this.out = null; }
   /** hudMs: what the HUD update itself took this frame. */
   frame(hudMs) {
-    const now = performance.now(), gap = now - this.last;
+    const now = performance.now(), gap = this.last >= 0 ? now - this.last : 0;
     this.last = now;
     if (gap > 0 && gap < 1000) { this.n++; this.sum += gap; if (gap > this.max) this.max = gap; this.hudSum += hudMs; }
     // The document timeline's clock is the time this frame began, so the difference is the script time spent

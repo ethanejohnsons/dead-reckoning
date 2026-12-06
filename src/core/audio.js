@@ -17,13 +17,13 @@
 // tones) for any that fail to load.
 
 import { gustBuffer, buffetBuffer, reedWave, noiseBuffer, standInEngine, standInBurst, whineBuffer, rng } from './audio-synth.js';
+import { clamp, smoothstep as smooth } from './noise.js';
 
 const AUDIO_URL = `${import.meta.env.BASE_URL}audio/`;
 
-const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
 const dB = (d) => Math.pow(10, d / 20);
-const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
 const HALF_PI = Math.PI / 2;
+const finite = (v, fb = 0) => (Number.isFinite(v) ? v : fb);
 
 /** Piecewise-linear lookup through [x, y] pairs sorted by x. */
 function curve(pts, x) {
@@ -37,13 +37,14 @@ function curve(pts, x) {
  * hands over across a zone centered on the geometric mean of their speeds, `half` wide in log rpm either side,
  * so at any moment one or two bands play and their combined power is constant.
  */
-export function bandWeights(rpms, rpm, half) {
-  const n = rpms.length, w = new Array(n).fill(0);
+export function bandWeights(rpms, rpm, half, out = null) {
+  const n = rpms.length, w = out && out.length === n ? out.fill(0) : new Array(n).fill(0);
   if (n === 0) return w;
   if (n === 1) { w[0] = 1; return w; }
-  const x = Math.log(Math.max(rpm, 1));
+  const x = Math.log(Math.max(finite(rpm, 1), 1));
   for (let i = 0; i < n - 1; i++) {
-    const a = Math.log(rpms[i]), b = Math.log(rpms[i + 1]), h = Math.min(half, 0.45 * (b - a));
+    const a = Math.log(Math.max(rpms[i], 1)), b = Math.log(Math.max(rpms[i + 1], 1)), h = Math.min(half, 0.45 * (b - a));
+    if (!(h > 1e-6)) { if (x <= b) { w[i] = 1; return w; } continue; }
     const t = (x - (0.5 * (a + b) - h)) / (2 * h);
     if (t >= 1) continue;
     if (t <= 0) w[i] = 1; else { w[i] = Math.cos(t * HALF_PI); w[i + 1] = Math.sin(t * HALF_PI); }
@@ -92,8 +93,8 @@ class Loop {
     return this;
   }
   get loaded() { return !!this.src; }
-  setLevel(v, t, tau = 0.06) { this.level = v; this.gain.gain.setTargetAtTime(v, t, tau); }
-  setRate(r, t, tau = 0.05) { this.rate = r; if (this.src) this.src.playbackRate.setTargetAtTime(r, t, tau); }
+  setLevel(v, t, tau = 0.06) { const fv = finite(v, 0); this.level = fv; this.gain.gain.setTargetAtTime(fv, t, tau); }
+  setRate(r, t, tau = 0.05) { const fr = clamp(finite(r, 1), 0.05, 4); this.rate = fr; if (this.src) this.src.playbackRate.setTargetAtTime(fr, t, tau); }
 }
 
 export class Sound {
@@ -105,6 +106,8 @@ export class Sound {
     this._started = false; this._running = false; this._active = false; this._offline = false; this._hidden = false;
     this._fresh = false; this._engOn = false; this._engT0 = -1e9; this._settleRpm = 1330; this._surface = 'paved'; this._lastClap = null;
     this._view = 1; this._rand = rng(20231); this._jet = false;
+    this._bandRpms = []; this._extRpms = []; this._bandW = []; this._extW = []; this._rates = [];
+    this._shots = new Set();
     this.state = {};               // what the last update asked for (rates, weights, levels); read by tests
   }
 
@@ -114,16 +117,31 @@ export class Sound {
   start() {
     this._started = true;
     this._fresh = true;                          // the next live frame starts the engine from cold
+    this._clearShots();                          // cancel any queued thunderclaps from a previous flight
     if (!this.enabled) return;                   // sound off: nothing is created, fetched or run
     if (!this.ctx) {
       const C = window.AudioContext || window.webkitAudioContext;
       if (!C) return;
-      this.attach(new C({ latencyHint: 'interactive' }));
+      try { this.attach(new C({ latencyHint: 'interactive' })); } catch (e) { console.warn('Sound unavailable:', e); return; }
       // Browsers that refuse to start audio outside a gesture get another chance on the next key or click.
-      const wake = () => { if (this._running && this.ctx.state === 'suspended') this.ctx.resume().catch(() => {}); };
-      addEventListener('pointerdown', wake, true); addEventListener('keydown', wake, true);
-      document.addEventListener('visibilitychange', () => { this._hidden = document.hidden; this._run(this._active && this.enabled && !this._hidden); });
+      this._wake = () => { if (this._running && this.ctx?.state === 'suspended') this.ctx.resume().catch(() => {}); };
+      this._vis = () => { this._hidden = document.hidden; this._run(this._active && this.enabled && !this._hidden); };
+      addEventListener('pointerdown', this._wake, true); addEventListener('keydown', this._wake, true);
+      document.addEventListener('visibilitychange', this._vis);
     } else if (this.ctx.state === 'suspended' && this._running) this.ctx.resume().catch(() => {});
+  }
+
+  dispose() {
+    clearTimeout(this._sleep);
+    this._clearShots();
+    if (this._wake) { removeEventListener('pointerdown', this._wake, true); removeEventListener('keydown', this._wake, true); this._wake = null; }
+    if (this._vis) { document.removeEventListener('visibilitychange', this._vis); this._vis = null; }
+    if (this.ctx && !this._offline) { this.ctx.close().catch(() => {}); this.ctx = null; }
+  }
+
+  _clearShots() {
+    for (const s of this._shots) { try { s.src.stop(); } catch {} s.src.disconnect(); }
+    this._shots.clear();
   }
 
   /** The Sound checkbox. Off means the context is suspended: no audio thread work at all. */
@@ -141,7 +159,7 @@ export class Sound {
     this.ctx = ctx; this._offline = offline;
     if (!offline) this._rand = rng(Date.now() >>> 0);            // a different run of thunderclaps every session
     this._build(ctx);
-    this.loaded = (buffers ? this._adopt(buffers, manifest) : this._load()).then(() => { this._standIns(); this.ready = true; });
+    this.loaded = (buffers ? this._adopt(buffers, manifest) : this._load()).then(() => { this._standIns(); this.ready = true; }).catch((e) => { console.warn('Sound load failed:', e); this.ready = true; });
     return this.loaded;
   }
 
@@ -426,34 +444,40 @@ export class Sound {
       if (this.ready || t - this._freshAt > 2.5) { this._startEngine(t, this._fresh === true); this._fresh = false; this._freshAt = undefined; }
     }
 
-    // A started engine runs up before it settles to idle. The loops take over from the recorded start at the
-    // speed that recording has reached, then come down to whatever the flight model says.
-    const since = t - this._engT0, settle = this._settleRpm;
-    const flare = since < 9 && rpmIn < settle ? (settle - rpmIn) * (since < 1.2 ? 1 : Math.exp(-(since - 1.2) / 0.85)) : 0;
-    const rpm = clamp(rpmIn + flare, 300, 3200);
-    // Load: where the throttle is against where it would be for this speed in steady running.
-    const expected = Math.pow(clamp((rpm - 650) / 1650, 0, 1), 1.25);
-    const load = clamp(power + 0.5 * (power - expected), 0, 1), surge = clamp(power - expected, -1, 1);
-    const level = dB(curve(MIX.engineByRpm, rpm) + 3.5 * surge);
+    // A started engine runs up before it settles to idle. Skip piston band updates for jets and silent rockets.
+    if (!jet && (fire || rpmIn > 1)) {
+      const since = t - this._engT0, settle = this._settleRpm;
+      const flare = since < 9 && rpmIn < settle ? (settle - rpmIn) * (since < 1.2 ? 1 : Math.exp(-(since - 1.2) / 0.85)) : 0;
+      const rpm = clamp(rpmIn + flare, 300, 3200);
+      // Load: where the throttle is against where it would be for this speed in steady running.
+      const expected = Math.pow(clamp((rpm - 650) / 1650, 0, 1), 1.25);
+      const load = clamp(power + 0.5 * (power - expected), 0, 1), surge = clamp(power - expected, -1, 1);
+      const level = dB(curve(MIX.engineByRpm, rpm) + 3.5 * surge);
 
-    const rpms = this.bands.map((b) => b.rpm), w = bandWeights(rpms, rpm, 0.06);
-    st.rates = []; st.weights = w;
-    this.bands.forEach((b, i) => { const r = clamp(rpm / b.rpm, 0.3, 2); b.loop.setRate(r, t, 0.04); b.loop.setLevel(w[i], t, 0.04); st.rates.push(r); });
-    const we = bandWeights(this.ext.map((b) => b.rpm), rpm, 0.1);
-    this.ext.forEach((b, i) => { b.loop.setRate(clamp(rpm / b.rpm, 0.3, 2.2), t, 0.04); b.loop.setLevel(we[i], t, 0.04); });
-    this.engLevel.gain.setTargetAtTime(level, t, 0.07);
-    this.extLevel.gain.setTargetAtTime(level, t, 0.07);
-    this.engBark.gain.setTargetAtTime(-2 + 5.5 * load, t, 0.1);
-    this.engAir.gain.setTargetAtTime(-5 * (1 - load) * smooth(900, 1900, rpm), t, 0.1);   // a closed throttle at speed is hushed; an idle is not
-    // At low speed the firing strokes are far enough apart to hear singly, and it is these harmonics that carry them.
-    const slow = smooth(1700, 800, rpm);
-    this.excDrive.gain.setTargetAtTime(1.3 + 1.5 * load + 1.2 * slow, t, 0.1);
-    this.excLevel.gain.setTargetAtTime(level * (0.5 + 0.6 * load) * (1 + 5 * slow), t, 0.08);
-    // Stopped engine, propeller still turning in the airflow.
-    const mill = !fire && !crashed ? clamp(rpmIn / 900, 0, 1) : 0;
-    this.mill.setRate(clamp(rpmIn / (this.millRpm || 1100), 0.12, 1.3), t, 0.1);
-    this.mill.setLevel(mill * dB(-9), t, 0.25);
-    st.rpm = rpm; st.load = load; st.engineLevel = level;
+      const bands = this.bands, ext = this.ext;
+      this._bandRpms.length = bands.length;
+      for (let i = 0; i < bands.length; i++) this._bandRpms[i] = bands[i].rpm;
+      const w = this._bandW = bandWeights(this._bandRpms, rpm, 0.06, this._bandW);
+      this._rates.length = bands.length; st.rates = this._rates; st.weights = w;
+      for (let i = 0; i < bands.length; i++) { const b = bands[i], r = clamp(rpm / b.rpm, 0.3, 2); b.loop.setRate(r, t, 0.04); b.loop.setLevel(w[i], t, 0.04); this._rates[i] = r; }
+      this._extRpms.length = ext.length;
+      for (let i = 0; i < ext.length; i++) this._extRpms[i] = ext[i].rpm;
+      const we = this._extW = bandWeights(this._extRpms, rpm, 0.1, this._extW);
+      for (let i = 0; i < ext.length; i++) { const b = ext[i]; b.loop.setRate(clamp(rpm / b.rpm, 0.3, 2.2), t, 0.04); b.loop.setLevel(we[i], t, 0.04); }
+      this.engLevel.gain.setTargetAtTime(level, t, 0.07);
+      this.extLevel.gain.setTargetAtTime(level, t, 0.07);
+      this.engBark.gain.setTargetAtTime(-2 + 5.5 * load, t, 0.1);
+      this.engAir.gain.setTargetAtTime(-5 * (1 - load) * smooth(900, 1900, rpm), t, 0.1);   // a closed throttle at speed is hushed; an idle is not
+      // At low speed the firing strokes are far enough apart to hear singly, and it is these harmonics that carry them.
+      const slow = smooth(1700, 800, rpm);
+      this.excDrive.gain.setTargetAtTime(1.3 + 1.5 * load + 1.2 * slow, t, 0.1);
+      this.excLevel.gain.setTargetAtTime(level * (0.5 + 0.6 * load) * (1 + 5 * slow), t, 0.08);
+      // Stopped engine, propeller still turning in the airflow.
+      const mill = !fire && !crashed ? clamp(rpmIn / 900, 0, 1) : 0;
+      this.mill.setRate(clamp(rpmIn / (this.millRpm || 1100), 0.12, 1.3), t, 0.1);
+      this.mill.setLevel(mill * dB(-9), t, 0.25);
+      st.rpm = rpm; st.load = load; st.engineLevel = level;
+    } else if (this.mill.level > 0) this.mill.setLevel(0, t, 0.1);
 
     // ---- jet engine: thrust sets the roar, fan speed the pitch of the whine
     if (jet) {
@@ -544,9 +568,11 @@ export class Sound {
     tail.connect(g); g.connect(dest);
     let sg = null;
     if (send) { sg = ctx.createGain(); sg.gain.value = sendGain; g.connect(sg); sg.connect(send); }
-    src.onended = () => { src.disconnect(); if (tail !== src) tail.disconnect(); g.disconnect(); if (sg) sg.disconnect(); };
+    const rec = { src, gain: g };
+    this._shots.add(rec);
+    src.onended = () => { this._shots.delete(rec); src.disconnect(); if (tail !== src) tail.disconnect(); g.disconnect(); if (sg) sg.disconnect(); };
     src.start(Math.max(when, ctx.currentTime));
-    return { src, gain: g };
+    return rec;
   }
 
   // ------------------------------------------------------------------------------------------ events
@@ -579,6 +605,7 @@ export class Sound {
     const duck = 6.5 * (1 - smooth(600, 6000, d));
     if (duck > 0.3) {
       const g = this.bed.gain;
+      g.cancelScheduledValues(when);
       g.setTargetAtTime(dB(-duck), when, 0.03); g.setTargetAtTime(1, when + 0.9, 1.3);
     }
     this.state.thunder = { delay, gain, lowpass, rate, clap: clap.name };

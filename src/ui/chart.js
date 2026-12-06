@@ -17,14 +17,16 @@ import { allTowns } from '../world/towns.js';
 import { tileUrl } from '../world/dem.js';
 import { toWorld, toLatLon, worldX, worldZ, pixelX, pixelY, worldAround, wrapLon, wrapTile, PIN_LAT_MAX } from '../world/geo.js';
 import { NM } from '../aircraft/physics.js';
-import { MapTiles, MAP_ATTRIBUTION } from './maptiles.js';
+import { MapTiles, SatTiles, MAP_ATTRIBUTION, SAT_ATTRIBUTION } from './maptiles.js';
 
 const D2R = Math.PI / 180;
 // The map is drawn dark, like the rest of the interface: muted relief, one cool color for airfields.
 const INK = '#edf1f4', MAGENTA = '#ffffff', BLUE = '#74d7f4', AMBER = '#ffb649', PLATE = 'rgba(13,18,24,0.74)', SOFT = 'rgba(170,181,191,0.95)';
 const SANS = '"Inter", "Adwaita Sans", -apple-system, "Segoe UI", Roboto, "Noto Sans", system-ui, sans-serif';
-/** Type and symbols follow the interface's root size, so the map reads the same at 720p and at 4K. */
-const uiScale = () => (parseFloat(getComputedStyle(document.documentElement).fontSize) || 16) / 16;
+/** Type and symbols follow the interface's root size, cached and refreshed on resize to avoid forced style recalcs. */
+let cachedUiScale = 0;
+if (typeof addEventListener === 'function') addEventListener('resize', () => { cachedUiScale = 0; });
+const uiScale = () => cachedUiScale || (cachedUiScale = (parseFloat(getComputedStyle(document.documentElement).fontSize) || 16) / 16);
 
 // How each kind of name is written: font (weight, size), color, dot under it (radius), capitals and spacing.
 const LABEL = {
@@ -130,26 +132,35 @@ async function relief(Z, X0, X1, Y0, Y1) {
   tile.width = tile.height = 256;
   const tg = tile.getContext('2d', { willReadFrequently: true });
   let got = 0;
-  const jobs = [];
-  for (let ty = Y0; ty <= Y1; ty++) for (let tx = X0; tx <= X1; tx++) jobs.push((async () => {
-    try {
-      const r = await fetch(tileUrl(Z, wrapTile(tx, Z), ty));
-      if (!r.ok) throw new Error('HTTP ' + r.status);
-      const bmp = await createImageBitmap(await r.blob(), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
-      tg.clearRect(0, 0, 256, 256); tg.drawImage(bmp, 0, 0); bmp.close?.();
-      const d = tg.getImageData(0, 0, 256, 256).data, ox = (tx - X0) * 256, oy = (ty - Y0) * 256;
-      for (let j = 0; j < 256; j++) for (let i = 0, o = j * 1024; i < 256; i++, o += 4) hs[(oy + j) * W + ox + i] = d[o] * 256 + d[o + 1] + d[o + 2] / 256 - 32768;
-      got++;
-    } catch (e) { console.warn('Map tile could not be loaded:', Z, tx, ty, e.message); }
-  })());
-  await Promise.all(jobs);
+  const coords = [];
+  for (let ty = Y0; ty <= Y1; ty++) for (let tx = X0; tx <= X1; tx++) coords.push([tx, ty]);
+  // Cap concurrent fetches so 64-tile overview loads don't saturate connections alongside flight scenery.
+  let next = 0;
+  const worker = async () => {
+    while (next < coords.length) {
+      const [tx, ty] = coords[next++];
+      try {
+        const r = await fetch(tileUrl(Z, wrapTile(tx, Z), ty));
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        const bmp = await createImageBitmap(await r.blob(), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
+        tg.clearRect(0, 0, 256, 256); tg.drawImage(bmp, 0, 0); bmp.close?.();
+        const d = tg.getImageData(0, 0, 256, 256).data, ox = (tx - X0) * 256, oy = (ty - Y0) * 256;
+        for (let j = 0; j < 256; j++) for (let i = 0, o = j * 1024; i < 256; i++, o += 4) hs[(oy + j) * W + ox + i] = d[o] * 256 + d[o + 1] + d[o + 2] / 256 - 32768;
+        got++;
+      } catch (e) { console.warn('Map tile could not be loaded:', Z, tx, ty, e.message); }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(8, coords.length) }, worker));
   if (!got) return null;
   const c = document.createElement('canvas');
   c.width = W; c.height = H;
   const g = c.getContext('2d'), img = g.createImageData(W, H), d = img.data, dry = new Uint8ClampedArray(d.length);
   const mix = (a, b, t) => a + (b - a) * Math.max(0, Math.min(1, t));
   const mid = 700, hi = 1900, span = 1900;
+  let sliceT = performance.now();
   for (let j = 0; j < H; j++) {
+    // Yield periodically during 2-4M pixel hillshading so the frame loop stays responsive in flight.
+    if ((j & 63) === 63 && performance.now() - sliceT > 6) { await new Promise((r) => setTimeout(r, 0)); sliceT = performance.now(); }
     // a pixel's size on the ground shrinks toward the pole: the shading allows for it
     const lat = Math.atan(Math.sinh(Math.PI * (1 - (2 * (Y0 * 256 + j + 0.5)) / (256 * 2 ** Z)))), px = (40075017 / (256 * 2 ** Z)) * Math.cos(lat);
     for (let i = 0; i < W; i++) {
@@ -200,12 +211,14 @@ export class Chart {
     this.note = '';                                      // why the last click dropped no pin (for whoever shows the pin's place)
     this.cx = 0; this.cz = 0; this.scale = 0.0016;       // pixels per meter
     this.showWx = false;
+    this.sat = true;                                     // satellite imagery mode (toggleable back to dark vector map)
     this.pin = null;                                     // { lat, lon, field? }: kept by latitude and longitude, so it stays put when the world moves; field: the airfield it was dropped on
     this.tiles = new MapTiles();
+    this.satTiles = new SatTiles();
   }
 
   /** Is there a map of more than the window: the relief of the world, or the map data? */
-  get world() { return !!this.over || this.tiles.ok; }
+  get world() { return !!this.over || this.tiles.ok || this.satTiles.ok; }
   /** The world rectangle the middle of the map can be moved over: half way round the earth either way and nearly to the poles, or without a map of the world, the window. */
   bounds() {
     if (!this.world) return [-LAND_HALF, -LAND_HALF, LAND_HALF, LAND_HALF];
@@ -233,7 +246,7 @@ export class Chart {
   /** Zoom by a factor, keeping the point under (px, py) where it is (the middle of the view without one). */
   zoom(f, w, h, px = w / 2, py = h / 2) {
     const b = this.bounds(), min = this.world ? w / (b[2] - b[0]) : Math.min(w, h) / (LAND_HALF * 2.4);         // (never more than once round the earth in view)
-    const s = Math.max(min, Math.min(0.16, this.scale * f)), k = 1 / this.scale - 1 / s;
+    const s = Math.max(min, Math.min(1.2, this.scale * f)), k = 1 / this.scale - 1 / s;
     this.cx += (px - w / 2) * k; this.cz += (py - h / 2) * k; this.scale = s;
     this.pan(0, 0);
   }
@@ -272,9 +285,10 @@ export class Chart {
     const S = this.scale / u, X = (x) => w / 2 + (x - this.cx) * S, Z = (z) => h / 2 + (z - this.cz) * S;
     g.fillStyle = '#0d1f33'; g.fillRect(0, 0, w, h);
     g.imageSmoothingEnabled = true; g.imageSmoothingQuality = 'high';
-    const dry = this.tiles.ok;                          // (with the map data, the relief without its own water)
+    const dry = !this.sat && this.tiles.ok;             // (in dark vector mode, relief without its own water)
     const A = worldAround(), vx0 = this.cx - w / 2 / S, vx1 = this.cx + w / 2 / S, NX = (x) => x + A * Math.round((this.cx - x) / A);
-    // The relief of the world, in as many copies as the view shows of it (two, looking across its seam), and the finer relief around the window over it.
+    const vz0 = this.cz - h / 2 / S, vz1 = this.cz + h / 2 / S;
+    // The relief of the world (always drawn underneath as instant backdrop while tiles stream in), and finer relief around the window.
     for (const o of [this.over, S * A > 2400 ? this.near : null]) {
       if (!o) continue;
       const x0 = worldX(o.px0, o.z), z0 = worldZ(o.py0, o.z), x1 = worldX(o.px0 + o.canvas.width, o.z), z1 = worldZ(o.py0 + o.canvas.height, o.z);
@@ -282,11 +296,29 @@ export class Chart {
     }
     this.wantRegion();
     // The window in detail, once a pixel of it is no bigger than a pixel of the screen or two (from far off the coarse map is enough).
-    const detail = !this.over || S * LAND_HALF * 2 > 160;
+    const detail = (!this.over || S * LAND_HALF * 2 > 160) && this.base;
     if (detail) g.drawImage(dry && this.base.land ? this.base.land : this.base, X(-LAND_HALF), Z(-LAND_HALF), LAND_HALF * 2 * S, LAND_HALF * 2 * S);
-    // The map data over the relief, at the tile zoom that suits the scale (coarser tiles standing in while finer ones come).
-    const tz = this.tiles.zoomFor(this.scale), vz0 = this.cz - h / 2 / S;
-    const cover = this.tiles.cover(tz, vx0, vz0, vx1, this.cz + h / 2 / S, this.cx, this.cz);
+
+    // Satellite tiles (z0..z17) when Satellite mode is on.
+    if (this.sat) {
+      const sz = this.satTiles.zoomFor(this.scale);
+      const satCover = this.satTiles.cover(sz, vx0, vz0, vx1, vz1, this.cx, this.cz);
+      for (const c of satCover) {
+        const r = this.satTiles.rect(c.z, c.x, c.y), x0 = Math.floor(X(r[0])), y0 = Math.floor(Z(r[1])), x1 = Math.ceil(X(r[2])), y1 = Math.ceil(Z(r[3]));
+        if (c.sub) g.drawImage(c.t.bmp, c.sub[0], c.sub[1], c.sub[2], c.sub[2], x0, y0, x1 - x0, y1 - y0);
+        else g.drawImage(c.t.bmp, x0, y0, x1 - x0, y1 - y0);
+      }
+      this.satTiles.pump();
+      if (satCover.length) {
+        // Subtle contrast scrim so place names, airfields, graticule, and weather overlays stay crisp over bright terrain/snow.
+        g.fillStyle = 'rgba(6,10,16,0.14)';
+        g.fillRect(0, 0, w, h);
+      }
+    }
+
+    // Vector map data: full dark map in Map mode, or transparent borders/highways + place labels over Satellite tiles.
+    const tz = this.tiles.zoomFor(this.scale);
+    const cover = this.tiles.cover(tz, vx0, vz0, vx1, vz1, this.cx, this.cz, this.sat);
     const labelTiles = new Set();
     for (const c of cover) {
       const r = this.tiles.rect(c.z, c.x, c.y), x0 = Math.floor(X(r[0])), y0 = Math.floor(Z(r[1])), x1 = Math.ceil(X(r[2])), y1 = Math.ceil(Z(r[3]));
@@ -381,16 +413,29 @@ export class Chart {
       g.restore();
     }
 
-    // Scale bar
-    const barNm = [0.25, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500].find((v) => v * NM * S > 60) || 1000, bw = barNm * NM * S;
+    // Scale bar (switches smoothly to feet when zoomed down to airport/runway detail)
+    let barLabel, bw;
+    if (0.25 * NM * S > 180) {
+      const ft = [100, 250, 500, 1000, 2000].find((v) => v * 0.3048 * S > 60) || 2000;
+      bw = ft * 0.3048 * S;
+      barLabel = `${ft.toLocaleString('en-US')} ft`;
+    } else {
+      const barNm = [0.25, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500].find((v) => v * NM * S > 60) || 1000;
+      bw = barNm * NM * S;
+      barLabel = `${barNm} NM`;
+    }
     g.fillStyle = PLATE; g.fillRect(12, h - 34, bw + 16, 24);
     g.strokeStyle = INK; g.lineWidth = 1.5; g.beginPath(); g.moveTo(20, h - 24); g.lineTo(20, h - 18); g.lineTo(20 + bw, h - 18); g.lineTo(20 + bw, h - 24); g.stroke();
-    g.fillStyle = INK; g.font = `600 10.5px ${SANS}`; g.textAlign = 'center'; g.textBaseline = 'alphabetic'; g.fillText(`${barNm} NM`, 20 + bw / 2, h - 22);
-    if (this.tiles.ok) {
+    g.fillStyle = INK; g.font = `600 10.5px ${SANS}`; g.textAlign = 'center'; g.textBaseline = 'alphabetic'; g.fillText(barLabel, 20 + bw / 2, h - 22);
+    const credits = [];
+    if (this.sat && this.satTiles.ok) credits.push(SAT_ATTRIBUTION);
+    if (this.tiles.ok) credits.push(MAP_ATTRIBUTION);
+    if (credits.length) {
+      const attr = credits.join(' · ');
       g.font = `500 9.5px ${SANS}`; g.textAlign = 'right'; g.textBaseline = 'alphabetic';
-      const aw = g.measureText(MAP_ATTRIBUTION).width;
+      const aw = g.measureText(attr).width;
       g.fillStyle = PLATE; g.fillRect(w - aw - 14, h - 19, aw + 10, 15);
-      g.fillStyle = 'rgba(213,221,228,0.7)'; g.fillText(MAP_ATTRIBUTION, w - 9, h - 8);
+      g.fillStyle = 'rgba(213,221,228,0.75)'; g.fillText(attr, w - 9, h - 8);
     }
     g.restore();
   }
@@ -471,7 +516,7 @@ export class Chart {
       if (l.k === 'peak') { g.beginPath(); g.moveTo(px, py - 5); g.lineTo(px + 4.5, py + 3); g.lineTo(px - 4.5, py + 3); g.closePath(); g.fillStyle = st.color; g.strokeStyle = 'rgba(9,13,18,0.9)'; g.lineWidth = 1.2; g.fill(); g.stroke(); }
       if (l.k === 'poi') { g.beginPath(); g.moveTo(px, py - 3.5); g.lineTo(px + 3.5, py); g.lineTo(px, py + 3.5); g.lineTo(px - 3.5, py); g.closePath(); g.fillStyle = st.color; g.fill(); }
       g.textAlign = align;
-      g.strokeStyle = 'rgba(9,13,18,0.82)'; g.lineWidth = 3; g.strokeText(text, tx, ty);
+      g.strokeStyle = this.sat ? 'rgba(6,10,14,0.92)' : 'rgba(9,13,18,0.82)'; g.lineWidth = this.sat ? 3.5 : 3; g.strokeText(text, tx, ty);
       g.fillStyle = st.color; g.fillText(text, tx, ty);
       if (l.k === 'peak' && l.e) {
         g.font = `500 9.5px ${SANS}`; if (spaced) g.letterSpacing = '0px';

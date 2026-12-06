@@ -31,17 +31,26 @@
 //
 // The scene's alpha is a tag for the post-processing: buildings and bridges write 1.0, as the land does.
 
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import * as TSL from 'three/tsl';
 import { ENV } from '../core/env.js';
 import * as dem from './dem.js';
 import { pixelX, pixelY, metersPerPixel, LAND_HALF } from './geo.js';
 import { applyFlats, flatsIn, groundHeight } from './terrain.js';
 import { AIRPORTS } from './airports.js';
 import { townList } from './towns.js';
-import { GROUND_LIGHT_GLSL, GROUND_LIGHT_UNIFORMS } from './groundlight.js';
-import { ATMO_GLSL, ATMO_UNIFORMS } from './atmosphere.js';
-import { IMAGERY_GLSL, IMAGERY_UNIFORMS } from './imagery.js';
+import {
+  regionHeightTSL, terrainLightTSL, terrainShadowTSL, skyOcclusionTSL,
+  localShadowTSL, sunMapCoverTSL, cloudShadowTSL, treeShadeTSL, localLightTSL,
+} from './groundlight.js';
+import { skyRadianceTSL, atmosphereTransmittanceTSL, applyAtmosphereTSL } from './atmosphere.js';
+import { imageryTSL, imageryLevelTSL } from './imagery.js';
 import { FullscreenQuad, fsMaterial } from '../render/fullscreen.js';
+import {
+  uVal, uSharedVal, uSharedArr as uArr, uTex, uSharedTex, uTexArray, tslMaterial,
+  makePointQuadGeo, billboardClip, finiteVec3,
+} from '../render/tsl.js';
+import { uploads } from '../render/budget.js';
 import { Traffic } from './traffic.js';
 
 const FACADE_URL = `${import.meta.env.BASE_URL}facades/`, FAC_N = 11;      // wall materials: public/facades, one layer each (tools/bake-facades.py)
@@ -65,592 +74,778 @@ const BRIDGE_FAR = 2000;                   // bridges are kept in view this much
 const GRAVE = 90;                          // frames a dropped mesh waits before its buffers are freed (the shadow pass may still hold it)
 
 // ---- where buildings stand, for other shaders (the trees): a top-down map around the camera
-const hold = (k, v) => ENV[k] || (ENV[k] = { value: v });
-hold('tBldCover', null); hold('uBldCover', new THREE.Vector4(0, 0, 1 / (COVER_N * COVER_M), 0));
+if (!ENV.tBldCover) ENV.tBldCover = uSharedTex(null);
+if (!ENV.uBldCover) ENV.uBldCover = uSharedVal(new THREE.Vector4(0, 0, 1 / (COVER_N * COVER_M), 0));
 export const BUILDING_COVER_UNIFORMS = ['tBldCover', 'uBldCover'];
 // ---- where the map has water, for the terrain: a second top-down map, wider and coarser (lakes, sea, rivers)
 const WATER_N = 2048, WATER_M = 8;         // texels across, meters a texel: 16 km, the reach of the far bridges and a little more
-hold('tWaterCover', null); hold('uWaterCover', new THREE.Vector4(0, 0, 1 / (WATER_N * WATER_M), 0));
+if (!ENV.tWaterCover) ENV.tWaterCover = uSharedTex(null);
+if (!ENV.uWaterCover) ENV.uWaterCover = uSharedVal(new THREE.Vector4(0, 0, 1 / (WATER_N * WATER_M), 0));
 export const WATER_COVER_UNIFORMS = ['tWaterCover', 'uWaterCover'];
-/** GLSL: waterCover(worldXZ) is 1 on water the map draws (soft at its banks, fading out at the edge of the map round the camera), 0 elsewhere. */
+
+/**
+ * TSL: waterCoverTSL(worldXZ) -> float 0..1 on water the map draws (soft at its banks, fading at the edge).
+ * RenderTarget top-left (v=0) holds -Z (cam.up = (0,0,-1)), so v = 0.5 + q.y maps -Z -> 0 and +Z -> 1 on both WebGPU & WebGL2.
+ */
+export const waterCoverTSL = TSL.Fn(([xz]) => {
+  const wc = ENV.uWaterCover;
+  const q = xz.sub(wc.xy).mul(wc.z);
+  const m = TSL.max(TSL.abs(q.x), TSL.abs(q.y));
+  const active = wc.w.greaterThanEqual(0.5).and(m.lessThanEqual(0.495));
+  const s = ENV.tWaterCover.sample(TSL.vec2(q.x.add(0.5), q.y.add(0.5))).level(0).r;
+  const val = TSL.smoothstep(0.3, 0.7, s).mul(TSL.float(1.0).sub(TSL.smoothstep(0.4, 0.49, m)));
+  return TSL.select(active, val, TSL.float(0.0));
+});
+
+/**
+ * TSL: buildingCoverTSL(worldXZ) -> float 0..1 on a building's footprint (and a couple of meters around it).
+ * RenderTarget top-left (v=0) holds -Z (cam.up = (0,0,-1)), so v = 0.5 + q.y on both WebGPU & WebGL2.
+ */
+export const buildingCoverTSL = TSL.Fn(([xz]) => {
+  const bc = ENV.uBldCover;
+  const q = xz.sub(bc.xy).mul(bc.z);
+  const m = TSL.max(TSL.abs(q.x), TSL.abs(q.y));
+  const active = bc.w.greaterThanEqual(0.5).and(m.lessThanEqual(0.495));
+  const s = ENV.tBldCover.sample(TSL.vec2(q.x.add(0.5), q.y.add(0.5))).level(0).r;
+  return TSL.select(active, s, TSL.float(0.0));
+});
+
+/** Legacy GLSL exports retained for any unported callers during migration. */
 export const WATER_COVER_GLSL = /* glsl */`
 uniform sampler2D tWaterCover;
-uniform vec4 uWaterCover;        // center x, center z, 1 / width (1/m), 1 when the map holds anything
+uniform vec4 uWaterCover;
 float waterCover(vec2 xz) {
   vec2 q = (xz - uWaterCover.xy) * uWaterCover.z;
   float m = max(abs(q.x), abs(q.y));
   if (uWaterCover.w < 0.5 || m > 0.495) return 0.0;
   return smoothstep(0.3, 0.7, textureLod(tWaterCover, vec2(0.5 + q.x, 0.5 - q.y), 0.0).r) * (1.0 - smoothstep(0.4, 0.49, m));
 }`;
-/** GLSL: buildingCover(worldXZ) is 1 on a building's footprint (and a couple of meters around it), 0 elsewhere or beyond the map. */
 export const BUILDING_COVER_GLSL = /* glsl */`
 uniform sampler2D tBldCover;
-uniform vec4 uBldCover;          // center x, center z, 1 / width (1/m), 1 when the map holds anything
+uniform vec4 uBldCover;
 float buildingCover(vec2 xz) {
   vec2 q = (xz - uBldCover.xy) * uBldCover.z;
   if (uBldCover.w < 0.5 || max(abs(q.x), abs(q.y)) > 0.495) return 0.0;
   return textureLod(tBldCover, vec2(0.5 + q.x, 0.5 - q.y), 0.0).r;
 }`;
 
-// ------------------------------------------------------------------ shaders
+// ------------------------------------------------------------------ TSL shaders
 
-const LIGHT_GLSL = /* glsl */`
-uniform sampler2D tRegion, tWxA, tWxB, tDetail;
-uniform vec3 uSunDir, uSunCol, uAmbSky, uAmbGround;
-uniform float uWxHalf;
-float regionHeight(vec2 xz) { return max(texture2D(tRegion, xz / (2.0 * uWxHalf) + 0.5).r, 0.0); }
-${GROUND_LIGHT_GLSL}`;
-const LIGHT_UNIFORMS = ['tRegion', 'tWxA', 'tWxB', 'tDetail', 'uSunDir', 'uSunCol', 'uAmbSky', 'uAmbGround', 'uWxHalf', ...GROUND_LIGHT_UNIFORMS];
-const shared = (names) => Object.fromEntries(names.map((k) => [k, ENV[k]]));
+const hashBTSL = TSL.Fn(([p]) => TSL.fract(TSL.sin(TSL.dot(p, TSL.vec2(127.1, 311.7))).mul(43758.5453)));
 
-const VERT = /* glsl */`
-attribute vec4 aN;            // normal
-attribute vec2 aUV;           // meters along the wall, meters above the ground (eighths)
-attribute vec4 aCol;          // color, a random number per building
-attribute vec4 aK;            // surface (0 wall, 1 flat roof, 2 pitched roof, 3 plant, 4 underside); glazing + 8 small + 16 roof sampled at the middle; offset to the middle + 128
-uniform vec2 uCityFade;       // small buildings start to sink at x meters from the eye and are gone by y
-// The scene is multisampled: everything used as a value is centroid-sampled, so it is never read outside its triangle.
-centroid varying vec3 vWorld, vN, vCol;
-centroid varying vec4 vW;     // along the wall, above the ground, how far the building has risen, distance
-centroid varying vec2 vLight, vImg;
-flat varying vec4 vK;         // surface, glazing, random, roof sampled at the middle
-flat varying float vMat;      // a wall's material (a layer of tFacade, from 1; 0 or over 100: none)
-flat varying float vTop;      // how high above the ground a wall's top is (m; 0: not told)
-${LIGHT_GLSL}
-void main() {
-  vec4 wp = modelMatrix * vec4(position, 1.0);
-  vTop = aK.x < 0.5 ? aK.w : 0.0;
-  float style = aK.y, central = step(15.5, style); style -= 16.0 * central;
-  float small = step(7.5, style); style -= 8.0 * small;
-  vec2 uv = aUV * 0.125;
-  float d = distance(cameraPosition, wp.xyz);
-  float grow = 1.0 - small * smoothstep(uCityFade.x, uCityFade.y, d);
-  wp.y -= max(uv.y, 0.0) * (1.0 - grow);
-  vWorld = wp.xyz; vN = aN.xyz; vCol = aCol.rgb;
-  vW = vec4(uv, grow, d);
-  vK = vec4(aK.x, style, aCol.a * 255.0, central);
-  vImg = wp.xz + (aK.zw - 128.0);
-  vMat = aK.z;
-  float hReg = regionHeight(wp.xz);
-  vLight = vec2(terrainShadow(wp.xyz, hReg) * (1.0 - 0.9 * cloudShadow(wp.xyz)), skyOcclusion(wp.xyz, hReg));
-  gl_Position = projectionMatrix * viewMatrix * wp;
-  if (grow < 0.015) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-}`;
+function makeBuildingMaterial(uFade, uLit, uFacTex, uFacA, uFacB, uFacOn) {
+  const vWorld = TSL.varying(TSL.vec3(0.0), 'vBldWorld').setInterpolation('perspective', 'centroid');
+  const vN = TSL.varying(TSL.vec3(0.0, 1.0, 0.0), 'vBldN').setInterpolation('perspective', 'centroid');
+  const vCol = TSL.varying(TSL.vec3(0.0), 'vBldCol').setInterpolation('perspective', 'centroid');
+  const vW = TSL.varying(TSL.vec4(0.0), 'vBldW').setInterpolation('perspective', 'centroid');
+  const vLight = TSL.varying(TSL.vec2(1.0, 0.0), 'vBldLight').setInterpolation('perspective', 'centroid');
+  const vImg = TSL.varying(TSL.vec2(0.0), 'vBldImg').setInterpolation('perspective', 'centroid');
+  const vK = TSL.varying(TSL.vec4(0.0), 'vBldK').setInterpolation('flat');
+  const vMat = TSL.varying(TSL.float(0.0), 'vBldMat').setInterpolation('flat');
+  const vTop = TSL.varying(TSL.float(0.0), 'vBldTop').setInterpolation('flat');
 
-const FRAG = /* glsl */`
-uniform float uCityLit;       // how brightly lit rooms show: 0 by day
-centroid varying vec3 vWorld, vN, vCol;
-centroid varying vec4 vW;
-centroid varying vec2 vLight, vImg;
-flat varying vec4 vK;
-flat varying float vMat;
-flat varying float vTop;
-// Wall materials (public/facades, tools/bake-facades.py): photographed surfaces and whole facades, one to a layer.
-uniform mediump sampler2DArray tFacade;
-uniform vec4 uFacA[FAC_N];    // meters a tile covers across and up; window cells across and up (0: a plain surface)
-uniform vec4 uFacB[FAC_N];    // the mean color of the part that takes the building's color; (a facade) 1 when its glass takes it too, (a surface) how strongly it shows
-uniform float uFacOn;         // 1 once the pictures are loaded
-${LIGHT_GLSL}
-${ATMO_GLSL}
-${IMAGERY_GLSL}
-float hashB(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
-void main() {
-  vec3 N = normalize(vN), V = normalize(cameraPosition - vWorld);
-  float kind = vK.x, style = vK.y, seed = vK.z, dist = vW.w;
-  vec3 alb = vCol, emit = vec3(0.0);
-  float glass = 0.0, F0 = 0.06, low = 1.0, reveal = 0.0, tilt = 0.0;
-  vec2 paneTilt = vec2(0.0);
-  float grain = texture2D(tDetail, vWorld.xz / 23.0).g;
-  if (kind < 0.5) {
-    // ---- a wall: its material, and the windows its kind of building has
-    float streak = texture2D(tDetail, vec2(vW.x / 9.0, vW.y / 90.0)).r;
-    low = smoothstep(0.0, 2.5, vW.y);
-    // The material: a photographed surface in the building's own color (the picture over its mean), or a whole
-    // facade, whose windows then stand for the drawn ones: their glass is the picture's mask, their cells its grid.
-    int mi = uFacOn > 0.5 && vMat > 0.5 && vMat < 99.5 ? int(vMat + 0.5) : 0;
-    vec4 fA = vec4(0.0), fB = vec4(1.0), ftx = vec4(1.0, 1.0, 1.0, 0.0);
-    vec2 fuv = vec2(0.0);
-    if (mi > 0) {
-      fA = uFacA[mi - 1]; fB = uFacB[mi - 1];
-      fuv = vec2(vW.x, max(vW.y, 0.0)) / fA.xy;
-      if (fA.z > 0.5) fuv.x += floor(fract(seed * 0.618) * fA.z) / fA.z; else fuv += vec2(fract(seed * 0.618), fract(seed * 0.377));
-      ftx = texture(tFacade, vec3(fuv, float(mi - 1)));
-      ftx.rgb /= fB.rgb;
-      if (fA.z < 0.5) ftx.rgb = mix(vec3(1.0), ftx.rgb, fB.a);
-      else if (fB.a > 0.5) ftx.rgb = mix(vec3(1.0), ftx.rgb, 0.6);     // (a dark glass wall's pane-to-pane differences are large beside its mean)
-    }
-    bool facade = fA.z > 0.5;
-    float wear = (0.84 + 0.3 * streak) * mix(0.72, 1.0, smoothstep(0.0, 1.1, vW.y));
-    vec3 pane = vec3(0.035, 0.05, 0.065), panel = alb * wear;
-    if (mi > 0) panel = alb * clamp(ftx.rgb, 0.0, 3.0) * (facade ? mix(0.8, 1.0, smoothstep(0.0, 1.1, vW.y)) : mix(wear, 1.0, 0.5));
-    if (style > 0.5 || facade) {
-      // story height, bay width, half the window's share of a bay, the window's sill and head, the share of bays glazed, the share lit at night
-      float fh = 2.8, bw = 3.4, wHalf = 0.19, wy0 = 0.95, wy1 = 2.15, some = 0.72, share = 0.16;
-      vec3 lamp = vec3(1.0, 0.62, 0.28);
-      if (style > 3.5) { fh = 3.7; bw = 6.0; wHalf = 0.485; wy0 = 1.05; wy1 = 2.75; some = 1.0; share = 0.3; lamp = vec3(1.0, 0.88, 0.68); F0 = 0.1; }
-      else if (style > 2.5) { fh = 3.9; bw = 1.5; wHalf = 0.47; wy0 = 0.85; wy1 = 3.8; some = 1.0; share = 0.28; lamp = vec3(0.96, 0.92, 0.82); F0 = 0.14 + 0.3 * fract(seed * 0.137); pane = alb * 0.55; if (mi == 0) panel = alb * 1.25; }
-      else if (style > 1.5) { fh = 3.5; bw = 2.7; wHalf = 0.27; wy0 = 1.0; wy1 = 2.7; some = 1.0; share = 0.26; lamp = mix(vec3(1.0, 0.68, 0.34), vec3(1.0, 0.88, 0.66), step(128.0, seed)); }
-      vec2 fw = vec2(fwidth(vW.x), fwidth(vW.y));
-      float y = max(vW.y, 0.0), up = step(0.01, vW.y), fl, bay, h1, w, mean, far;
-      if (facade) {
-        fh = fA.y / fA.w; bw = fA.x / fA.z;
-        fl = floor(fuv.y * fA.w); bay = floor(fuv.x * fA.z);
-        h1 = hashB(vec2(bay, fl) + seed * 0.37);
-        far = max(smoothstep(0.4, 1.3, fw.x / (0.6 * bw)), smoothstep(0.4, 1.3, fw.y / (0.5 * fh)));
-        glass = ftx.a * up; w = glass; mean = glass;
-        // the picture's own glass, or (a wall all of glass) glass in the building's color
-        pane = mix(ftx.rgb * fB.rgb, panel, fB.a);
-        F0 = max(F0, 0.08);
-        share *= 0.62;          // (a facade's whole pane lights, where a drawn window is a part of its bay)
-      } else {
-        fl = floor(y / fh); bay = floor(vW.x / bw);
-        float fy = y - fl * fh, fx = fract(vW.x / bw) - 0.5;
-        float band = clamp(min(fy - wy0, wy1 - fy) / max(fw.y, 0.02) + 0.5, 0.0, 1.0);
-        float colm = clamp((wHalf - abs(fx)) * bw / max(fw.x, 0.02) + 0.5, 0.0, 1.0);
-        h1 = hashB(vec2(bay, fl) + seed * 0.37);
-        float there = some < 1.0 ? step(1.0 - some, h1) : 1.0;
-        // Once a window is about a pixel the grid gives way to its average, across and up separately (the floors of
-        // a tower still read as bands when its bays have long merged): nothing small and bright is left to twinkle.
-        float farX = smoothstep(0.4, 1.3, fw.x / (2.0 * wHalf * bw)), farY = smoothstep(0.4, 1.3, fw.y / (wy1 - wy0));
-        float meanX = 2.0 * wHalf * some, meanY = (wy1 - wy0) / fh;
-        far = max(farX, farY);
-        w = band * colm * there * up; mean = meanX * meanY * up;
-        glass = mix(colm * there, meanX, farX) * mix(band, meanY, farY) * up;
-        // A window is set back in its wall: the head and one jamb throw a shadow on the glass (which jamb, and how
-        // deep, by where the sun stands to the wall), and a pale sill runs under it. Gone once a window is a few pixels.
-        float close = (1.0 - smoothstep(0.1, 0.45, fw.y)) * there * up * step(style, 2.5);
-        if (close > 0.0) {
-          vec3 T = normalize(vec3(-N.z, 0.0, N.x));
-          float sun = max(dot(N, uSunDir), 0.0), deep = 0.22;
-          float headS = deep * clamp(uSunDir.y / max(sun, 0.15), 0.0, 3.0), sideS = deep * clamp(dot(T, uSunDir) / max(sun, 0.15), -3.0, 3.0);
-          float wx = (fx + wHalf) * bw, ww = 2.0 * wHalf * bw;             // meters in from the window's left jamb; its width
-          float head = smoothstep(wy1 - headS - 0.03, wy1 - headS + 0.03, fy);
-          float jamb = sideS > 0.0 ? 1.0 - smoothstep(sideS - 0.03, sideS + 0.03, wx) : smoothstep(ww + sideS - 0.03, ww + sideS + 0.03, wx);
-          reveal = max(max(head, jamb) * step(0.02, sun), 0.35 * smoothstep(wy1 - 0.12, wy1, fy)) * w * close;
-          float sill = colm * clamp(min(fy - (wy0 - 0.14), wy0 - fy) / max(fw.y, 0.02) + 0.5, 0.0, 1.0) * there;
-          panel = mix(panel, panel * 1.22 + 0.02, sill * close * 0.8);
-        }
-      }
-      float h2 = hashB(vec2(fl * 1.31, seed));
-      // Lit rooms: this window or that; in offices a floor here and there works late. Far off, where windows have
-      // merged, the glow still varies floor by floor and from one stretch of wall to the next for as long as those
-      // can be told apart, and some buildings are busier than others: a tower is never one even lamp.
-      float on = step(1.0 - share, hashB(vec2(bay * 1.7 + 3.0, fl * 2.3 + 1.0) + seed * 0.71));
-      if (style > 2.5) { float late = step(0.8, h2); on = mix(on, step(0.3, h1), late); share = mix(share, 0.7, 0.2); lamp = mix(lamp, vec3(0.80, 0.9, 1.0), step(0.5, fract(seed * 0.618))); }
-      float bright = 0.55 + 0.9 * hashB(vec2(bay + 9.0, fl + seed));
-      float floorVar = mix(0.2 + 1.6 * h2, 1.0, smoothstep(0.5, 1.5, fw.y / fh));
-      float blockVar = mix(0.35 + 1.3 * hashB(vec2(floor(vW.x / (bw * 5.0)) + 7.0, fl * 0.5 + seed)), 1.0, smoothstep(0.5, 1.5, fw.x / (bw * 5.0)));
-      float busy = 0.45 + 1.1 * fract(seed * 0.377);
-      emit = lamp * busy * mix(w * on * bright, mean * share * floorVar * blockVar, far);
-      if (facade) {
-        // A lit pane is a room, not a lamp: dark below the sill line, brightest under the ceiling lights, uneven,
-        // and it keeps the pane's own frames and blinds. (Far off this is its average.)
-        float cy = fract(fuv.y * fA.w);
-        float room = smoothstep(0.06, 0.3, cy) * (0.5 + 0.5 * smoothstep(0.3, 0.92, cy)) * (0.7 + 0.5 * texture2D(tDetail, fuv * fA.zw * 0.37 + seed * 0.11).r);
-        emit *= mix(room, 0.6, far) * (0.55 + 0.45 * clamp(dot(ftx.rgb * fB.rgb, vec3(4.0)), 0.0, 1.0));
-      }
-      // blinds drawn behind some panes
-      if (!facade) pane = mix(pane, vec3(0.30, 0.29, 0.26), (1.0 - far) * step(0.8, hashB(vec2(bay + 5.0, fl + 2.0) + seed)) * 0.7 * step(style, 2.5));
-    }
-    // ---- what a wall has at its foot and at its top, whatever is between (not a house, not a shed: vTop says how tall)
-    if (vTop > 0.5) {
-      vec2 fw = vec2(fwidth(vW.x), fwidth(vW.y));
-      float y = max(vW.y, 0.0), fromTop = vTop - vW.y;
-      // The ground floor of anything with stories above it: storefronts and lobbies, glass from knee to head between
-      // piers, under a fascia. Its lamps are on in the evening when the offices above have gone home.
-      if (style > 1.5 && vTop > 6.5) {
-        float gh = vTop > 30.0 ? 5.4 : 4.1, bw = style > 2.5 ? 4.5 : 5.2;
-        float in0 = 1.0 - smoothstep(gh - 0.02, gh + 0.02, y);
-        if (in0 > 0.0) {
-          float farG = smoothstep(0.5, 1.6, max(fw.x / (0.5 * bw), fw.y / (0.4 * gh)));
-          float bx = abs(fract(vW.x / bw + fract(seed * 0.23)) - 0.5) * bw;          // meters from the middle of a bay
-          float pier = clamp((bx - (0.5 * bw - 0.32)) / max(fw.x, 0.02) + 0.5, 0.0, 1.0);
-          float open = clamp(min(y - 0.45, (gh - 0.95) - y) / max(fw.y, 0.02) + 0.5, 0.0, 1.0) * (1.0 - pier);
-          float bayN = floor(vW.x / bw + fract(seed * 0.23)), shut = step(0.86, hashB(vec2(bayN, seed)));      // a blank bay here and there: a service door, a wall
-          open *= 1.0 - shut;
-          float g0 = mix(open, 0.52, farG) * step(0.01, vW.y);
-          vec3 fascia = mix(panel * 0.72, mix(vec3(0.05, 0.05, 0.055), vec3(0.3, 0.07, 0.05), step(0.72, hashB(vec2(bayN, seed + 3.0)))), step(0.6, hashB(vec2(bayN + 2.0, seed))) * (1.0 - farG));
-          vec3 base = mix(panel * 0.86, fascia, smoothstep(gh - 0.95, gh - 0.9, y));
-          panel = mix(panel, base, in0);
-          pane = mix(pane, vec3(0.03, 0.04, 0.05), in0);
-          glass = mix(glass, g0, in0); reveal *= 1.0 - in0;
-          float shopOn = step(0.35, hashB(vec2(bayN + 11.0, seed)));
-          emit = mix(emit, vec3(1.0, 0.8, 0.55) * mix(open * shopOn * (0.6 + 0.6 * hashB(vec2(bayN, 5.0 + seed))), 0.3, farG) * 1.25, in0);
-          F0 = mix(F0, 0.08, in0);
-        }
-      }
-      // The roof line: a coping along the top of the wall and its shadow under it; on a tower, a blind band of
-      // louvres for the plant floor behind.
-      float farT = smoothstep(0.35, 1.2, fw.y);
-      if (vTop < 253.5) {
-        float crown = vTop > 38.0 && style > 1.5 ? clamp(0.06 * vTop, 3.0, 6.5) : 0.0;
-        if (crown > 0.0) {
-          float inC = smoothstep(crown + 0.03, crown - 0.03, fromTop);
-          float slat = 0.5 + 0.5 * sin(vW.y * 20.9) * (1.0 - smoothstep(0.08, 0.25, fw.y));
-          vec3 plant = (style > 2.5 ? vCol * 0.5 + 0.03 : panel * 0.7) * (0.72 + 0.28 * slat);
-          panel = mix(panel, plant, inC); glass *= 1.0 - inC; emit *= 1.0 - inC; reveal *= 1.0 - inC;
-        }
-        float cope = smoothstep(0.55, 0.45, fromTop) * (1.0 - farT), under = smoothstep(0.9, 0.6, fromTop) * (1.0 - smoothstep(0.52, 0.48, fromTop)) * (1.0 - farT);
-        panel = mix(panel, panel * 0.62, under * 0.7);
-        panel = mix(panel, panel * 1.18 + 0.025, cope * step(style, 2.5));
-        glass *= 1.0 - max(cope, under) * step(style, 2.5);
-      }
-      // Glass in a wall of glass is not one mirror: every pane sits a hair off true, so each shows a slightly different sky.
-      if (style > 2.5 && glass > 0.01) {
-        float ph = 3.9, pw = 1.5;
-        vec2 cell = vec2(floor(vW.x / pw), floor(y / ph));
-        tilt = (1.0 - smoothstep(0.25, 1.2, max(fw.x / pw, fw.y / ph)));
-        paneTilt = (vec2(hashB(cell + seed), hashB(cell * 1.7 + seed + 4.0)) - 0.5) * tilt;
-      }
-    }
-    alb = mix(panel, pane * (1.0 - 0.62 * reveal), glass);
-  } else if (kind < 2.5) {
-    // ---- a roof: its own color, pulled toward what the satellite picture shows there
-    vec4 im = imagery(vImg, vK.w > 0.5 ? 0.0 : max(imageryLevel(dist), 0.0));
-    alb *= 0.86 + 0.28 * grain;
-    if (im.a > 0.5) {
-      vec3 p = im.rgb * 2.6; p = p / (1.0 + 0.65 * p);
-      const vec3 W = vec3(0.3, 0.55, 0.15);
-      float L = dot(p, W), L0 = max(dot(vCol, W), 0.02);
-      vec3 mine = mix(alb * clamp(L / L0, 0.6, 1.6), p, 0.25);          // a house: its shingle, as light or dark as the picture has it
-      if (vK.w < 0.5) mine = mix(alb, p * (0.9 + 0.2 * grain), 0.72);       // a big roof is in the picture itself
-      alb = mix(p, mine, vW.z);                                            // sinking into the picture at the edge of the near level
-    }
-  } else if (kind < 3.5) alb *= 0.82 + 0.3 * grain;
-  else alb *= 0.5;
+  const mat = tslMaterial();
+  mat.vertexNode = TSL.Fn(() => {
+    const aN = TSL.attribute('aN', 'vec4');
+    const aUV = TSL.attribute('aUV', 'vec2');
+    const aCol = TSL.attribute('aCol', 'vec4');
+    const aK = TSL.attribute('aK', 'vec4');
 
-  float ndl = max(dot(N, uSunDir), 0.0);
-  vec3 amb = mix(uAmbGround, uAmbSky, N.y * 0.5 + 0.5) * (1.0 - 0.5 * vLight.y) * mix(0.78, 1.0, low);
-  amb += uSunCol * max(uSunDir.y, 0.0) * vLight.x * 0.11 * (1.0 - N.y * N.y) * vec3(1.0, 0.95, 0.82);     // sunlit ground throws light back up a wall
-  float sunLit = vLight.x * localShadow(vWorld + N * 0.35);
-  vec3 col = alb * (uSunCol * ndl * sunLit + amb + localLight(vWorld, N));
-  if (glass > 0.01) {
-    // glass shows the sky it faces, more of it the shallower the look
-    vec3 Ng = N;
-    if (tilt > 0.0) Ng = normalize(N + (normalize(vec3(-N.z, 0.0, N.x)) * paneTilt.x + vec3(0.0, 1.0, 0.0) * paneTilt.y) * 0.05);
-    vec3 R = reflect(-V, Ng);
-    vec3 env = skyRadiance(normalize(vec3(R.x, max(R.y, 0.03), R.z)));
-    env *= 1.0 - 0.5 * reveal;
-    env = mix(env, uSunCol * max(uSunDir.y, 0.0) * vLight.x * 0.15 + uAmbSky * 0.4, smoothstep(0.0, -0.25, R.y));      // looking down a wall, it shows the street
-    float fres = F0 + (1.0 - F0) * pow(clamp(1.0 - dot(N, V), 0.0, 1.0), 5.0);
-    col = mix(col, env, glass * fres);
-    col += glass * uSunCol * sunLit * pow(max(dot(R, uSunDir), 0.0), 220.0) * (1.5 * F0 + 0.1);
-  }
-  // after dark: the rooms, and a little of the street's light up the foot of the walls
-  col += emit * uCityLit + alb * vec3(1.0, 0.62, 0.32) * (uCityLit * 0.03 * (kind < 0.5 ? 1.0 - smoothstep(0.0, 12.0, vW.y) : 0.0));
-  vec3 outc = applyAtmosphere(col, cameraPosition, vWorld);
-  if (any(isnan(outc)) || any(isinf(outc)) || !(outc.r + outc.g + outc.b < 1e4)) discard;
-  gl_FragColor = vec4(outc, 1.0);
-}`;
+    const wp = TSL.modelWorldMatrix.mul(TSL.vec4(TSL.positionLocal, 1.0)).toVar();
+    vTop.assign(TSL.select(aK.x.lessThan(0.5), aK.w, TSL.float(0.0)));
+    const style0 = aK.y;
+    const central = TSL.step(15.5, style0);
+    const style1 = style0.sub(central.mul(16.0));
+    const small = TSL.step(7.5, style1);
+    const style = style1.sub(small.mul(8.0));
+    const uv = aUV.mul(0.125);
+    const d = TSL.distance(TSL.cameraPosition, wp.xyz);
+    const grow = TSL.float(1.0).sub(small.mul(TSL.smoothstep(uFade.x, uFade.y, d)));
+    wp.y.subAssign(TSL.max(uv.y, 0.0).mul(TSL.float(1.0).sub(grow)));
+    vWorld.assign(wp.xyz);
+    vN.assign(aN.xyz);
+    vCol.assign(aCol.rgb);
+    vW.assign(TSL.vec4(uv, grow, d));
+    vK.assign(TSL.vec4(aK.x, style, aCol.a.mul(255.0), central));
+    vImg.assign(wp.xz.add(aK.zw.sub(128.0)));
+    vMat.assign(aK.z);
+    const hReg = regionHeightTSL(wp.xz);
+    const gLit = terrainLightTSL(wp.xyz, hReg).toVar();
+    vLight.assign(TSL.vec2(
+      gLit.x.mul(TSL.float(1.0).sub(cloudShadowTSL(wp.xyz).mul(0.9))),
+      gLit.y,
+    ));
+    const clip = TSL.cameraProjectionMatrix.mul(TSL.cameraViewMatrix).mul(wp);
+    return TSL.select(grow.lessThan(0.015), TSL.vec4(2.0, 2.0, 2.0, 1.0), clip);
+  })();
 
-// Obstruction lights on tall buildings: point sprites, as the airfield lamps are (a soft round spot that never
-// shrinks below a few pixels, dimming with range instead).
-const LAMP_VERT = /* glsl */`
-attribute float aFlash;
-uniform float uViewH, uLevel, uTime;
-varying vec3 vCol;
-varying float vShape;
-${ATMO_GLSL}
-void main() {
-  vec4 wp = modelMatrix * vec4(position, 1.0);
-  float d = max(distance(cameraPosition, wp.xyz), 0.5);
-  float I = aFlash > 0.5 ? 0.12 + 0.88 * pow(0.5 + 0.5 * sin(uTime * 3.14159 + floor(wp.x * 0.02) * 1.7), 4.0) : 0.7;
-  gl_Position = projectionMatrix * viewMatrix * wp;
-  float phys = 0.9 * uViewH * 0.5 * projectionMatrix[1][1] / d;
-  float px = uViewH / 1080.0, core = clamp(phys, 3.6 * px, 12.0 * px);
-  I *= pow(min(1.0, phys / core), 0.42) * uLevel;
-  vCol = vec3(1.0, 0.06, 0.035) * atmosphereTransmittance(cameraPosition, wp.xyz) * I;
-  float size = max(core, min(phys * 3.5, 40.0 * px));
-  vShape = (size * size) / (core * core);
-  gl_PointSize = size;
-  if (I < 0.002) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-}`;
-const LAMP_FRAG = /* glsl */`
-varying vec3 vCol;
-varying float vShape;
-void main() {
-  vec2 q = gl_PointCoord * 2.0 - 1.0;
-  float r2 = dot(q, q), skirt = exp(-r2 * 3.2) - 0.0408;
-  if (skirt <= 0.0) discard;
-  float a = vShape > 1.02 ? exp(-r2 * 3.2 * vShape) + 0.06 * skirt * smoothstep(1.0, 2.5, vShape) : skirt;
-  gl_FragColor = vec4(vCol * a, 0.0);
-}`;
+  mat.fragmentNode = TSL.Fn(() => {
+    const N = TSL.normalize(vN);
+    const V = TSL.normalize(TSL.cameraPosition.sub(vWorld));
+    const kind = vK.x, style = vK.y, seed = vK.z, dist = vW.w;
+    const alb = vCol.toVar();
+    const emit = TSL.vec3(0.0).toVar();
+    const glass = TSL.float(0.0).toVar();
+    const F0 = TSL.float(0.06).toVar();
+    const low = TSL.float(1.0).toVar();
+    const reveal = TSL.float(0.0).toVar();
+    const tilt = TSL.float(0.0).toVar();
+    const paneTilt = TSL.vec2(0.0).toVar();
 
-// Roads near the aircraft: ribbons on the ground from the same tiles, blended over the picture (which shows a
-// road as a gray smear at 10 m a pixel) so that streets have edges and a center line from low down. Subtle on
-// purpose, and gone by the edge of the near level.
-const ROAD_VERT = /* glsl */`
-attribute vec3 aR;            // -1 | 1 across, meters along, half-width + 100 * rank
-centroid varying vec3 vWorld;
-centroid varying vec2 vR;
-flat varying vec2 vRoad;      // half-width (m), rank 0..1
-void main() {
-  vec4 wp = modelMatrix * vec4(position, 1.0);
-  vWorld = wp.xyz; vR = aR.xy;
-  float rank = floor(aR.z / 10.0) * 0.1;
-  vRoad = vec2(aR.z - rank * 100.0, rank);
-  gl_Position = projectionMatrix * viewMatrix * wp;
-}`;
-const ROAD_FRAG = /* glsl */`
-uniform vec2 uRoadFade;
-centroid varying vec3 vWorld;
-centroid varying vec2 vR;
-flat varying vec2 vRoad;
-${LIGHT_GLSL}
-${ATMO_GLSL}
-void main() {
-  float dist = distance(cameraPosition, vWorld), hw = vRoad.x, rank = vRoad.y;
-  float fade = 1.0 - smoothstep(uRoadFade.x, uRoadFade.y, dist);
-  if (fade <= 0.0) discard;
-  float across = abs(vR.x) * hw, px = max(fwidth(vR.x) * hw, 0.05);          // meters from the middle; meters a pixel spans across the road
-  float edge = clamp((hw - across) / max(px, 0.6), 0.0, 1.0);
-  float grain = texture2D(tDetail, vWorld.xz / 7.0).r, mott = texture2D(tDetail, vWorld.xz / 61.0).g;
-  vec3 alb = vec3(0.105, 0.105, 0.11) * (0.8 + 0.25 * grain + 0.25 * mott);
-  // paint, while a line is wider than a third of a pixel: a yellow center line on a two-way road, lane dashes on a roadway
-  float fine = 1.0 - smoothstep(0.35, 0.9, px);
-  if (rank > 0.65 && fine > 0.0) {
-    bool mway = rank > 0.95;
-    float line = (1.0 - smoothstep(0.10, 0.10 + px, across)) * (mway ? step(0.75, fract(vR.y / 12.0)) : 1.0);
-    alb = mix(alb, mway ? vec3(0.62) : vec3(0.60, 0.44, 0.06), line * fine * 0.85);
-    float side = 1.0 - smoothstep(0.08, 0.08 + px, abs(across - (hw - 0.45)));
-    alb = mix(alb, vec3(0.6), side * fine * 0.6 * step(0.85, rank));
-  }
-  vec2 gLit = terrainLight(vWorld, regionHeight(vWorld.xz));
-  float trees = treeShade(vWorld, dFdx(vWorld.xz), dFdy(vWorld.xz));      // street trees shade the road as they shade the land beside it
-  float shadow = gLit.x * localShadow(vWorld) * (1.0 - 0.9 * cloudShadow(vWorld)) * (1.0 - 0.9 * trees);
-  vec3 amb = uAmbSky * (1.0 - 0.5 * gLit.y) * (1.0 - 0.21 * trees * uTreeShadeP.y);
-  vec3 col = alb * (uSunCol * max(uSunDir.y, 0.0) * shadow + amb + localLight(vWorld, vec3(0.0, 1.0, 0.0)));
-  vec4 outc = vec4(applyAtmosphere(col, cameraPosition, vWorld), edge * fade * mix(0.5, 0.8, rank));
-  if (any(isnan(outc)) || any(isinf(outc)) || !(outc.r + outc.g + outc.b < 1e4)) discard;
-  gl_FragColor = outc;
-}`;
+    // Precompute screen-space derivatives & implicit-LOD samples eagerly in uniform control flow (WGSL requirement).
+    const grain = TSL.float(0.0).toVar(); grain.assign(ENV.tDetail.sample(vWorld.xz.div(23.0)).g);
+    const streak = TSL.float(0.0).toVar(); streak.assign(ENV.tDetail.sample(TSL.vec2(vW.x.div(9.0), vW.y.div(90.0))).r);
+    const dW_dx = TSL.vec2(0.0).toVar(); dW_dx.assign(TSL.dFdx(vW.xy));
+    const dW_dy = TSL.vec2(0.0).toVar(); dW_dy.assign(TSL.dFdy(vW.xy));
+    const fw = TSL.vec2(0.0).toVar(); fw.assign(TSL.vec2(TSL.fwidth(vW.x), TSL.fwidth(vW.y)));
 
-// Bridges: decks, piers and steelwork, lit as the buildings are. What a surface is comes with each vertex:
-// 0 road, 1 concrete, 2 the underside, 3 steel, 4 railroad track bed, 5 sidewalk, 6 the deck's outer face.
-const BRIDGE_VERT = /* glsl */`
-attribute vec4 aN;
-attribute vec2 aUV;           // across and along the deck, or along and up a face (eighths of a meter)
-attribute vec4 aCol;          // color, a random number per bridge
-attribute vec4 aK;            // surface; road paint, or how much sun a face under the deck gets (0..255); road half-width (eighths); lit at night
-centroid varying vec3 vWorld, vN, vCol;
-centroid varying vec3 vW;     // the two coordinates (m), distance
-centroid varying vec2 vLight;
-flat varying vec4 vK;
-${LIGHT_GLSL}
-void main() {
-  vec4 wp = modelMatrix * vec4(position, 1.0);
-  vWorld = wp.xyz; vN = aN.xyz; vCol = aCol.rgb;
-  vW = vec3(aUV * 0.125, distance(cameraPosition, wp.xyz));
-  vK = aK;
-  float hReg = regionHeight(wp.xz);
-  vLight = vec2(terrainShadow(wp.xyz, hReg) * (1.0 - 0.9 * cloudShadow(wp.xyz)), skyOcclusion(wp.xyz, hReg));
-  gl_Position = projectionMatrix * viewMatrix * wp;
-}`;
-const BRIDGE_FRAG = /* glsl */`
-uniform float uCityLit;
-centroid varying vec3 vWorld, vN, vCol;
-centroid varying vec3 vW;
-centroid varying vec2 vLight;
-flat varying vec4 vK;
-${LIGHT_GLSL}
-${ATMO_GLSL}
-void main() {
-  vec3 N = normalize(vN);
-  float kind = vK.x;
-  vec2 uv = vW.xy;
-  vec3 alb = vCol, emit = vec3(0.0);
-  float open = 1.0, occl = 1.0;       // how much sun reaches the surface where the shadow maps do not say; how much sky
-  float grain = texture2D(tDetail, vWorld.xz / 9.0).r, mott = texture2D(tDetail, vWorld.xz / 67.0).g;
-  if (kind < 0.5) {
-    // ---- a road: asphalt, and paint while a line is wider than a third of a pixel
-    float hw = vK.z * 0.125, mark = mod(vK.y, 8.0), across = abs(uv.x), px = max(fwidth(uv.x), 0.03);
-    alb *= 0.8 + 0.24 * grain + 0.22 * mott;
-    float fine = 1.0 - smoothstep(0.35, 1.1, px);
-    if (mark > 0.5 && fine > 0.0) {
-      vec3 lc = vec3(0.62); float line;
-      if (mark > 2.5) {
-        // a roadway: dashes between its lanes, a line down each edge
-        float lanes = max(2.0, floor((2.0 * hw - 2.6) / 3.6 + 0.5)), t = uv.x / 3.6 + 0.5 * lanes, k = floor(t + 0.5);
-        line = (1.0 - smoothstep(0.07, 0.07 + px, abs(t - k) * 3.6)) * step(0.5, k) * step(k, lanes - 0.5) * step(0.7, fract(uv.y / 12.0));
-        line = max(line, 1.0 - smoothstep(0.07, 0.07 + px, abs(across - 1.8 * lanes)));
-      } else {
-        line = 1.0 - smoothstep(0.10, 0.10 + px, across); lc = vec3(0.60, 0.44, 0.06);
-        float e = mark > 1.5 ? 1.0 - smoothstep(0.07, 0.07 + px, abs(across - (hw - 0.75))) : 0.0;
-        if (e > line) { line = e; lc = vec3(0.62); }
-      }
-      alb = mix(alb, lc, line * fine * 0.85);
-    }
-    // beyond the road's own width (a far deck's parapets, the fill between two decks): concrete
-    alb = mix(alb, vec3(0.47, 0.46, 0.43) * (0.85 + 0.25 * grain), smoothstep(hw - 0.42, hw - 0.42 + px, across));
-    // after dark the lamps along it light the deck
-    emit = alb * vec3(1.0, 0.74, 0.44) * (uCityLit * 1.5 * step(0.5, vK.w));
-  } else if (kind < 1.5 || kind > 5.5) {
-    // ---- concrete, streaked by the weather; the deck's outer face is a slab over girders set back in its shade
-    float streak = texture2D(tDetail, vec2(uv.x / 7.0, uv.y / 55.0)).r;
-    if (vK.z < 0.5) alb *= 0.8 + 0.3 * streak + 0.14 * (mott - 0.5); else alb *= 0.85 + 0.3 * grain;
-    if (kind > 5.5) { float under = smoothstep(-0.5, -0.62, uv.y); alb *= mix(1.0, 0.72, under); open = mix(1.0, 0.3, under); occl = mix(1.0, 0.75, under); }
-    else { open = vK.y / 255.0; occl = 0.55 + 0.45 * open; }
-  } else if (kind < 2.5) { alb *= 0.6 + 0.2 * grain; open = 0.0; occl = 0.5; }
-  else if (kind < 3.5) alb *= 0.85 + 0.3 * grain;
-  else if (kind < 4.5) {
-    // ---- a railroad: ballast, sleepers, two rails
-    float across = abs(uv.x), px = max(fwidth(uv.x), 0.03);
-    alb *= 0.75 + 0.5 * grain;
-    alb = mix(alb, vec3(0.15, 0.125, 0.11), step(across, 1.3) * step(0.55, fract(uv.y / 0.6)) * (1.0 - smoothstep(0.08, 0.3, px)) * 0.8);
-    alb = mix(alb, vec3(0.10, 0.09, 0.085), step(across, 1.3) * smoothstep(0.08, 0.3, px) * 0.35);
-    alb = mix(alb, vec3(0.33, 0.30, 0.28), (1.0 - smoothstep(0.05, 0.05 + px, abs(across - 0.72))) * (1.0 - smoothstep(0.3, 1.2, px)));
-  } else alb *= (0.85 + 0.25 * grain) * mix(0.8, 1.0, smoothstep(0.02, 0.05, abs(fract(uv.y / 3.0) - 0.5)));
+    TSL.If(kind.lessThan(0.5), () => {
+      // ---- a wall: its material, and the windows its kind of building has
+      low.assign(TSL.smoothstep(0.0, 2.5, vW.y));
+      const useMat = uFacOn.greaterThan(0.5).and(vMat.greaterThan(0.5)).and(vMat.lessThan(99.5));
+      const mi = TSL.select(useMat, TSL.int(vMat.add(0.5)), TSL.int(0));
+      const fA = TSL.vec4(0.0).toVar();
+      const fB = TSL.vec4(1.0).toVar();
+      const ftx = TSL.vec4(1.0, 1.0, 1.0, 0.0).toVar();
+      const fuv = TSL.vec2(0.0).toVar();
+      TSL.If(mi.greaterThan(0), () => {
+        const layer = mi.sub(1);
+        fA.assign(uFacA.element(layer));
+        fB.assign(uFacB.element(layer));
+        fuv.assign(TSL.vec2(vW.x, TSL.max(vW.y, 0.0)).div(fA.xy));
+        TSL.If(fA.z.greaterThan(0.5), () => {
+          fuv.x.addAssign(TSL.floor(TSL.fract(seed.mul(0.618)).mul(fA.z)).div(fA.z));
+        }).Else(() => {
+          fuv.addAssign(TSL.vec2(TSL.fract(seed.mul(0.618)), TSL.fract(seed.mul(0.377))));
+        });
+        ftx.assign(uFacTex.sample(fuv).depth(layer).grad(dW_dx.div(fA.xy), dW_dy.div(fA.xy)));
+        ftx.rgb.divAssign(fB.rgb);
+        TSL.If(fA.z.lessThan(0.5), () => {
+          ftx.rgb.assign(TSL.mix(TSL.vec3(1.0), ftx.rgb, fB.a));
+        }).ElseIf(fB.a.greaterThan(0.5), () => {
+          ftx.rgb.assign(TSL.mix(TSL.vec3(1.0), ftx.rgb, 0.6));
+        });
+      });
+      const facade = fA.z.greaterThan(0.5);
+      const wear = streak.mul(0.3).add(0.84).mul(TSL.mix(0.72, 1.0, TSL.smoothstep(0.0, 1.1, vW.y)));
+      const pane = TSL.vec3(0.035, 0.05, 0.065).toVar();
+      const panel = alb.mul(wear).toVar();
+      TSL.If(mi.greaterThan(0), () => {
+        const facWear = TSL.select(facade, TSL.mix(0.8, 1.0, TSL.smoothstep(0.0, 1.1, vW.y)), TSL.mix(wear, 1.0, 0.5));
+        panel.assign(alb.mul(TSL.clamp(ftx.rgb, 0.0, 3.0)).mul(facWear));
+      });
+      TSL.If(style.greaterThan(0.5).or(facade), () => {
+        const fh = TSL.float(2.8).toVar(), bw = TSL.float(3.4).toVar(), wHalf = TSL.float(0.19).toVar();
+        const wy0 = TSL.float(0.95).toVar(), wy1 = TSL.float(2.15).toVar(), some = TSL.float(0.72).toVar(), share = TSL.float(0.16).toVar();
+        const lamp = TSL.vec3(1.0, 0.62, 0.28).toVar();
+        TSL.If(style.greaterThan(3.5), () => {
+          fh.assign(3.7); bw.assign(6.0); wHalf.assign(0.485); wy0.assign(1.05); wy1.assign(2.75); some.assign(1.0); share.assign(0.3);
+          lamp.assign(TSL.vec3(1.0, 0.88, 0.68)); F0.assign(0.1);
+        }).ElseIf(style.greaterThan(2.5), () => {
+          fh.assign(3.9); bw.assign(1.5); wHalf.assign(0.47); wy0.assign(0.85); wy1.assign(3.8); some.assign(1.0); share.assign(0.28);
+          lamp.assign(TSL.vec3(0.96, 0.92, 0.82)); F0.assign(TSL.float(0.14).add(TSL.fract(seed.mul(0.137)).mul(0.3)));
+          pane.assign(alb.mul(0.55));
+          TSL.If(mi.equal(0), () => { panel.assign(alb.mul(1.25)); });
+        }).ElseIf(style.greaterThan(1.5), () => {
+          fh.assign(3.5); bw.assign(2.7); wHalf.assign(0.27); wy0.assign(1.0); wy1.assign(2.7); some.assign(1.0); share.assign(0.26);
+          lamp.assign(TSL.mix(TSL.vec3(1.0, 0.68, 0.34), TSL.vec3(1.0, 0.88, 0.66), TSL.step(128.0, seed)));
+        });
+        const y = TSL.max(vW.y, 0.0), up = TSL.step(0.01, vW.y);
+        const fl = TSL.float(0.0).toVar(), bay = TSL.float(0.0).toVar(), h1 = TSL.float(0.0).toVar();
+        const w = TSL.float(0.0).toVar(), mean = TSL.float(0.0).toVar(), far = TSL.float(0.0).toVar();
+        TSL.If(facade, () => {
+          fh.assign(fA.y.div(fA.w)); bw.assign(fA.x.div(fA.z));
+          fl.assign(TSL.floor(fuv.y.mul(fA.w))); bay.assign(TSL.floor(fuv.x.mul(fA.z)));
+          h1.assign(hashBTSL(TSL.vec2(bay, fl).add(seed.mul(0.37))));
+          far.assign(TSL.max(TSL.smoothstep(0.4, 1.3, fw.x.div(bw.mul(0.6))), TSL.smoothstep(0.4, 1.3, fw.y.div(fh.mul(0.5)))));
+          glass.assign(ftx.a.mul(up)); w.assign(glass); mean.assign(glass);
+          pane.assign(TSL.mix(ftx.rgb.mul(fB.rgb), panel, fB.a));
+          F0.assign(TSL.max(F0, 0.08));
+          share.mulAssign(0.62);
+        }).Else(() => {
+          fl.assign(TSL.floor(y.div(fh))); bay.assign(TSL.floor(vW.x.div(bw)));
+          const fy = y.sub(fl.mul(fh)), fx = TSL.fract(vW.x.div(bw)).sub(0.5);
+          const band = TSL.clamp(TSL.min(fy.sub(wy0), wy1.sub(fy)).div(TSL.max(fw.y, 0.02)).add(0.5), 0.0, 1.0);
+          const colm = TSL.clamp(wHalf.sub(TSL.abs(fx)).mul(bw).div(TSL.max(fw.x, 0.02)).add(0.5), 0.0, 1.0);
+          h1.assign(hashBTSL(TSL.vec2(bay, fl).add(seed.mul(0.37))));
+          const there = TSL.select(some.lessThan(1.0), TSL.step(TSL.float(1.0).sub(some), h1), TSL.float(1.0));
+          const farX = TSL.smoothstep(0.4, 1.3, fw.x.div(wHalf.mul(2.0).mul(bw)));
+          const farY = TSL.smoothstep(0.4, 1.3, fw.y.div(wy1.sub(wy0)));
+          const meanX = wHalf.mul(2.0).mul(some), meanY = wy1.sub(wy0).div(fh);
+          far.assign(TSL.max(farX, farY));
+          w.assign(band.mul(colm).mul(there).mul(up));
+          mean.assign(meanX.mul(meanY).mul(up));
+          glass.assign(TSL.mix(colm.mul(there), meanX, farX).mul(TSL.mix(band, meanY, farY)).mul(up));
+          const close = TSL.float(1.0).sub(TSL.smoothstep(0.1, 0.45, fw.y)).mul(there).mul(up).mul(TSL.step(style, 2.5));
+          TSL.If(close.greaterThan(0.0), () => {
+            const T = TSL.normalize(TSL.vec3(N.z.negate(), 0.0, N.x));
+            const sun = TSL.max(TSL.dot(N, ENV.uSunDir), 0.0), deep = TSL.float(0.22);
+            const headS = deep.mul(TSL.clamp(ENV.uSunDir.y.div(TSL.max(sun, 0.15)), 0.0, 3.0));
+            const sideS = deep.mul(TSL.clamp(TSL.dot(T, ENV.uSunDir).div(TSL.max(sun, 0.15)), -3.0, 3.0));
+            const wx = fx.add(wHalf).mul(bw), ww = wHalf.mul(2.0).mul(bw);
+            const head = TSL.smoothstep(wy1.sub(headS).sub(0.03), wy1.sub(headS).add(0.03), fy);
+            const jamb = TSL.select(
+              sideS.greaterThan(0.0),
+              TSL.float(1.0).sub(TSL.smoothstep(sideS.sub(0.03), sideS.add(0.03), wx)),
+              TSL.smoothstep(ww.add(sideS).sub(0.03), ww.add(sideS).add(0.03), wx)
+            );
+            reveal.assign(TSL.max(TSL.max(head, jamb).mul(TSL.step(0.02, sun)), TSL.smoothstep(wy1.sub(0.12), wy1, fy).mul(0.35)).mul(w).mul(close));
+            const sill = colm.mul(TSL.clamp(TSL.min(fy.sub(wy0.sub(0.14)), wy0.sub(fy)).div(TSL.max(fw.y, 0.02)).add(0.5), 0.0, 1.0)).mul(there);
+            panel.assign(TSL.mix(panel, panel.mul(1.22).add(0.02), sill.mul(close).mul(0.8)));
+          });
+        });
+        const h2 = hashBTSL(TSL.vec2(fl.mul(1.31), seed));
+        const on = TSL.step(TSL.float(1.0).sub(share), hashBTSL(TSL.vec2(bay.mul(1.7).add(3.0), fl.mul(2.3).add(1.0)).add(seed.mul(0.71)))).toVar();
+        TSL.If(style.greaterThan(2.5), () => {
+          const late = TSL.step(0.8, h2);
+          on.assign(TSL.mix(on, TSL.step(0.3, h1), late));
+          share.assign(TSL.mix(share, 0.7, 0.2));
+          lamp.assign(TSL.mix(lamp, TSL.vec3(0.80, 0.9, 1.0), TSL.step(0.5, TSL.fract(seed.mul(0.618)))));
+        });
+        const bright = TSL.float(0.55).add(hashBTSL(TSL.vec2(bay.add(9.0), fl.add(seed))).mul(0.9));
+        const floorVar = TSL.mix(TSL.float(0.2).add(h2.mul(1.6)), 1.0, TSL.smoothstep(0.5, 1.5, fw.y.div(fh)));
+        const blockVar = TSL.mix(
+          TSL.float(0.35).add(hashBTSL(TSL.vec2(TSL.floor(vW.x.div(bw.mul(5.0))).add(7.0), fl.mul(0.5).add(seed))).mul(1.3)),
+          1.0,
+          TSL.smoothstep(0.5, 1.5, fw.x.div(bw.mul(5.0)))
+        );
+        const busy = TSL.float(0.45).add(TSL.fract(seed.mul(0.377)).mul(1.1));
+        emit.assign(lamp.mul(busy).mul(TSL.mix(w.mul(on).mul(bright), mean.mul(share).mul(floorVar).mul(blockVar), far)));
+        TSL.If(facade, () => {
+          const cy = TSL.fract(fuv.y.mul(fA.w));
+          const rScale = fA.zw.mul(0.37).div(fA.xy);
+          const rTex = ENV.tDetail.sample(fuv.mul(fA.zw).mul(0.37).add(seed.mul(0.11))).grad(dW_dx.mul(rScale), dW_dy.mul(rScale)).r;
+          const room = TSL.smoothstep(0.06, 0.3, cy).mul(TSL.float(0.5).add(TSL.smoothstep(0.3, 0.92, cy).mul(0.5))).mul(TSL.float(0.7).add(rTex.mul(0.5)));
+          emit.mulAssign(TSL.mix(room, 0.6, far).mul(TSL.float(0.55).add(TSL.clamp(TSL.dot(ftx.rgb.mul(fB.rgb), TSL.vec3(4.0)), 0.0, 1.0).mul(0.45))));
+        }).Else(() => {
+          pane.assign(TSL.mix(
+            pane,
+            TSL.vec3(0.30, 0.29, 0.26),
+            TSL.float(1.0).sub(far).mul(TSL.step(0.8, hashBTSL(TSL.vec2(bay.add(5.0), fl.add(2.0)).add(seed)))).mul(0.7).mul(TSL.step(style, 2.5))
+          ));
+        });
+      });
 
-  float ndl = max(dot(N, uSunDir), 0.0);
-  vec3 amb = mix(uAmbGround, uAmbSky, N.y * 0.5 + 0.5) * (1.0 - 0.5 * vLight.y) * occl;
-  amb += uSunCol * max(uSunDir.y, 0.0) * vLight.x * 0.10 * (1.0 - 0.5 * N.y - 0.5 * N.y * N.y) * vec3(1.0, 0.95, 0.82);     // the sunlit land or water below throws light back up
-  // the sun: the shadow maps where they reach; beyond them, what a surface under a deck is likely to get
-  float sunLit = vLight.x * localShadow(vWorld + N * 0.35) * mix(open, kind > 5.5 ? open : 1.0, sunMapCover(vWorld));
-  vec3 col = alb * (uSunCol * ndl * sunLit + amb + localLight(vWorld, N)) + emit;
-  col += alb * vec3(1.0, 0.7, 0.4) * (uCityLit * step(0.5, kind) * step(0.5, vK.w) * (kind > 5.5 ? 0.09 * smoothstep(-1.2, 0.3, uv.y) : kind < 1.5 && vK.y > 200.0 ? 0.16 : 0.012));      // and a little of that light on the parapets beside them
-  vec3 outc = applyAtmosphere(col, cameraPosition, vWorld);
-  if (any(isnan(outc)) || any(isinf(outc)) || !(outc.r + outc.g + outc.b < 1e4)) discard;
-  gl_FragColor = vec4(outc, 1.0);
-}`;
+      // ---- what a wall has at its foot and at its top, whatever is between
+      TSL.If(vTop.greaterThan(0.5), () => {
+        const y = TSL.max(vW.y, 0.0), fromTop = vTop.sub(vW.y);
+        TSL.If(style.greaterThan(1.5).and(vTop.greaterThan(6.5)), () => {
+          const gh = TSL.select(vTop.greaterThan(30.0), TSL.float(5.4), TSL.float(4.1));
+          const bw = TSL.select(style.greaterThan(2.5), TSL.float(4.5), TSL.float(5.2));
+          const in0 = TSL.float(1.0).sub(TSL.smoothstep(gh.sub(0.02), gh.add(0.02), y));
+          TSL.If(in0.greaterThan(0.0), () => {
+            const farG = TSL.smoothstep(0.5, 1.6, TSL.max(fw.x.div(bw.mul(0.5)), fw.y.div(gh.mul(0.4))));
+            const bx = TSL.abs(TSL.fract(vW.x.div(bw).add(TSL.fract(seed.mul(0.23)))).sub(0.5)).mul(bw);
+            const pier = TSL.clamp(bx.sub(bw.mul(0.5).sub(0.32)).div(TSL.max(fw.x, 0.02)).add(0.5), 0.0, 1.0);
+            const open0 = TSL.clamp(TSL.min(y.sub(0.45), gh.sub(0.95).sub(y)).div(TSL.max(fw.y, 0.02)).add(0.5), 0.0, 1.0).mul(TSL.float(1.0).sub(pier));
+            const bayN = TSL.floor(vW.x.div(bw).add(TSL.fract(seed.mul(0.23))));
+            const shut = TSL.step(0.86, hashBTSL(TSL.vec2(bayN, seed)));
+            const open = open0.mul(TSL.float(1.0).sub(shut));
+            const g0 = TSL.mix(open, 0.52, farG).mul(TSL.step(0.01, vW.y));
+            const fascia = TSL.mix(
+              panel.mul(0.72),
+              TSL.mix(TSL.vec3(0.05, 0.05, 0.055), TSL.vec3(0.3, 0.07, 0.05), TSL.step(0.72, hashBTSL(TSL.vec2(bayN, seed.add(3.0))))),
+              TSL.step(0.6, hashBTSL(TSL.vec2(bayN.add(2.0), seed))).mul(TSL.float(1.0).sub(farG))
+            );
+            const base = TSL.mix(panel.mul(0.86), fascia, TSL.smoothstep(gh.sub(0.95), gh.sub(0.9), y));
+            panel.assign(TSL.mix(panel, base, in0));
+            pane.assign(TSL.mix(pane, TSL.vec3(0.03, 0.04, 0.05), in0));
+            glass.assign(TSL.mix(glass, g0, in0));
+            reveal.mulAssign(TSL.float(1.0).sub(in0));
+            const shopOn = TSL.step(0.35, hashBTSL(TSL.vec2(bayN.add(11.0), seed)));
+            emit.assign(TSL.mix(
+              emit,
+              TSL.vec3(1.0, 0.8, 0.55).mul(TSL.mix(open.mul(shopOn).mul(TSL.float(0.6).add(hashBTSL(TSL.vec2(bayN, seed.add(5.0))).mul(0.6))), 0.3, farG)).mul(1.25),
+              in0
+            ));
+            F0.assign(TSL.mix(F0, 0.08, in0));
+          });
+        });
+        const farT = TSL.smoothstep(0.35, 1.2, fw.y);
+        TSL.If(vTop.lessThan(253.5), () => {
+          const crown = TSL.select(vTop.greaterThan(38.0).and(style.greaterThan(1.5)), TSL.clamp(vTop.mul(0.06), 3.0, 6.5), TSL.float(0.0));
+          TSL.If(crown.greaterThan(0.0), () => {
+            const inC = TSL.smoothstep(crown.sub(0.03), crown.add(0.03), fromTop).oneMinus();
+            const slat = TSL.float(0.5).add(TSL.sin(vW.y.mul(20.9)).mul(0.5).mul(TSL.float(1.0).sub(TSL.smoothstep(0.08, 0.25, fw.y))));
+            const plant = TSL.select(style.greaterThan(2.5), vCol.mul(0.5).add(0.03), panel.mul(0.7)).mul(TSL.float(0.72).add(slat.mul(0.28)));
+            panel.assign(TSL.mix(panel, plant, inC));
+            glass.mulAssign(TSL.float(1.0).sub(inC));
+            emit.mulAssign(TSL.float(1.0).sub(inC));
+            reveal.mulAssign(TSL.float(1.0).sub(inC));
+          });
+          const cope = TSL.smoothstep(0.45, 0.55, fromTop).oneMinus().mul(TSL.float(1.0).sub(farT));
+          const under = TSL.smoothstep(0.6, 0.9, fromTop).oneMinus().mul(TSL.smoothstep(0.48, 0.52, fromTop)).mul(TSL.float(1.0).sub(farT));
+          panel.assign(TSL.mix(panel, panel.mul(0.62), under.mul(0.7)));
+          panel.assign(TSL.mix(panel, panel.mul(1.18).add(0.025), cope.mul(TSL.step(style, 2.5))));
+          glass.mulAssign(TSL.float(1.0).sub(TSL.max(cope, under).mul(TSL.step(style, 2.5))));
+        });
+        TSL.If(style.greaterThan(2.5).and(glass.greaterThan(0.01)), () => {
+          const ph = 3.9, pw = 1.5;
+          const cell = TSL.vec2(TSL.floor(vW.x.div(pw)), TSL.floor(y.div(ph)));
+          tilt.assign(TSL.float(1.0).sub(TSL.smoothstep(0.25, 1.2, TSL.max(fw.x.div(pw), fw.y.div(ph)))));
+          paneTilt.assign(TSL.vec2(hashBTSL(cell.add(seed)), hashBTSL(cell.mul(1.7).add(seed.add(4.0)))).sub(0.5).mul(tilt));
+        });
+      });
+      alb.assign(TSL.mix(panel, pane.mul(TSL.float(1.0).sub(reveal.mul(0.62))), glass));
+    }).ElseIf(kind.lessThan(2.5), () => {
+      // ---- a roof: its own color, pulled toward what the satellite picture shows there
+      const lv = TSL.select(vK.w.greaterThan(0.5), TSL.float(0.0), TSL.max(imageryLevelTSL(dist), 0.0));
+      const im = imageryTSL(vImg, lv);
+      alb.mulAssign(TSL.float(0.86).add(grain.mul(0.28)));
+      TSL.If(im.a.greaterThan(0.5), () => {
+        const p0 = im.rgb.mul(2.6);
+        const p = p0.div(p0.mul(0.65).add(1.0));
+        const W = TSL.vec3(0.3, 0.55, 0.15);
+        const L = TSL.dot(p, W), L0 = TSL.max(TSL.dot(vCol, W), 0.02);
+        const mine = TSL.select(
+          vK.w.lessThan(0.5),
+          TSL.mix(alb, p.mul(TSL.float(0.9).add(grain.mul(0.2))), 0.72),
+          TSL.mix(alb.mul(TSL.clamp(L.div(L0), 0.6, 1.6)), p, 0.25)
+        );
+        alb.assign(TSL.mix(p, mine, vW.z));
+      });
+    }).ElseIf(kind.lessThan(3.5), () => {
+      alb.mulAssign(TSL.float(0.82).add(grain.mul(0.3)));
+    }).Else(() => {
+      alb.mulAssign(0.5);
+    });
 
-// The shade under a deck, as strips on the ground. Two to each deck: one slid down-sun by the deck's height (its
-// shadow, where the sun's shadow maps do not reach: beyond a kilometer or so), one where it lies (the dimness
-// under any deck, which also sits over the bridge that the picture on the ground shows).
-const SHADE_VERT = /* glsl */`
-attribute vec4 aS;            // -1 | 1 across, the deck's height over the ground here (m), half the strip's width (m), 1: the cast shadow, 0: the shade beneath
-centroid varying vec3 vWorld;
-centroid varying vec2 vS;
-varying float vLit;
-flat varying vec2 vH;
-${LIGHT_GLSL}
-void main() {
-  vec4 wp = modelMatrix * vec4(position, 1.0);
-  wp.xz -= aS.w * uSunDir.xz * (aS.y / max(uSunDir.y, 0.1));
-  vWorld = wp.xyz; vS = vec2(aS.x, aS.z); vH = aS.yw;
-  vLit = terrainShadow(wp.xyz, regionHeight(wp.xz)) * (1.0 - 0.9 * cloudShadow(wp.xyz));
-  gl_Position = projectionMatrix * viewMatrix * wp;
-}`;
-const SHADE_FRAG = /* glsl */`
-uniform vec2 uShade;          // how dark the cast shadow is, and the shade beneath
-centroid varying vec3 vWorld;
-centroid varying vec2 vS;
-varying float vLit;
-flat varying vec2 vH;
-${LIGHT_GLSL}
-${ATMO_GLSL}
-void main() {
-  float w = vS.y, px = max(fwidth(vS.x) * w, 0.05);
-  bool down = vH.y > 0.5;        // the cast shadow, slid down-sun
-  float soft = max(px, down ? 0.6 + 0.03 * vH.x : 1.6);
-  float edge = clamp((1.0 - abs(vS.x)) * w / soft, 0.0, 1.0);
-  const vec3 W = vec3(0.25, 0.6, 0.15);
-  float sun = dot(uSunCol, W) * max(uSunDir.y, 0.0) * vLit, sky = dot(uAmbSky, W);
-  float a = down
-    ? uShade.x * sun / (sun + sky + 1.0e-4) * smoothstep(0.07, 0.2, uSunDir.y) * (1.0 - sunMapCover(vWorld))
-    : uShade.y * exp(-vH.x / 16.0) * edge;
-  a *= edge * dot(atmosphereTransmittance(cameraPosition, vWorld), vec3(0.3333));
-  if (!(a > 0.003)) discard;
-  gl_FragColor = vec4(0.0, 0.0, 0.0, min(a, 1.0));
-}`;
+    const ndl = TSL.max(TSL.dot(N, ENV.uSunDir), 0.0);
+    const amb = TSL.mix(ENV.uAmbGround, ENV.uAmbSky, N.y.mul(0.5).add(0.5))
+      .mul(TSL.float(1.0).sub(vLight.y.mul(0.5)))
+      .mul(TSL.mix(0.78, 1.0, low))
+      .add(ENV.uSunCol.mul(TSL.max(ENV.uSunDir.y, 0.0)).mul(vLight.x).mul(0.11).mul(TSL.float(1.0).sub(N.y.mul(N.y))).mul(TSL.vec3(1.0, 0.95, 0.82)));
+    const sunLit = vLight.x.mul(localShadowTSL(vWorld.add(N.mul(0.35))));
+    const col = alb.mul(ENV.uSunCol.mul(ndl).mul(sunLit).add(amb).add(localLightTSL(vWorld, N))).toVar();
+    TSL.If(glass.greaterThan(0.01), () => {
+      const Ng = TSL.select(
+        tilt.greaterThan(0.0),
+        TSL.normalize(N.add(TSL.normalize(TSL.vec3(N.z.negate(), 0.0, N.x)).mul(paneTilt.x).add(TSL.vec3(0.0, paneTilt.y, 0.0)).mul(0.05))),
+        N
+      );
+      const R = TSL.reflect(V.negate(), Ng);
+      const env0 = skyRadianceTSL(TSL.normalize(TSL.vec3(R.x, TSL.max(R.y, 0.03), R.z))).mul(TSL.float(1.0).sub(reveal.mul(0.5)));
+      const env = TSL.mix(
+        env0,
+        ENV.uSunCol.mul(TSL.max(ENV.uSunDir.y, 0.0)).mul(vLight.x).mul(0.15).add(ENV.uAmbSky.mul(0.4)),
+        TSL.smoothstep(-0.25, 0.0, R.y).oneMinus()
+      );
+      const fres = F0.add(TSL.float(1.0).sub(F0).mul(TSL.pow(TSL.clamp(TSL.float(1.0).sub(TSL.dot(N, V)), 0.0, 1.0), 5.0)));
+      col.assign(TSL.mix(col, env, glass.mul(fres)));
+      col.addAssign(glass.mul(ENV.uSunCol).mul(sunLit).mul(TSL.pow(TSL.max(TSL.dot(R, ENV.uSunDir), 0.0), 220.0)).mul(F0.mul(1.5).add(0.1)));
+    });
+    const wallGlow = TSL.select(kind.lessThan(0.5), TSL.float(1.0).sub(TSL.smoothstep(0.0, 12.0, vW.y)), TSL.float(0.0));
+    col.addAssign(emit.mul(uLit).add(alb.mul(TSL.vec3(1.0, 0.62, 0.32)).mul(uLit.mul(0.03).mul(wallGlow))));
+    const outc = applyAtmosphereTSL(col, TSL.cameraPosition, vWorld);
+    return TSL.vec4(finiteVec3(outc), 1.0);
+  })();
+  mat.uniforms = { uCityFade: uFade, uCityLit: uLit, tFacade: uFacTex, uFacA, uFacB, uFacOn };
+  return mat;
+}
 
-// The lamps along a road bridge: point sprites, like the obstruction lights but steady and warm.
-const BLAMP_VERT = /* glsl */`
-uniform float uViewH, uLevel;
-varying vec3 vCol;
-varying float vShape;
-${ATMO_GLSL}
-void main() {
-  vec4 wp = modelMatrix * vec4(position, 1.0);
-  float d = max(distance(cameraPosition, wp.xyz), 0.5);
-  gl_Position = projectionMatrix * viewMatrix * wp;
-  float phys = 0.7 * uViewH * 0.5 * projectionMatrix[1][1] / d;
-  float px = uViewH / 1080.0, core = clamp(phys, 2.2 * px, 9.0 * px);
-  float I = pow(min(1.0, phys / core), 0.5) * uLevel * (0.8 + 0.4 * fract(wp.x * 0.37 + wp.z * 0.11));
-  vCol = vec3(1.0, 0.76, 0.46) * atmosphereTransmittance(cameraPosition, wp.xyz) * I;
-  float size = max(core, min(phys * 3.0, 30.0 * px));
-  vShape = (size * size) / (core * core);
-  gl_PointSize = size;
-  if (I < 0.002) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-}`;
+// Shared fragment shader for obstruction lights and bridge lamps (instanced billboard quads).
+function makeLampFragment(vCol, vShape, vQ) {
+  return TSL.Fn(() => {
+    const r2 = TSL.dot(vQ, vQ);
+    const skirt = TSL.exp(r2.mul(-3.2)).sub(0.0408);
+    TSL.If(skirt.lessThanEqual(0.0), () => { TSL.Discard(); });
+    const a = TSL.select(
+      vShape.greaterThan(1.02),
+      TSL.exp(r2.mul(-3.2).mul(vShape)).add(skirt.mul(0.06).mul(TSL.smoothstep(1.0, 2.5, vShape))),
+      skirt
+    );
+    return TSL.vec4(vCol.mul(a), 0.0);
+  })();
+}
+
+// Obstruction lights on tall buildings: instanced billboard quads (works on WebGPU where point-list is 1px).
+function makeObstructionLampMaterial(uLevel) {
+  const vCol = TSL.varying(TSL.vec3(0.0), 'vObsCol');
+  const vShape = TSL.varying(TSL.float(1.0), 'vObsShape');
+  const vQ = TSL.varying(TSL.vec2(0.0), 'vObsQ');
+
+  const mat = tslMaterial({
+    side: THREE.DoubleSide,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.CustomBlending,
+    blendEquation: THREE.AddEquation,
+    blendSrc: THREE.OneFactor,
+    blendDst: THREE.OneFactor,
+    blendSrcAlpha: THREE.ZeroFactor,
+    blendDstAlpha: THREE.OneFactor,
+  });
+
+  mat.vertexNode = TSL.Fn(() => {
+    const aPos = TSL.attribute('aPos', 'vec3');
+    const aFlash = TSL.attribute('aFlash', 'float');
+    const aCorner = TSL.attribute('aCorner', 'vec2');
+
+    const wp = TSL.modelWorldMatrix.mul(TSL.vec4(aPos, 1.0));
+    const d = TSL.max(TSL.distance(TSL.cameraPosition, wp.xyz), 0.5);
+    const pulse = TSL.pow(TSL.sin(ENV.uTime.mul(3.14159).add(TSL.floor(wp.x.mul(0.02)).mul(1.7))).mul(0.5).add(0.5), 4.0);
+    const I0 = TSL.select(aFlash.greaterThan(0.5), pulse.mul(0.88).add(0.12), TSL.float(0.7));
+    const clip = TSL.cameraProjectionMatrix.mul(TSL.cameraViewMatrix).mul(wp);
+    const viewH = TSL.screenSize.y;
+    const p11 = TSL.cameraProjectionMatrix.element(1).element(1);
+    const phys = viewH.mul(0.45).mul(p11).div(d);
+    const px = viewH.div(1080.0);
+    const core = TSL.clamp(phys, px.mul(3.6), px.mul(12.0));
+    const I = I0.mul(TSL.pow(TSL.min(1.0, phys.div(core)), 0.42)).mul(uLevel);
+    vCol.assign(TSL.vec3(1.0, 0.06, 0.035).mul(atmosphereTransmittanceTSL(TSL.cameraPosition, wp.xyz)).mul(I));
+    const size = TSL.max(core, TSL.min(phys.mul(3.5), px.mul(40.0)));
+    vShape.assign(size.mul(size).div(core.mul(core)));
+    vQ.assign(aCorner.mul(2.0));
+    const qClip = billboardClip(clip, size, aCorner);
+    return TSL.select(I.lessThan(0.002), TSL.vec4(2.0, 2.0, 2.0, 1.0), qClip);
+  })();
+  mat.fragmentNode = makeLampFragment(vCol, vShape, vQ);
+  mat.uniforms = { uLevel };
+  return mat;
+}
+
+// Bridge lamps: instanced billboard quads, steady and warm.
+function makeBridgeLampMaterial(uLevel) {
+  const vCol = TSL.varying(TSL.vec3(0.0), 'vBrLCol');
+  const vShape = TSL.varying(TSL.float(1.0), 'vBrLShape');
+  const vQ = TSL.varying(TSL.vec2(0.0), 'vBrLQ');
+
+  const mat = tslMaterial({
+    side: THREE.DoubleSide,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.CustomBlending,
+    blendEquation: THREE.AddEquation,
+    blendSrc: THREE.OneFactor,
+    blendDst: THREE.OneFactor,
+    blendSrcAlpha: THREE.ZeroFactor,
+    blendDstAlpha: THREE.OneFactor,
+  });
+
+  mat.vertexNode = TSL.Fn(() => {
+    const aPos = TSL.attribute('aPos', 'vec3');
+    const aCorner = TSL.attribute('aCorner', 'vec2');
+
+    const wp = TSL.modelWorldMatrix.mul(TSL.vec4(aPos, 1.0));
+    const d = TSL.max(TSL.distance(TSL.cameraPosition, wp.xyz), 0.5);
+    const clip = TSL.cameraProjectionMatrix.mul(TSL.cameraViewMatrix).mul(wp);
+    const viewH = TSL.screenSize.y;
+    const p11 = TSL.cameraProjectionMatrix.element(1).element(1);
+    const phys = viewH.mul(0.35).mul(p11).div(d);
+    const px = viewH.div(1080.0);
+    const core = TSL.clamp(phys, px.mul(2.2), px.mul(9.0));
+    const I = TSL.pow(TSL.min(1.0, phys.div(core)), 0.5).mul(uLevel).mul(TSL.float(0.8).add(TSL.fract(wp.x.mul(0.37).add(wp.z.mul(0.11))).mul(0.4)));
+    vCol.assign(TSL.vec3(1.0, 0.76, 0.46).mul(atmosphereTransmittanceTSL(TSL.cameraPosition, wp.xyz)).mul(I));
+    const size = TSL.max(core, TSL.min(phys.mul(3.0), px.mul(30.0)));
+    vShape.assign(size.mul(size).div(core.mul(core)));
+    vQ.assign(aCorner.mul(2.0));
+    const qClip = billboardClip(clip, size, aCorner);
+    return TSL.select(I.lessThan(0.002), TSL.vec4(2.0, 2.0, 2.0, 1.0), qClip);
+  })();
+  mat.fragmentNode = makeLampFragment(vCol, vShape, vQ);
+  mat.uniforms = { uLevel };
+  return mat;
+}
+
+// Roads near the aircraft: ribbons on the ground blended over the satellite imagery.
+function makeRoadMaterial(uRoadFade) {
+  const vWorld = TSL.varying(TSL.vec3(0.0), 'vRdWorld').setInterpolation('perspective', 'centroid');
+  const vR = TSL.varying(TSL.vec2(0.0), 'vRdR').setInterpolation('perspective', 'centroid');
+  const vRoad = TSL.varying(TSL.vec2(0.0), 'vRdMeta').setInterpolation('flat');
+
+  const mat = tslMaterial({
+    side: THREE.DoubleSide,
+    transparent: true,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -2,
+    polygonOffsetUnits: -8,
+  });
+
+  mat.vertexNode = TSL.Fn(() => {
+    const aR = TSL.attribute('aR', 'vec3');
+    const wp = TSL.modelWorldMatrix.mul(TSL.vec4(TSL.positionLocal, 1.0));
+    vWorld.assign(wp.xyz);
+    vR.assign(aR.xy);
+    const rank = TSL.floor(aR.z.div(10.0)).mul(0.1);
+    vRoad.assign(TSL.vec2(aR.z.sub(rank.mul(100.0)), rank));
+    return TSL.cameraProjectionMatrix.mul(TSL.cameraViewMatrix).mul(wp);
+  })();
+
+  mat.fragmentNode = TSL.Fn(() => {
+    const hw = vRoad.x, rank = vRoad.y;
+    // Uniform control flow derivatives & texture samples eagerly before any Discard or Loop.
+    const px = TSL.float(0.0).toVar(); px.assign(TSL.max(TSL.fwidth(vR.x).mul(hw), 0.05));
+    const grain = TSL.float(0.0).toVar(); grain.assign(ENV.tDetail.sample(vWorld.xz.div(7.0)).r);
+    const mott = TSL.float(0.0).toVar(); mott.assign(ENV.tDetail.sample(vWorld.xz.div(61.0)).g);
+    const gx = TSL.vec2(0.0).toVar(); gx.assign(TSL.dFdx(vWorld.xz));
+    const gy = TSL.vec2(0.0).toVar(); gy.assign(TSL.dFdy(vWorld.xz));
+
+    const dist = TSL.distance(TSL.cameraPosition, vWorld);
+    const fade = TSL.float(1.0).sub(TSL.smoothstep(uRoadFade.x, uRoadFade.y, dist));
+    TSL.If(fade.lessThanEqual(0.0), () => { TSL.Discard(); });
+
+    const across = TSL.abs(vR.x).mul(hw);
+    const edge = TSL.clamp(hw.sub(across).div(TSL.max(px, 0.6)), 0.0, 1.0);
+    const alb = TSL.vec3(0.105, 0.105, 0.11).mul(TSL.float(0.8).add(grain.mul(0.25)).add(mott.mul(0.25))).toVar();
+    const fine = TSL.float(1.0).sub(TSL.smoothstep(0.35, 0.9, px));
+    TSL.If(rank.greaterThan(0.65).and(fine.greaterThan(0.0)), () => {
+      const mway = rank.greaterThan(0.95);
+      const dash = TSL.select(mway, TSL.step(0.75, TSL.fract(vR.y.div(12.0))), TSL.float(1.0));
+      const line = TSL.float(1.0).sub(TSL.smoothstep(0.10, px.add(0.10), across)).mul(dash);
+      const lineCol = TSL.select(mway, TSL.vec3(0.62), TSL.vec3(0.60, 0.44, 0.06));
+      alb.assign(TSL.mix(alb, lineCol, line.mul(fine).mul(0.85)));
+      const side = TSL.float(1.0).sub(TSL.smoothstep(0.08, px.add(0.08), TSL.abs(across.sub(hw.sub(0.45)))));
+      alb.assign(TSL.mix(alb, TSL.vec3(0.6), side.mul(fine).mul(0.6).mul(TSL.step(0.85, rank))));
+    });
+    const gLit = terrainLightTSL(vWorld, regionHeightTSL(vWorld.xz));
+    const trees = treeShadeTSL(vWorld, gx, gy);
+    const shadow = gLit.x.mul(localShadowTSL(vWorld)).mul(TSL.float(1.0).sub(cloudShadowTSL(vWorld).mul(0.9))).mul(TSL.float(1.0).sub(trees.mul(0.9)));
+    const amb = ENV.uAmbSky.mul(TSL.float(1.0).sub(gLit.y.mul(0.5))).mul(TSL.float(1.0).sub(trees.mul(0.21).mul(ENV.uTreeShadeP.y)));
+    const col = alb.mul(ENV.uSunCol.mul(TSL.max(ENV.uSunDir.y, 0.0)).mul(shadow).add(amb).add(localLightTSL(vWorld, TSL.vec3(0.0, 1.0, 0.0))));
+    const outRgb = applyAtmosphereTSL(col, TSL.cameraPosition, vWorld);
+    const outA = edge.mul(fade).mul(TSL.mix(0.5, 0.8, rank));
+    const s = outRgb.x.add(outRgb.y).add(outRgb.z);
+    TSL.If(s.greaterThanEqual(-1e4).and(s.lessThan(1e4)).not(), () => { TSL.Discard(); });
+    return TSL.vec4(outRgb, outA);
+  })();
+  mat.uniforms = { uRoadFade };
+  return mat;
+}
+
+// Bridges: decks, piers and steelwork, lit as the buildings are.
+function makeBridgeMaterial(uLit) {
+  const vWorld = TSL.varying(TSL.vec3(0.0), 'vBrWorld').setInterpolation('perspective', 'centroid');
+  const vN = TSL.varying(TSL.vec3(0.0, 1.0, 0.0), 'vBrN').setInterpolation('perspective', 'centroid');
+  const vCol = TSL.varying(TSL.vec3(0.0), 'vBrCol').setInterpolation('perspective', 'centroid');
+  const vW = TSL.varying(TSL.vec3(0.0), 'vBrW').setInterpolation('perspective', 'centroid');
+  const vLight = TSL.varying(TSL.vec2(1.0, 0.0), 'vBrLight').setInterpolation('perspective', 'centroid');
+  const vK = TSL.varying(TSL.vec4(0.0), 'vBrK').setInterpolation('flat');
+
+  const mat = tslMaterial();
+  mat.vertexNode = TSL.Fn(() => {
+    const aN = TSL.attribute('aN', 'vec4');
+    const aUV = TSL.attribute('aUV', 'vec2');
+    const aCol = TSL.attribute('aCol', 'vec4');
+    const aK = TSL.attribute('aK', 'vec4');
+    const wp = TSL.modelWorldMatrix.mul(TSL.vec4(TSL.positionLocal, 1.0));
+    vWorld.assign(wp.xyz);
+    vN.assign(aN.xyz);
+    vCol.assign(aCol.rgb);
+    vW.assign(TSL.vec3(aUV.mul(0.125), TSL.distance(TSL.cameraPosition, wp.xyz)));
+    vK.assign(aK);
+    const hReg = regionHeightTSL(wp.xz);
+    const gLit = terrainLightTSL(wp.xyz, hReg).toVar();
+    vLight.assign(TSL.vec2(
+      gLit.x.mul(TSL.float(1.0).sub(cloudShadowTSL(wp.xyz).mul(0.9))),
+      gLit.y,
+    ));
+    return TSL.cameraProjectionMatrix.mul(TSL.cameraViewMatrix).mul(wp);
+  })();
+
+  mat.fragmentNode = TSL.Fn(() => {
+    const N = TSL.normalize(vN);
+    const kind = vK.x;
+    const uv = vW.xy;
+    const alb = vCol.toVar();
+    const emit = TSL.vec3(0.0).toVar();
+    const open = TSL.float(1.0).toVar();
+    const occl = TSL.float(1.0).toVar();
+
+    // Uniform control flow derivatives & texture samples eagerly before any branch.
+    const grain = TSL.float(0.0).toVar(); grain.assign(ENV.tDetail.sample(vWorld.xz.div(9.0)).r);
+    const mott = TSL.float(0.0).toVar(); mott.assign(ENV.tDetail.sample(vWorld.xz.div(67.0)).g);
+    const streak = TSL.float(0.0).toVar(); streak.assign(ENV.tDetail.sample(TSL.vec2(uv.x.div(7.0), uv.y.div(55.0))).r);
+    const px = TSL.float(0.0).toVar(); px.assign(TSL.max(TSL.fwidth(uv.x), 0.03));
+
+    TSL.If(kind.lessThan(0.5), () => {
+      // ---- a road: asphalt, and paint while a line is wider than a third of a pixel
+      const hw = vK.z.mul(0.125), mark = TSL.mod(vK.y, 8.0), across = TSL.abs(uv.x);
+      alb.mulAssign(TSL.float(0.8).add(grain.mul(0.24)).add(mott.mul(0.22)));
+      const fine = TSL.float(1.0).sub(TSL.smoothstep(0.35, 1.1, px));
+      TSL.If(mark.greaterThan(0.5).and(fine.greaterThan(0.0)), () => {
+        const lc = TSL.vec3(0.62).toVar();
+        const line = TSL.float(0.0).toVar();
+        TSL.If(mark.greaterThan(2.5), () => {
+          const lanes = TSL.max(2.0, TSL.floor(hw.mul(2.0).sub(2.6).div(3.6).add(0.5)));
+          const t = uv.x.div(3.6).add(lanes.mul(0.5));
+          const k = TSL.floor(t.add(0.5));
+          line.assign(
+            TSL.float(1.0).sub(TSL.smoothstep(0.07, px.add(0.07), TSL.abs(t.sub(k)).mul(3.6)))
+              .mul(TSL.step(0.5, k)).mul(TSL.step(k, lanes.sub(0.5))).mul(TSL.step(0.7, TSL.fract(uv.y.div(12.0))))
+          );
+          line.assign(TSL.max(line, TSL.float(1.0).sub(TSL.smoothstep(0.07, px.add(0.07), TSL.abs(across.sub(lanes.mul(1.8)))))));
+        }).Else(() => {
+          line.assign(TSL.float(1.0).sub(TSL.smoothstep(0.10, px.add(0.10), across)));
+          lc.assign(TSL.vec3(0.60, 0.44, 0.06));
+          const e = TSL.select(mark.greaterThan(1.5), TSL.float(1.0).sub(TSL.smoothstep(0.07, px.add(0.07), TSL.abs(across.sub(hw.sub(0.75))))), TSL.float(0.0));
+          TSL.If(e.greaterThan(line), () => { line.assign(e); lc.assign(TSL.vec3(0.62)); });
+        });
+        alb.assign(TSL.mix(alb, lc, line.mul(fine).mul(0.85)));
+      });
+      alb.assign(TSL.mix(alb, TSL.vec3(0.47, 0.46, 0.43).mul(TSL.float(0.85).add(grain.mul(0.25))), TSL.smoothstep(hw.sub(0.42), hw.sub(0.42).add(px), across)));
+      emit.assign(alb.mul(TSL.vec3(1.0, 0.74, 0.44)).mul(uLit.mul(1.5).mul(TSL.step(0.5, vK.w))));
+    }).ElseIf(kind.lessThan(1.5).or(kind.greaterThan(5.5)), () => {
+      // ---- concrete, streaked by the weather; the deck's outer face is a slab over girders set back in its shade
+      alb.mulAssign(TSL.select(vK.z.lessThan(0.5), TSL.float(0.8).add(streak.mul(0.3)).add(mott.sub(0.5).mul(0.14)), TSL.float(0.85).add(grain.mul(0.3))));
+      TSL.If(kind.greaterThan(5.5), () => {
+        const under = TSL.smoothstep(-0.62, -0.5, uv.y).oneMinus();
+        alb.mulAssign(TSL.mix(1.0, 0.72, under));
+        open.assign(TSL.mix(1.0, 0.3, under));
+        occl.assign(TSL.mix(1.0, 0.75, under));
+      }).Else(() => {
+        open.assign(vK.y.div(255.0));
+        occl.assign(TSL.float(0.55).add(open.mul(0.45)));
+      });
+    }).ElseIf(kind.lessThan(2.5), () => {
+      alb.mulAssign(TSL.float(0.6).add(grain.mul(0.2)));
+      open.assign(0.0);
+      occl.assign(0.5);
+    }).ElseIf(kind.lessThan(3.5), () => {
+      alb.mulAssign(TSL.float(0.85).add(grain.mul(0.3)));
+    }).ElseIf(kind.lessThan(4.5), () => {
+      // ---- a railroad: ballast, sleepers, two rails
+      const across = TSL.abs(uv.x);
+      alb.mulAssign(TSL.float(0.75).add(grain.mul(0.5)));
+      alb.assign(TSL.mix(alb, TSL.vec3(0.15, 0.125, 0.11), TSL.step(across, 1.3).mul(TSL.step(0.55, TSL.fract(uv.y.div(0.6)))).mul(TSL.float(1.0).sub(TSL.smoothstep(0.08, 0.3, px))).mul(0.8)));
+      alb.assign(TSL.mix(alb, TSL.vec3(0.10, 0.09, 0.085), TSL.step(across, 1.3).mul(TSL.smoothstep(0.08, 0.3, px)).mul(0.35)));
+      alb.assign(TSL.mix(alb, TSL.vec3(0.33, 0.30, 0.28), TSL.float(1.0).sub(TSL.smoothstep(0.05, px.add(0.05), TSL.abs(across.sub(0.72)))).mul(TSL.float(1.0).sub(TSL.smoothstep(0.3, 1.2, px)))));
+    }).Else(() => {
+      alb.mulAssign(TSL.float(0.85).add(grain.mul(0.25)).mul(TSL.mix(0.8, 1.0, TSL.smoothstep(0.02, 0.05, TSL.abs(TSL.fract(uv.y.div(3.0)).sub(0.5))))));
+    });
+
+    const ndl = TSL.max(TSL.dot(N, ENV.uSunDir), 0.0);
+    const amb = TSL.mix(ENV.uAmbGround, ENV.uAmbSky, N.y.mul(0.5).add(0.5))
+      .mul(TSL.float(1.0).sub(vLight.y.mul(0.5))).mul(occl)
+      .add(ENV.uSunCol.mul(TSL.max(ENV.uSunDir.y, 0.0)).mul(vLight.x).mul(0.10).mul(TSL.float(1.0).sub(N.y.mul(0.5)).sub(N.y.mul(N.y).mul(0.5))).mul(TSL.vec3(1.0, 0.95, 0.82)));
+    const sunLit = vLight.x.mul(localShadowTSL(vWorld.add(N.mul(0.35)))).mul(TSL.mix(open, TSL.select(kind.greaterThan(5.5), open, TSL.float(1.0)), sunMapCoverTSL(vWorld)));
+    const col = alb.mul(ENV.uSunCol.mul(ndl).mul(sunLit).add(amb).add(localLightTSL(vWorld, N))).add(emit).toVar();
+    const paraGlow = TSL.select(
+      kind.greaterThan(5.5),
+      TSL.smoothstep(-1.2, 0.3, uv.y).mul(0.09),
+      TSL.select(kind.lessThan(1.5).and(vK.y.greaterThan(200.0)), TSL.float(0.16), TSL.float(0.012))
+    );
+    col.addAssign(alb.mul(TSL.vec3(1.0, 0.7, 0.4)).mul(uLit.mul(TSL.step(0.5, kind)).mul(TSL.step(0.5, vK.w)).mul(paraGlow)));
+    const outc = applyAtmosphereTSL(col, TSL.cameraPosition, vWorld);
+    return TSL.vec4(finiteVec3(outc), 1.0);
+  })();
+  mat.uniforms = { uCityLit: uLit };
+  return mat;
+}
+
+// The shade under a deck, as strips on the ground.
+function makeBridgeShadeMaterial(uShade) {
+  const vWorld = TSL.varying(TSL.vec3(0.0), 'vBshWorld').setInterpolation('perspective', 'centroid');
+  const vS = TSL.varying(TSL.vec2(0.0), 'vBshS').setInterpolation('perspective', 'centroid');
+  const vLit = TSL.varying(TSL.float(1.0), 'vBshLit');
+  const vH = TSL.varying(TSL.vec2(0.0), 'vBshH').setInterpolation('flat');
+
+  const mat = tslMaterial({
+    side: THREE.DoubleSide,
+    transparent: true,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -2,
+    polygonOffsetUnits: -8,
+    blending: THREE.CustomBlending,
+    blendEquation: THREE.AddEquation,
+    blendSrc: THREE.SrcAlphaFactor,
+    blendDst: THREE.OneMinusSrcAlphaFactor,
+    blendSrcAlpha: THREE.ZeroFactor,
+    blendDstAlpha: THREE.OneFactor,
+  });
+
+  mat.vertexNode = TSL.Fn(() => {
+    const aS = TSL.attribute('aS', 'vec4');
+    const wp = TSL.modelWorldMatrix.mul(TSL.vec4(TSL.positionLocal, 1.0)).toVar();
+    wp.xz.subAssign(ENV.uSunDir.xz.mul(aS.w.mul(aS.y.div(TSL.max(ENV.uSunDir.y, 0.1)))));
+    vWorld.assign(wp.xyz);
+    vS.assign(TSL.vec2(aS.x, aS.z));
+    vH.assign(aS.yw);
+    vLit.assign(terrainShadowTSL(wp.xyz, regionHeightTSL(wp.xz)).mul(TSL.float(1.0).sub(cloudShadowTSL(wp.xyz).mul(0.9))));
+    return TSL.cameraProjectionMatrix.mul(TSL.cameraViewMatrix).mul(wp);
+  })();
+
+  mat.fragmentNode = TSL.Fn(() => {
+    const w = vS.y;
+    const px = TSL.max(TSL.fwidth(vS.x).mul(w), 0.05);
+    const down = vH.y.greaterThan(0.5);
+    const soft = TSL.max(px, TSL.select(down, TSL.float(0.6).add(vH.x.mul(0.03)), TSL.float(1.6)));
+    const edge = TSL.clamp(TSL.float(1.0).sub(TSL.abs(vS.x)).mul(w).div(soft), 0.0, 1.0);
+    const W = TSL.vec3(0.25, 0.6, 0.15);
+    const sun = TSL.dot(ENV.uSunCol, W).mul(TSL.max(ENV.uSunDir.y, 0.0)).mul(vLit);
+    const sky = TSL.dot(ENV.uAmbSky, W);
+    const aCast = uShade.x.mul(sun.div(sun.add(sky).add(1.0e-4))).mul(TSL.smoothstep(0.07, 0.2, ENV.uSunDir.y)).mul(TSL.float(1.0).sub(sunMapCoverTSL(vWorld)));
+    const aUnder = uShade.y.mul(TSL.exp(vH.x.negate().div(16.0))).mul(edge);
+    const a = TSL.select(down, aCast, aUnder).mul(edge).mul(TSL.dot(atmosphereTransmittanceTSL(TSL.cameraPosition, vWorld), TSL.vec3(0.3333)));
+    TSL.If(a.greaterThan(0.003).not(), () => { TSL.Discard(); });
+    return TSL.vec4(0.0, 0.0, 0.0, TSL.min(a, 1.0));
+  })();
+  mat.uniforms = { uShade };
+  return mat;
+}
 
 // ------------------------------------------------------------------ the layer
 
 const tmpC = new THREE.Color();
 
 export class Cities {
-  constructor(scene, renderer) {
+  constructor(scene, renderer, quality = 'high') {
     this.renderer = renderer;
-    this.group = new THREE.Group(); this.group.name = 'cities'; this.group.matrixAutoUpdate = false;
+    this.group = new THREE.Group(); this.group.name = 'cities';
+    this.group.matrixAutoUpdate = false; this.group.matrixWorldAutoUpdate = false;
+    this.displayDirty = true; this._dispSig = -1;
     scene.add(this.group);
-    this.uFade = { value: new THREE.Vector2(1550, 2000) }; this.uLit = { value: 0 };
-    this.uLevel = { value: 0 }; this.uViewH = { value: 1080 };
+    this.uFade = uSharedVal(new THREE.Vector2(1550, 2000)); this.uLit = uSharedVal(0);
+    this.uLevel = uVal(0); this.uViewH = uVal(1080);
     // wall materials: an empty array texture until the pictures arrive (loadFacades)
     const blank = new THREE.DataArrayTexture(new Uint8Array(4 * FAC_N).fill(128), 1, 1, FAC_N); blank.needsUpdate = true;
-    this.uFacTex = { value: blank }; this.uFacOn = { value: 0 };
-    this.uFacA = { value: Array.from({ length: FAC_N }, () => new THREE.Vector4(1, 1, 0, 0)) };
-    this.uFacB = { value: Array.from({ length: FAC_N }, () => new THREE.Vector4(1, 1, 1, 0)) };
+    this.uFacTex = uTexArray(blank); this.uFacOn = uSharedVal(0);
+    this.uFacA = uArr(Array.from({ length: FAC_N }, () => new THREE.Vector4(1, 1, 0, 0)));
+    this.uFacB = uArr(Array.from({ length: FAC_N }, () => new THREE.Vector4(1, 1, 1, 0)));
     this.loadFacades();
-    this.material = new THREE.ShaderMaterial({
-      uniforms: { ...shared(LIGHT_UNIFORMS), ...shared(ATMO_UNIFORMS), ...shared(IMAGERY_UNIFORMS), uCityFade: this.uFade, uCityLit: this.uLit,
-        tFacade: this.uFacTex, uFacA: this.uFacA, uFacB: this.uFacB, uFacOn: this.uFacOn },
-      defines: { FAC_N },
-      vertexShader: VERT, fragmentShader: FRAG,
-    });
+    this.material = makeBuildingMaterial(this.uFade, this.uLit, this.uFacTex, this.uFacA, this.uFacB, this.uFacOn);
     this.mats = [this.material];
-    this.uRoadFade = { value: new THREE.Vector2(1200, 1900) };
-    this.roadMat = new THREE.ShaderMaterial({
-      uniforms: { ...shared(LIGHT_UNIFORMS), ...shared(ATMO_UNIFORMS), uRoadFade: this.uRoadFade },
-      vertexShader: ROAD_VERT, fragmentShader: ROAD_FRAG, side: THREE.DoubleSide,
-      // a decal on the ground: blended over it (the land's alpha stays 1), never written to depth
-      transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -8,
-    });
+    this.uRoadFade = uSharedVal(new THREE.Vector2(1200, 1900));
+    this.roadMat = makeRoadMaterial(this.uRoadFade);
     /** Draw the roads near the aircraft? */
     this.roads = true;
     // The vehicles on them (world/traffic.js): lit like the roads they drive on.
-    this.traffic = new Traffic(this.group, { light: LIGHT_GLSL, atmo: ATMO_GLSL }, { ...shared(LIGHT_UNIFORMS), ...shared(ATMO_UNIFORMS) });
-    this.bridgeMat = new THREE.ShaderMaterial({ uniforms: { ...shared(LIGHT_UNIFORMS), ...shared(ATMO_UNIFORMS), uCityLit: this.uLit }, vertexShader: BRIDGE_VERT, fragmentShader: BRIDGE_FRAG });
+    this.traffic = new Traffic(this.group);
+    this.bridgeMat = makeBridgeMaterial(this.uLit);
     this.bridgeMats = [this.bridgeMat];
-    this.uShade = { value: new THREE.Vector2(0.9, 0.34) }; this.uBridgeLamp = { value: 0 };
-    // the shade under a deck darkens what is there and leaves its alpha (the tag for land or water) alone
-    this.shadeMat = new THREE.ShaderMaterial({
-      uniforms: { ...shared(LIGHT_UNIFORMS), ...shared(ATMO_UNIFORMS), uShade: this.uShade },
-      vertexShader: SHADE_VERT, fragmentShader: SHADE_FRAG, side: THREE.DoubleSide, transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -8,
-      blending: THREE.CustomBlending, blendEquation: THREE.AddEquation, blendSrc: THREE.SrcAlphaFactor, blendDst: THREE.OneMinusSrcAlphaFactor, blendSrcAlpha: THREE.ZeroFactor, blendDstAlpha: THREE.OneFactor,
-    });
-    this.bridgeLampMat = new THREE.ShaderMaterial({
-      uniforms: { ...shared(ATMO_UNIFORMS), uViewH: this.uViewH, uLevel: this.uBridgeLamp },
-      vertexShader: BLAMP_VERT, fragmentShader: LAMP_FRAG, transparent: true, depthWrite: false,
-      blending: THREE.CustomBlending, blendEquation: THREE.AddEquation, blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor, blendSrcAlpha: THREE.ZeroFactor, blendDstAlpha: THREE.OneFactor,
-    });
+    this.uShade = uVal(new THREE.Vector2(0.9, 0.34)); this.uBridgeLamp = uVal(0);
+    this.shadeMat = makeBridgeShadeMaterial(this.uShade);
+    this.bridgeLampMat = makeBridgeLampMaterial(this.uBridgeLamp);
     /** Draw the bridges? (Off: no more are asked for, and those in the scene are hidden.) */
     this.bridges = true;
     this.waiting = [];                 // bridge jobs whose plan has come back, waiting for the ground under it to load
-    this.lampMat = new THREE.ShaderMaterial({
-      uniforms: { ...shared(ATMO_UNIFORMS), uViewH: this.uViewH, uLevel: this.uLevel, uTime: ENV.uTime },
-      vertexShader: LAMP_VERT, fragmentShader: LAMP_FRAG, transparent: true, depthWrite: false,
-      blending: THREE.CustomBlending, blendEquation: THREE.AddEquation, blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor, blendSrcAlpha: THREE.ZeroFactor, blendDstAlpha: THREE.OneFactor,
-    });
+    this.lampMat = makeObstructionLampMaterial(this.uLevel);
 
     // the coverage map: footprints drawn from above, then spread a couple of meters so a tree's crown keeps clear of the eaves
-    const target = () => new THREE.WebGLRenderTarget(COVER_N, COVER_N, { format: THREE.RedFormat, type: THREE.UnsignedByteType, depthBuffer: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter });
+    const target = () => new THREE.RenderTarget(COVER_N, COVER_N, { format: THREE.RedFormat, type: THREE.UnsignedByteType, depthBuffer: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter });
     this.coverRaw = target(); this.coverRT = target();
     this.coverCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 1, 20000);
     this.coverScene = new THREE.Scene(); this.coverScene.matrixWorldAutoUpdate = false;
-    this.coverScene.overrideMaterial = new THREE.MeshBasicMaterial({ color: 0xffffff, side: THREE.DoubleSide, depthTest: false, depthWrite: false });
-    this.spreadMat = fsMaterial(/* glsl */`
-      precision highp float;
-      uniform sampler2D tRaw;
-      in vec2 vUv; out vec4 outColor;
-      void main() {
-        float t = ${(1 / COVER_N).toFixed(8)}, m = 0.0;
-        for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) m = max(m, texture(tRaw, vUv + vec2(float(i), float(j)) * t * 1.25).r);
-        outColor = vec4(m, 0.0, 0.0, 1.0);
-      }`, { tRaw: { value: this.coverRaw.texture } });
+    this.coverMat = new THREE.MeshBasicNodeMaterial({ color: 0xffffff, side: THREE.DoubleSide, depthTest: false, depthWrite: false, blending: THREE.NoBlending });
+    this.coverScene.overrideMaterial = this.coverMat;
+    const tRaw = uTex(this.coverRaw.texture);
+    const step = 1.25 / COVER_N;
+    this.spreadMat = fsMaterial(TSL.Fn(() => {
+      const uv = TSL.screenUV;
+      const m = TSL.float(0.0).toVar();
+      for (let j = -1; j <= 1; j++) {
+        for (let i = -1; i <= 1; i++) {
+          m.assign(TSL.max(m, tRaw.sample(uv.add(TSL.vec2(i * step, j * step))).level(0).r));
+        }
+      }
+      return TSL.vec4(m, 0.0, 0.0, 1.0);
+    })(), { tRaw });
     this.quad = new FullscreenQuad();
     this.coverAt = [1e12, 1e12]; this.coverDirty = false; this.coverT = 0; this.coverHas = false;
-    // the water map (see WATER_COVER_GLSL): the tiles' water meshes drawn white from above, when the camera has moved on or a tile has come or gone
-    this.waterRT = new THREE.WebGLRenderTarget(WATER_N, WATER_N, { format: THREE.RedFormat, type: THREE.UnsignedByteType, depthBuffer: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter });
-    this.waterMat = new THREE.MeshBasicMaterial({ color: 0xffffff, side: THREE.DoubleSide, depthTest: false, depthWrite: false });
+    // the water map (see waterCoverTSL): the tiles' water meshes drawn white from above, when the camera has moved on or a tile has come or gone
+    this.waterRT = new THREE.RenderTarget(WATER_N, WATER_N, { format: THREE.RedFormat, type: THREE.UnsignedByteType, depthBuffer: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter });
+    this.waterMat = new THREE.MeshBasicNodeMaterial({ color: 0xffffff, side: THREE.DoubleSide, depthTest: false, depthWrite: false, blending: THREE.NoBlending });
     this.waterMid = [1e12, 1e12]; this.waterDirty = false; this.waterT = 0;
     ENV.tWaterCover.value = this.waterRT.texture;
     ENV.tBldCover.value = this.coverRT.texture;
@@ -666,13 +861,19 @@ export class Cities {
     this.fails = 0; this.pauseUntil = 0; this.enabled = true; this.warned = false;
     this.stats = { bytes: 0, fetched: 0, built: 0, failed: 0, fetchMs: 0, parseMs: 0, buildMs: 0, maxBuildMs: 0, tris: 0, verts: 0, gpuBytes: 0, meshes: 0,
       bridge: { tris: 0, verts: 0, gpuBytes: 0, meshes: 0, count: 0, built: 0, planMs: 0, buildMs: 0, maxMs: 0, extraTiles: 0, extraBytes: 0, late: 0 } };
-    this.setQuality('high');
+    this.setQuality(quality);
     this.layout();
     this.worker = null;
     try {
       this.worker = new Worker(new URL('./cities.worker.js', import.meta.url), { type: 'module' });
+      const fail = (e) => {
+        console.warn('City worker failed:', e?.message || e);
+        this.enabled = false;
+        this.jobs.clear(); this.queue.length = 0; this.waiting.length = 0; this.staging.length = 0;
+      };
       this.worker.onmessage = (e) => this.onMessage(e.data);
-      this.worker.onerror = (e) => { console.warn('City worker failed:', e.message); this.enabled = false; };
+      this.worker.onerror = fail;
+      this.worker.onmessageerror = fail;
     } catch (e) { console.warn('Cities are off (no worker):', e.message); this.enabled = false; }
   }
 
@@ -684,30 +885,38 @@ export class Cities {
    * texture, a layer each with its mipmaps. Until they are in, and if they never arrive, walls are drawn as before.
    */
   async loadFacades() {
+    let L = [];
     try {
-      const man = await (await fetch(`${FACADE_URL}manifest.json`)).json(), S = man.size, L = man.layers.slice(0, FAC_N);
+      const mr = await fetch(`${FACADE_URL}manifest.json`);
+      if (!mr.ok) throw new Error('HTTP ' + mr.status);
+      const man = await mr.json(), S = man.size; L = man.layers.slice(0, FAC_N);
       const data = new Uint8Array(S * S * 4 * FAC_N).fill(128);
-      const cv = new OffscreenCanvas(2 * S, S), cx = cv.getContext('2d', { willReadFrequently: true });
+      const cv = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(2 * S, S) : Object.assign(document.createElement('canvas'), { width: 2 * S, height: S });
+      const cx = cv.getContext('2d', { willReadFrequently: true });
       await Promise.all(L.map(async (l, i) => {
-        const bmp = await createImageBitmap(await (await fetch(FACADE_URL + l.file)).blob());
-        l.bmp = bmp; l.i = i;
+        const r = await fetch(FACADE_URL + l.file);
+        if (!r.ok) throw new Error(`${l.file}: HTTP ${r.status}`);
+        l.bmp = await createImageBitmap(await r.blob()); l.i = i;
       }));
       for (const l of L) {
-        cx.clearRect(0, 0, 2 * S, S); cx.drawImage(l.bmp, 0, 0); l.bmp.close();
+        cx.clearRect(0, 0, 2 * S, S); cx.drawImage(l.bmp, 0, 0); l.bmp.close(); l.bmp = null;
         const px = cx.getImageData(0, 0, 2 * S, S).data, out = data.subarray(l.i * S * S * 4, (l.i + 1) * S * S * 4), fac = l.kind === 'facade';
         for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
           const a = (y * 2 * S + x) * 4, o = (y * S + x) * 4;
           out[o] = px[a]; out[o + 1] = px[a + 1]; out[o + 2] = px[a + 2]; out[o + 3] = fac ? px[a + S * 4] : 0;     // (the mask is the right-hand half)
         }
-        this.uFacA.value[l.i].set(l.w, l.h, l.cols, l.rows);
-        this.uFacB.value[l.i].set(Math.max(l.mean[0], 0.01), Math.max(l.mean[1], 0.01), Math.max(l.mean[2], 0.01), l.kind === 'facade' ? (l.glassTint ? 1 : 0) : l.strength ?? 0.6);
+        this.uFacA.array[l.i].set(l.w, l.h, l.cols, l.rows);
+        this.uFacB.array[l.i].set(Math.max(l.mean[0], 0.01), Math.max(l.mean[1], 0.01), Math.max(l.mean[2], 0.01), l.kind === 'facade' ? (l.glassTint ? 1 : 0) : l.strength ?? 0.6);
       }
       const t = new THREE.DataArrayTexture(data, S, S, FAC_N);
       t.format = THREE.RGBAFormat; t.type = THREE.UnsignedByteType; t.colorSpace = THREE.SRGBColorSpace;
       t.wrapS = t.wrapT = THREE.RepeatWrapping; t.minFilter = THREE.LinearMipmapLinearFilter; t.magFilter = THREE.LinearFilter;
-      t.generateMipmaps = true; t.anisotropy = this.renderer.capabilities.getMaxAnisotropy(); t.needsUpdate = true;
+      t.generateMipmaps = true;
+      t.anisotropy = this.renderer?.getMaxAnisotropy?.() ?? this.renderer?.capabilities?.getMaxAnisotropy?.() ?? 16;
+      t.needsUpdate = true;
       this.uFacTex.value.dispose(); this.uFacTex.value = t; this.uFacOn.value = 1;
     } catch (e) { console.warn('wall materials not loaded', e); }
+    finally { for (const l of L) if (l.bmp) { l.bmp.close(); l.bmp = null; } }
   }
 
   /** 'low' | 'med' | 'high' | 'ultra': how far each level of detail reaches. */
@@ -736,7 +945,10 @@ export class Cities {
     this.tiles.clear(); this.info.clear(); this.sky.clear(); this.jobs.clear(); this.queue.length = 0; this.staging.length = 0; this.waiting.length = 0;
     this.worker?.postMessage({ type: 'forget' });
     this.layout();
-    this.planT = 0; this.last.set(1e12, 0, 0); this.coverAt = [1e12, 1e12]; this.coverDirty = true;
+    this.planT = 0; this.last.set(1e12, 0, 0);
+    this.coverAt = [1e12, 1e12]; this.coverDirty = true; this.coverT = 0;
+    this.waterMid = [1e12, 1e12]; this.waterDirty = true; this.waterT = 0;
+    ENV.uBldCover.value.w = 0; ENV.uWaterCover.value.w = 0;
   }
 
   // ---------------------------------------------------------------- tiles and levels
@@ -926,7 +1138,11 @@ export class Cities {
       const S = this.staging[i], L = S.L, t = S.t;
       if (L.dead) { this.staging.splice(i--, 1); continue; }
       while (L.staged < L.data.length && budget > 0) {
-        const c = L.data[L.staged++];
+        const c = L.data[L.staged];
+        const bytes = c.verts * 28 + c.idx.length * 2;
+        if (!uploads.take(bytes)) break;
+        const t0 = performance.now();
+        L.staged++;
         const g = new THREE.BufferGeometry();
         const attr = (name, arr, size, norm) => { const a = new THREE.BufferAttribute(arr, size, norm); a.onUpload(function () { this.array = null; }); g.setAttribute(name, a); };      // the GPU's copy is the only one kept
         attr('position', c.pos, 3, false); attr('aN', c.nrm, 4, true); attr('aUV', c.uv, 2, false); attr('aCol', c.col, 4, true); attr('aK', c.k, 4, false);
@@ -936,11 +1152,10 @@ export class Cities {
         const mesh = new THREE.Mesh(g, bridge ? this.bridgeMats : this.mats);
         mesh.position.set(t.x0, 0, t.z0); mesh.matrixAutoUpdate = false; mesh.updateMatrix(); mesh.updateMatrixWorld(true);
         mesh.frustumCulled = false;              // for its first frame: in the scene with nothing to draw, so its buffers go up now
-        const bytes = c.verts * 28 + c.idx.length * 2;
         mesh.userData = { ranges: c.ranges, mask: 0, tris: c.tris, verts: c.verts, bytes, cityCaster: false };
         this.group.add(mesh); L.meshes.push(mesh);
         const s = bridge ? this.stats.bridge : this.stats; s.tris += c.tris; s.verts += c.verts; s.gpuBytes += bytes; s.meshes++;
-        budget -= bytes; L.stagedAt = this.frame;
+        budget -= bytes; uploads.spend(performance.now() - t0); L.stagedAt = this.frame;
       }
       if (L.staged < L.data.length) break;                    // out of budget: the rest next frame
       if (this.frame <= L.stagedAt) continue;                 // its last chunk went in this frame: shown from the next
@@ -948,12 +1163,13 @@ export class Cities {
       if (L.lights && L.lights.length && S.name !== 'near') {
         const n = L.lights.length / 4, pos = new Float32Array(n * 3), fl = new Float32Array(n);
         for (let k = 0; k < n; k++) { pos[k * 3] = L.lights[k * 4]; pos[k * 3 + 1] = L.lights[k * 4 + 1]; pos[k * 3 + 2] = L.lights[k * 4 + 2]; fl[k] = L.lights[k * 4 + 3]; }
-        const g = new THREE.BufferGeometry();
-        g.setAttribute('position', new THREE.BufferAttribute(pos, 3)); g.setAttribute('aFlash', new THREE.BufferAttribute(fl, 1));
+        const g = makePointQuadGeo();
+        g.setAttribute('aPos', new THREE.InstancedBufferAttribute(pos, 3));
+        g.setAttribute('aFlash', new THREE.InstancedBufferAttribute(fl, 1));
+        g.instanceCount = n;
         g.boundingSphere = new THREE.Sphere(new THREE.Vector3(this.size / 2, 500, this.size / 2), this.size + 800);
-        L.lamps = new THREE.Points(g, this.lampMat); L.lamps.position.set(t.x0, 0, t.z0); L.lamps.matrixAutoUpdate = false; L.lamps.updateMatrix(); L.lamps.updateMatrixWorld(true);
+        L.lamps = new THREE.Mesh(g, this.lampMat); L.lamps.position.set(t.x0, 0, t.z0); L.lamps.matrixAutoUpdate = false; L.lamps.updateMatrix(); L.lamps.updateMatrixWorld(true);
         L.lamps.visible = false; L.lamps.renderOrder = 5;
-        L.lamps.onBeforeRender = (r) => { const rt = r.getRenderTarget(); this.uViewH.value = rt ? rt.height : r.domElement.height; };
         this.group.add(L.lamps);
       }
       if (L.roadData) {
@@ -983,17 +1199,21 @@ export class Cities {
         m.position.set(t.x0, 0, t.z0); m.matrixAutoUpdate = false; m.updateMatrix(); m.updateMatrixWorld(true); m.renderOrder = -7; m.visible = false; this.group.add(m);
       }
       if (L.lampData && L.lampData.length) {
-        const g = new THREE.BufferGeometry();
-        g.setAttribute('position', new THREE.BufferAttribute(L.lampData, 3));
-        g.computeBoundingSphere();
-        L.lamps = new THREE.Points(g, this.bridgeLampMat); L.lamps.position.set(t.x0, 0, t.z0); L.lamps.matrixAutoUpdate = false; L.lamps.updateMatrix(); L.lamps.updateMatrixWorld(true);
+        const g = makePointQuadGeo();
+        g.setAttribute('aPos', new THREE.InstancedBufferAttribute(L.lampData, 3));
+        g.instanceCount = L.lampData.length / 3;
+        const box = new THREE.Box3();
+        const pt = new THREE.Vector3();
+        for (let k = 0; k < L.lampData.length; k += 3) box.expandByPoint(pt.set(L.lampData[k], L.lampData[k + 1], L.lampData[k + 2]));
+        g.boundingSphere = box.getBoundingSphere(new THREE.Sphere());
+        L.lamps = new THREE.Mesh(g, this.bridgeLampMat); L.lamps.position.set(t.x0, 0, t.z0); L.lamps.matrixAutoUpdate = false; L.lamps.updateMatrix(); L.lamps.updateMatrixWorld(true);
         L.lamps.visible = false; L.lamps.renderOrder = 5;
-        L.lamps.onBeforeRender = (r) => { const rt = r.getRenderTarget(); this.uViewH.value = rt ? rt.height : r.domElement.height; };
         this.group.add(L.lamps);
       }
       if (L.coll) this.stats.bridge.count += L.count || 0;
       L.data = null; L.lights = null; L.roadData = null; L.shadeData = null; L.lampData = null; L.state = 'ready';
       if (S.name !== 'tall') this.coverDirty = true;
+      this.displayDirty = true;
       this.staging.splice(i--, 1);
     }
   }
@@ -1091,6 +1311,7 @@ export class Cities {
       for (let q = 0; q < 4; q++) if (t.want & (16 << q)) ask(t, 'near', q, t.dist);
     }
     this.queue.sort((a, b) => a.prio - b.prio);
+    this.displayDirty = true;
   }
 
   /** Send queued requests while the worker has room. */
@@ -1126,12 +1347,14 @@ export class Cities {
       if (t.tall?.lamps) t.tall.lamps.visible = lampsOn && tall && !mid;
       // bridges: the near level where it is wanted and ready, else the far one
       const bn = t.bn && t.bn.state === 'ready', bf = t.bf && t.bf.state === 'ready', useN = bn && !!(t.want & 32768);
-      for (const [L, on] of [[t.bn, bn && useN && this.bridges], [t.bf, bf && !useN && this.bridges]]) {
-        if (!L || L.state !== 'ready') continue;
+      const showBridge = (L, on) => {
+        if (!L || L.state !== 'ready') return;
         this.show(L, on ? 3 : 0, close);
         if (L.shade) L.shade.visible = on && (this.uShade.value.x > 0 || this.uShade.value.y > 0);
         if (L.lamps) L.lamps.visible = on && this.uBridgeLamp.value > 0;
-      }
+      };
+      showBridge(t.bn, bn && useN && this.bridges);
+      showBridge(t.bf, bf && !useN && this.bridges);
     }
   }
 
@@ -1142,13 +1365,18 @@ export class Cities {
     const snap = 256, cx = Math.round(cam.x / snap) * snap, cz = Math.round(cam.z / snap) * snap;
     if (cx !== this.coverAt[0] || cz !== this.coverAt[1]) this.coverDirty = true;
     const now = performance.now();
-    if (!this.coverDirty || now < this.coverT) return;            // at most a couple of times a second
-    this.coverT = now + 400; this.coverDirty = false; this.coverAt = [cx, cz];
+    if (!this.coverDirty || now < this.coverT) return false;       // at most a couple of times a second
+    this.coverT = now + 400; this.coverDirty = false; this.coverAt[0] = cx; this.coverAt[1] = cz;
     const W = COVER_N * COVER_M, r = this.renderer, list = [];
+    const pushLevel = (L) => { if (L && L.state === 'ready') for (const m of L.meshes) if (m.visible) list.push(m); };
     for (const t of this.tiles.values()) {
       if (t.x0 > cx + W / 2 || t.x0 + this.size < cx - W / 2 || t.z0 > cz + W / 2 || t.z0 + this.size < cz - W / 2) continue;
-      for (const L of [...t.near, t.mid, t.bn, t.bf]) if (L && L.state === 'ready') for (const m of L.meshes) if (m.visible) list.push(m);
+      for (let q = 0; q < 4; q++) pushLevel(t.near[q]);
+      pushLevel(t.mid); pushLevel(t.bn); pushLevel(t.bf);
     }
+    this.coverHas = list.length > 0;
+    ENV.uBldCover.value.set(cx, cz, 1 / W, this.coverHas ? 1 : 0);
+    if (!this.coverHas) return false;                               // shaders ignore tBldCover when w === 0: skip 2 GPU passes
     const c = this.coverCam;
     c.left = -W / 2; c.right = W / 2; c.top = W / 2; c.bottom = -W / 2; c.near = 1; c.far = 20000; c.updateProjectionMatrix();
     c.position.set(cx, 12000, cz); c.up.set(0, 0, -1); c.lookAt(cx, 0, cz); c.updateMatrixWorld();
@@ -1160,8 +1388,7 @@ export class Cities {
     this.coverScene.children = [];
     this.quad.draw(r, this.spreadMat, this.coverRT);
     r.autoClear = auto; r.shadowMap.autoUpdate = sAuto; r.setClearColor(tmpC, alpha); r.setRenderTarget(prev);
-    this.coverHas = list.length > 0;
-    ENV.uBldCover.value.set(cx, cz, 1 / W, this.coverHas ? 1 : 0);
+    return true;
   }
 
   /** Draw the water map round the camera again, if the camera has moved a way or a tile's water has come or gone. */
@@ -1176,6 +1403,8 @@ export class Cities {
       if (!t.bf?.water || t.x0 > cx + W / 2 || t.x0 + this.size < cx - W / 2 || t.z0 > cz + W / 2 || t.z0 + this.size < cz - W / 2) continue;
       list.push(t.bf.water);
     }
+    ENV.uWaterCover.value.set(cx, cz, 1 / W, list.length ? 1 : 0);
+    if (!list.length) return;                                       // shaders ignore tWaterCover when w === 0: skip GPU pass
     const c = this.coverCam;
     c.left = -W / 2; c.right = W / 2; c.top = W / 2; c.bottom = -W / 2; c.near = 1; c.far = 20000; c.updateProjectionMatrix();
     c.position.set(cx, 12000, cz); c.up.set(0, 0, -1); c.lookAt(cx, 0, cz); c.updateMatrixWorld();
@@ -1187,7 +1416,6 @@ export class Cities {
     r.setRenderTarget(this.waterRT); r.render(this.coverScene, c);
     this.coverScene.children = []; this.coverScene.overrideMaterial = over;
     r.autoClear = auto; r.shadowMap.autoUpdate = sAuto; r.setClearColor(tmpC, alpha); r.setRenderTarget(prev);
-    ENV.uWaterCover.value.set(cx, cz, 1 / W, list.length ? 1 : 0);
   }
 
   // ---------------------------------------------------------------- questions
@@ -1357,11 +1585,16 @@ export class Cities {
     this.uLit.value = on < 0.25 ? 0 : (0.42 * Math.min(1, (on - 0.25) / 0.45)) / Math.sqrt(Math.max(exposure, 1));
     this.uLevel.value = on < 0.04 ? 0 : (3 + 9 * on) / Math.sqrt(Math.max(exposure, 1));
     this.uBridgeLamp.value = on < 0.25 ? 0 : (1.5 + 3.5 * Math.min(1, (on - 0.25) / 0.45)) / Math.sqrt(Math.max(exposure, 1));
-    this.display();
+    const dispSig = (this.uLevel.value > 0 ? 1 : 0) | (this.uBridgeLamp.value > 0 ? 2 : 0)
+      | ((this.uShade.value.x > 0 || this.uShade.value.y > 0) ? 4 : 0) | (this.roads ? 8 : 0) | (this.bridges ? 16 : 0);
+    if (this.displayDirty || dispSig !== this._dispSig) {
+      this._dispSig = dispSig; this.displayDirty = false;
+      this.display();
+    }
     // the traffic: clock = { time: seconds of game time, hour: the time of day }
     if (clock) this.traffic.update(clock.time, cam, this.uRoadFade.value.y, clock.hour, on);
-    this.cover(cam);
-    this.waterCover(cam);
+    // Stagger building-cover and water-cover GPU passes across frames so they never spike the same frame.
+    if (!this.cover(cam)) this.waterCover(cam);
     while (this.grave.length && this.frame - this.grave[0][0] > GRAVE) this.grave.shift()[1].dispose();
   }
 }

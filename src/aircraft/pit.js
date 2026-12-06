@@ -37,20 +37,36 @@
 //             makes of them the surface the post-processing draws rain and frost on
 //   fuelLb    optional, what its real tanks hold (pounds), for a fuel display
 
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import * as TSL from 'three/tsl';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { REGION } from '../world/geo.js';
+import { clamp } from '../core/noise.js';
 import { SCREENS } from './displays.js';
 
 const KT = 1.94384, FT = 3.28084, R2D = 180 / Math.PI;
-const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
 
-const files = new Map();                 // url -> promise of the file's bytes
-const fetchFile = (url) => {
+const files = new Map();                 // url -> promise of the file's bytes (shared with gltfmodel.js)
+export const fetchFile = (url) => {
   if (!files.has(url)) files.set(url, fetch(url).then((r) => { if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`); return r.arrayBuffer(); }).catch((e) => { files.delete(url); throw e; }));
   return files.get(url);
 };
+
+/** Dispose geometries, materials and unshared textures in a detached GLTF subtree. */
+export function disposeSubtree(root) {
+  const seen = new Set();
+  const dropTex = (t) => { if (t && t.isTexture && !t.userData?.shared && !seen.has(t)) { seen.add(t); t.dispose(); } };
+  root.traverse((o) => {
+    if (o.geometry && !o.isSprite && !seen.has(o.geometry)) { seen.add(o.geometry); o.geometry.dispose(); }
+    for (const m of o.material ? (Array.isArray(o.material) ? o.material : [o.material]) : []) {
+      if (seen.has(m)) continue; seen.add(m);
+      for (const k of Object.keys(m)) dropTex(m[k]);
+      if (m.uniforms) for (const u of Object.values(m.uniforms)) dropTex(u?.value);
+      m.dispose();
+    }
+  });
+}
 
 /** Value of a hinge's table [[driver value, degrees or meters], ...] at x. */
 export function table(tab, x) {
@@ -88,7 +104,7 @@ const run = (ac) => ac.fuel > 0 && !ac.crashed;
 const STILL = { baro: 29.92, oxP: 400 };
 
 /** Geometry as the merge wants it: every attribute a plain one (the file's byte normals come interleaved with their padding). */
-function plain(geo) {
+export function plain(geo) {
   for (const k of Object.keys(geo.attributes)) {
     const a = geo.attributes[k];
     if (!a.isInterleavedBufferAttribute) continue;
@@ -101,8 +117,37 @@ function plain(geo) {
 
 /** The cockpit's surfaces give back a share of their own color as light: `emissive` is how much (the floodlights, or a lamp within). */
 function flood(m) {
-  m.onBeforeCompile = (sh) => { sh.fragmentShader = sh.fragmentShader.replace('#include <emissivemap_fragment>', 'totalEmissiveRadiance = diffuseColor.rgb * emissive;'); };
-  m.customProgramCacheKey = () => 'pit-flood';
+  const nm = new THREE.MeshStandardNodeMaterial({
+    name: m.name,
+    color: m.color,
+    map: m.map,
+    emissive: m.emissive,
+    emissiveMap: m.emissiveMap,
+    emissiveIntensity: m.emissiveIntensity,
+    roughness: m.roughness,
+    roughnessMap: m.roughnessMap,
+    metalness: m.metalness,
+    metalnessMap: m.metalnessMap,
+    normalMap: m.normalMap,
+    normalScale: m.normalScale,
+    aoMap: m.aoMap,
+    aoMapIntensity: m.aoMapIntensity,
+    alphaMap: m.alphaMap,
+    alphaTest: m.alphaTest,
+    transparent: m.transparent,
+    opacity: m.opacity,
+    depthWrite: m.depthWrite,
+    depthTest: m.depthTest,
+    side: m.side,
+    vertexColors: m.vertexColors,
+    envMapIntensity: m.envMapIntensity,
+    flatShading: m.flatShading,
+  });
+  nm.userData = { ...m.userData };
+  nm.emissiveNode = TSL.diffuseColor.rgb
+    .mul(TSL.materialReference('emissive', 'color'))
+    .mul(TSL.materialReference('emissiveIntensity', 'float'));
+  return nm;
 }
 
 /**
@@ -115,13 +160,13 @@ export async function loadPit(variant, parts, at) {
   if (parts.disposed) return;
   const gltf = await new GLTFLoader().parseAsync(data.slice(0), C.url.slice(0, C.url.lastIndexOf('/') + 1));
   const src = gltf.scene;
-  if (parts.disposed) { src.traverse((o) => { if (o.isMesh) { o.geometry.dispose(); o.material.map?.dispose(); o.material.dispose(); } }); return; }
+  if (parts.disposed) { disposeSubtree(src); return; }
   const rig = [...(C.rig || []), ...(src.userData.rig || []), ...(C.rigInner || [])];
   const group = new THREE.Group(); group.position.copy(at);
 
   // Materials: the file has one for every finish; here those that would draw alike (same sheet, same kind of
   // transparency, lit or not, dull or glossy) become one, so that what they cover can be one mesh.
-  const mats = [], seen = new Map(), alike = new Map();
+  const mats = [], seen = new Map(), alike = new Map(), discarded = [];
   const tune = (m) => {
     if (seen.has(m)) return seen.get(m);
     if (m.map) m.map.anisotropy = 8;
@@ -130,7 +175,8 @@ export async function loadPit(variant, parts, at) {
     if (m.transparent) m.depthWrite = false;
     m.userData.lamp = Math.max(m.emissive.r, m.emissive.g, m.emissive.b) > 0.2;       // lit from within, in the file
     const key = [m.map ? m.map.uuid : '', m.transparent, m.alphaTest > 0, m.userData.lamp, m.roughness, m.vertexColors].join();
-    if (!alike.has(key)) { alike.set(key, m); flood(m); mats.push(m); }
+    if (!alike.has(key)) { const nm = flood(m); alike.set(key, nm); mats.push(nm); discarded.push(m); }
+    else discarded.push(m);
     seen.set(m, alike.get(key));
     return alike.get(key);
   };
@@ -148,7 +194,7 @@ export async function loadPit(variant, parts, at) {
   const list = [...(src.children.length === 1 && !src.children[0].isMesh ? src.children[0].children : src.children)];
   for (const o of list) {
     const name = o.userData.name ?? o.name, chain = [...(o.userData.path || []), name];
-    if (is(C.hide, chain)) continue;
+    if (is(C.hide, chain)) { disposeSubtree(o); continue; }
     // Its hinges, the outermost first: one that moves a whole sub-model comes before one that moves a part of it.
     let hinges = rig.map((r, i) => ({ r, i, d: chain.findIndex((n) => r.on.includes(n)) })).filter((h) => h.d >= 0).sort((a, b) => a.d - b.d || a.i - b.i);
     const fixed = hinges.length && hinges.every((h) => h.r.by in STILL && h.r.kind !== 's');
@@ -187,7 +233,8 @@ export async function loadPit(variant, parts, at) {
     const m = new THREE.Mesh(g, mat); m.castShadow = false; m.receiveShadow = !mat.transparent; if (mat.transparent) m.renderOrder = 3;
     group.add(m);
   }
-  for (const set of new Set([...drums.values()].flat().map((e) => e.set))) moving.push({ o: null, hinges: set.hinges, key: '', uv: set.uv });
+  for (const m of discarded) m.dispose();
+  for (const set of new Set([...drums.values()].flat().map((e) => e.set))) if (set.uv) moving.push({ o: null, hinges: set.hinges, last: new Float64Array(set.hinges.length).fill(NaN), uv: set.uv });
   for (const [key, set] of sets) {
     const holder = key ? new THREE.Group() : group;
     for (const [mat, geos] of set.by) {
@@ -212,7 +259,7 @@ export async function loadPit(variant, parts, at) {
 
 function part(o, hinges) {
   o.matrixAutoUpdate = false; o.matrix.identity();
-  const p = { o, hinges, key: '', uv: null };
+  const p = { o, hinges, last: new Float64Array(hinges.length).fill(NaN), uv: null };
   if (hinges.some((h) => h.kind === 'u')) {
     // a drum or a tape: its texture slides, so the object keeps coordinates of its own
     p.uv = [];
@@ -223,7 +270,7 @@ function part(o, hinges) {
 
 const mA = new THREE.Matrix4(), mB = new THREE.Matrix4(), mC = new THREE.Matrix4(), axis = new THREE.Vector3();
 /** A hinge turned or slid by `val` (degrees or meters), as a matrix (mA: used at once). */
-function hingeMatrix(h, val) {
+export function hingeMatrix(h, val) {
   axis.set(h.axis[0], h.axis[1], h.axis[2]);
   if (h.kind === 't') return mA.makeTranslation(axis.x * val, axis.y * val, axis.z * val);
   return mA.makeTranslation(h.c[0], h.c[1], h.c[2]).multiply(mB.makeRotationAxis(axis, val * Math.PI / 180)).multiply(mC.makeTranslation(-h.c[0], -h.c[1], -h.c[2]));
@@ -257,10 +304,10 @@ export function animatePit(parts, ac, dt, time, night) {
 
   for (const name of P.used) { const d = P.drive[name], v = d[0](ac, s, time) || 0; D[name] = Math.round(v / d[1]) * d[1]; }
   for (const p of P.moving) {
-    let key = '';
-    for (const h of p.hinges) key += D[h.by] + ',';
-    if (key === p.key) continue;
-    p.key = key;
+    let dirty = false;
+    const hs = p.hinges, last = p.last;
+    for (let i = 0; i < hs.length; i++) { const v = D[hs[i].by] ?? 0; if (v !== last[i]) { last[i] = v; dirty = true; } }
+    if (!dirty) continue;
     const m = p.o ? p.o.matrix.identity() : null;
     let du = 0, dv = 0, shown = true;
     for (const h of p.hinges) {

@@ -12,11 +12,13 @@
 // and takes the aircraft's shadow from the scene's shadow map; the buildings
 // throw their own shadows on the ground as flat shapes swept along the sun.
 
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import * as TSL from 'three/tsl';
 import { AIRPORTS } from './airports.js';
 import { ENV } from '../core/env.js';
-import { ATMO_GLSL, ATMO_UNIFORMS } from './atmosphere.js';
-import { GROUND_LIGHT_GLSL, GROUND_LIGHT_UNIFORMS } from './groundlight.js';
+import { skyRadianceTSL, skyIrradianceTSL, applyAtmosphereTSL, atmosphereTransmittanceTSL } from './atmosphere.js';
+import { regionHeightTSL, terrainLightTSL, cloudShadowTSL, localShadowTSL, sunMapCoverTSL, treeShadeTSL, localLightTSL } from './groundlight.js';
+import { uVal, uSharedVal, uSharedArr as uArr, uTex, tslMaterial, makePointQuadGeo, billboardClip, screenToNdc, finiteVec3, finiteVec4 } from '../render/tsl.js';
 import { mulberry32 } from '../core/noise.js';
 
 // A field's scenery exists only this close to the camera: far enough that a field is in sight before the haze
@@ -27,14 +29,8 @@ const LAMP_MIRROR = 45;              // the lamps' reflections in wet pavement, 
 const KIND = { asphalt: 0, concrete: 1, gravel: 2, grass: 3 };
 const T_AREA = 0, T_RIBBON = 1, T_RUNWAY = 2, T_LINE = 3, T_HOLD = 4, T_STRIP = 5;
 
-// ------------------------------------------------------------------ shaders
+// ------------------------------------------------------------------ shaders (TSL)
 
-/** The terrain's lighting helpers: mountain shadow, sky occlusion, cloud shadow and the local shadows, all read from baked maps (world/groundlight.js). */
-const LIGHT_GLSL = /* glsl */`
-uniform sampler2D tRegion, tWxA, tWxB, tDetail;
-uniform vec3 uSunDir, uSunCol, uAmbSky, uAmbGround, uCloudDrift;
-uniform float uWxHalf, uTAnom, uWet, uSnow, uGroundT;
-float regionHeight(vec2 xz) { return max(texture2D(tRegion, xz / (2.0 * uWxHalf) + 0.5).r, 0.0); }
 // The cold at a place. x: snow lying there (0..1): what has fallen around the aircraft (uSnow), wherever today's air
 // lets it lie. y: how hard the ground is frozen (0 above freezing .. 1 from two degrees under: water does not lie as
 // water there). The regional map carries the level snow lies above on an ordinary day, where the air is about 2 C;
@@ -42,641 +38,957 @@ float regionHeight(vec2 xz) { return max(texture2D(tRegion, xz / (2.0 * uWxHalf)
 // the temperature here. The pack was measured where the air at the ground is uGroundT: snow lies on ground as cold as
 // that and not on ground more than a few degrees warmer (the valley under a snowy pass), and it stays until the weather
 // model melts it. So the pack decides when the ground turns white and when it clears, not the thermometer.
-vec2 groundCold(vec3 p) {
-  float hs = p.y - texture2D(tRegion, p.xz / (2.0 * uWxHalf) + 0.5).a - uTAnom * 150.0, t = 2.2 - hs / 150.0;
-  return vec2(uSnow * (1.0 - smoothstep(2.0, 7.0, t - max(uGroundT, 1.8))), smoothstep(350.0, 650.0, hs));
-}
-${GROUND_LIGHT_GLSL}`;
-const LIGHT_UNIFORMS = ['tRegion', 'tWxA', 'tWxB', 'tDetail', 'uSunDir', 'uSunCol', 'uAmbSky', 'uAmbGround', 'uCloudDrift', 'uWxHalf', 'uTAnom', 'uWet', 'uSnow', 'uGroundT', ...GROUND_LIGHT_UNIFORMS];
-const shared = (names) => Object.fromEntries(names.map((k) => [k, ENV[k]]));
-
-const PAVE_VERT = /* glsl */`
-#include <common>
-#include <shadowmap_pars_vertex>
-attribute vec4 aRC, aP0, aP1;
-// The scene is multisampled. A plain varying is evaluated at the pixel center even when only a corner of
-// the pixel is covered, and on ground seen edge-on that center can lie past the plane's horizon, where
-// the value is garbage. So everything that is used as a value is centroid-sampled (always inside the
-// triangle); vGrad carries the same coordinates plainly, for screen-space derivatives only.
-centroid varying vec3 vWorld, vN;
-centroid varying vec2 vLocal, vLight;
-centroid varying vec4 vRC, vP0, vP1;
-centroid varying vec2 vCold;
-varying vec4 vGrad;
-${LIGHT_GLSL}
-void main() {
-  vec4 worldPosition = modelMatrix * vec4(position, 1.0);
-  vWorld = worldPosition.xyz; vLocal = position.xz; vN = normal;
-  vCold = groundCold(vWorld);
-  vRC = aRC; vP0 = aP0; vP1 = aP1; vGrad = vec4(aRC.xy, position.xz);
-  float hReg = regionHeight(vWorld.xz);
-  vLight = vec2(terrainShadow(vWorld, hReg), skyOcclusion(vWorld, hReg));
-  // Far away the terrain under the pavement is a coarser mesh that no longer follows the graded plane
-  // to the centimeter: ride a little above it, by less than a pixel's worth.
-  vec3 transformed = position;
-  transformed.y += max(distance(vWorld, cameraPosition) - 600.0, 0.0) * 0.0004;
-  vec4 mvPosition = modelViewMatrix * vec4(transformed, 1.0);
-  gl_Position = projectionMatrix * mvPosition;
-  vec3 transformedNormal = normalMatrix * normal;
-  #include <shadowmap_vertex>
-}`;
-
-const PAVE_FRAG = /* glsl */`
-#include <common>
-#include <packing>
-#include <bsdfs>
-#include <lights_pars_begin>
-#include <shadowmap_pars_fragment>
-#include <shadowmask_pars_fragment>
-uniform sampler2D tPave;
-uniform vec4 uGlyph[130];
-uniform float uRain, uWind, uTime, uLampGlow;
-centroid varying vec3 vWorld, vN;
-centroid varying vec2 vLocal, vLight;
-centroid varying vec4 vRC, vP0, vP1;
-centroid varying vec2 vCold;
-varying vec4 vGrad;
-${LIGHT_GLSL}
-${ATMO_GLSL}
+const groundColdTSL = TSL.Fn(([p]) => {
+  const regA = ENV.tRegion.sample(p.xz.div(ENV.uWxHalf.mul(2.0)).add(0.5)).level(0).a;
+  const hs = p.y.sub(regA).sub(ENV.uTAnom.mul(150.0));
+  const t = TSL.float(2.2).sub(hs.div(150.0));
+  return TSL.vec2(
+    ENV.uSnow.mul(TSL.float(1.0).sub(TSL.smoothstep(2.0, 7.0, t.sub(TSL.max(ENV.uGroundT, 1.8))))),
+    TSL.smoothstep(350.0, 650.0, hs)
+  );
+});
 
 // Share of the interval [a, b] seen by a pixel centered on x whose footprint is w wide.
-float cov1(float a, float b, float x, float w) { return clamp((min(b, x + 0.5 * w) - max(a, x - 0.5 * w)) / w, 0.0, 1.0); }
-float rectCov(vec2 p, vec2 lo, vec2 hi, vec2 fw) { return cov1(lo.x, hi.x, p.x, fw.x) * cov1(lo.y, hi.y, p.y, fw.y); }
-// The same for a train of bars (each \`duty\` wide, every \`period\`): exact at any range, so it cannot moire.
-float pulseI(float x, float period, float duty) { float k = floor(x / period); return k * duty + min(x - k * period, duty); }
-float pulses(float x, float period, float duty, float w) { return clamp((pulseI(x + 0.5 * w, period, duty) - pulseI(x - 0.5 * w, period, duty)) / w, 0.0, 1.0); }
+const cov1TSL = TSL.Fn(([a, b, x, w]) => {
+  const hw = w.mul(0.5);
+  return TSL.clamp(TSL.min(b, x.add(hw)).sub(TSL.max(a, x.sub(hw))).div(w), 0.0, 1.0);
+}).setLayout({
+  name: 'af_cov1',
+  type: 'float',
+  inputs: [
+    { name: 'a', type: 'float' },
+    { name: 'b', type: 'float' },
+    { name: 'x', type: 'float' },
+    { name: 'w', type: 'float' },
+  ],
+});
+const rectCovTSL = TSL.Fn(([p, lo, hi, fw]) =>
+  cov1TSL(lo.x, hi.x, p.x, fw.x).mul(cov1TSL(lo.y, hi.y, p.y, fw.y))
+).setLayout({
+  name: 'af_rectCov',
+  type: 'float',
+  inputs: [
+    { name: 'p', type: 'vec2' },
+    { name: 'lo', type: 'vec2' },
+    { name: 'hi', type: 'vec2' },
+    { name: 'fw', type: 'vec2' },
+  ],
+});
+// The same for a train of bars (each `duty` wide, every `period`): exact at any range, so it cannot moire.
+const pulseITSL = TSL.Fn(([x, period, duty]) => {
+  const k = TSL.floor(x.div(period));
+  return k.mul(duty).add(TSL.min(x.sub(k.mul(period)), duty));
+}).setLayout({
+  name: 'af_pulseI',
+  type: 'float',
+  inputs: [
+    { name: 'x', type: 'float' },
+    { name: 'period', type: 'float' },
+    { name: 'duty', type: 'float' },
+  ],
+});
+const pulsesTSL = TSL.Fn(([x, period, duty, w]) => {
+  const hw = w.mul(0.5);
+  return TSL.clamp(pulseITSL(x.add(hw), period, duty).sub(pulseITSL(x.sub(hw), period, duty)).div(w), 0.0, 1.0);
+}).setLayout({
+  name: 'af_pulses',
+  type: 'float',
+  inputs: [
+    { name: 'x', type: 'float' },
+    { name: 'period', type: 'float' },
+    { name: 'duty', type: 'float' },
+    { name: 'w', type: 'float' },
+  ],
+});
 // A straight stroke from a to b, hw either side, cut square at both ends.
-float stroke(vec2 p, vec2 a, vec2 b, float hw, vec2 fw) {
-  vec2 d = b - a; float l = max(length(d), 1e-5); d /= l; vec2 n = vec2(-d.y, d.x);
-  vec2 q = vec2(dot(p - a, d), dot(p - a, n));
-  vec2 f = vec2(abs(d.x) * fw.x + abs(d.y) * fw.y, abs(n.x) * fw.x + abs(n.y) * fw.y);
-  return cov1(0.0, l, q.x, f.x) * cov1(-hw, hw, q.y, f.y);
-}
-float hash1(float n) { return fract(sin(n * 12.9898) * 43758.5453); }
-float hash2(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
-
-// One numeral or letter (10 L, 11 C, 12 R): q in meters from the lower left corner of its box, h its height.
-float digit(vec2 q, float n, float h, vec2 fw) {
-  float c = 0.0; int base = int(n + 0.5) * 10;
-  vec2 g = q / h, fg = fw / h;
-  for (int i = 0; i < 10; i++) {
-    vec4 s = uGlyph[base + i];
-    if (s.x < -0.5) break;
-    c = max(c, stroke(g, s.xy, s.zw, 0.043, fg));
-  }
-  return c;
-}
-// A runway's designator as it is painted in the United States, read by a pilot looking along +y: one numeral or two
-// (no leading zero: "4", not "04"), and under them, nearer the threshold, the letter of a parallel runway.
-// code: the number + 100 x the letter (0 none, 1 L, 2 C, 3 R). q.y is measured from the foot of the lowest character;
-// up: how far above that the numerals stand (designatorRise).
-float designatorRise(float code, float h) { return code > 99.5 ? 1.33 * h : 0.0; }
-float designator(vec2 q, float code, float h, vec2 fw) {
-  float letter = floor(code / 100.0 + 0.01), num = code - letter * 100.0, up = designatorRise(code, h);
-  if (abs(q.x) > 0.42 * h + fw.x || q.y < -fw.y || q.y > up + h + fw.y) return 0.0;
-  float m = 0.0;
-  if (q.y > up - fw.y) {
-    float tens = floor(num / 10.0 + 0.01), ones = num - tens * 10.0;
-    vec2 qn = vec2(q.x, q.y - up);
-    m = tens > 0.5 ? max(digit(qn - vec2(-0.40 * h, 0.0), tens, h, fw), digit(qn - vec2(0.07 * h, 0.0), ones, h, fw)) : digit(qn - vec2(-0.165 * h, 0.0), ones, h, fw);
-  }
-  if (letter > 0.5 && q.y < h + fw.y) m = max(m, digit(q - vec2(-0.165 * h, 0.0), 9.0 + letter, h, fw));
-  return m;
-}
-
-// Paint at one end of a runway. q.x: meters right of the centerline for a pilot landing over this end;
-// q.y: meters in from the end of the pavement. dt: how far the threshold is displaced in.
-// Sizes follow ICAO Annex 14 for the runway's width and landing distance.
-float endMarks(vec2 q, float dt, float num, float halfW, float lda, float cls, vec2 fw, out float yCl) {
-  float W = 2.0 * halfW, s = abs(q.x), y = q.y - dt, m = 0.0;
-  float sc = clamp(W / 30.0, 0.45, 1.0);                       // narrow strips carry smaller paint
-  // threshold: a comb of stripes, more of them on a wider runway, a double gap in the middle
-  float n = W >= 59.0 ? 8.0 : W >= 44.0 ? 6.0 : W >= 29.0 ? 4.0 : W >= 22.0 ? 3.0 : 2.0;
-  float a = (halfW - (W >= 29.0 ? 3.0 : 1.2)) / (2.0 * n);
-  float y0 = 6.0 * sc, y1 = y0 + 30.0 * max(sc, 0.6);
-  m = max(m, pulses(s - a, 2.0 * a, a, fw.x) * cov1(a, 2.0 * n * a, s, fw.x) * cov1(y0, y1, y, fw.y));
-  // designator: 60 ft numerals, as the FAA paints them (smaller on a narrow runway)
-  float h = 18.3 * sc, y2 = y1 + 12.0 * sc;
-  m = max(m, designator(vec2(q.x, y - y2), num, h, fw));
-  yCl = dt + y2 + designatorRise(num, h) + h + 12.0 * sc;
-  if (dt > 4.0) {
-    // displaced threshold: a bar across the runway, and arrows up the centerline leading to it
-    m = max(m, rectCov(vec2(s, y), vec2(0.0, -1.8), vec2(halfW - 1.5, 0.0), fw));
-    for (int k = 0; k < 2; k++) {
-      float tip = dt - 5.0 - float(k) * 34.0;
-      if (tip < 24.0) break;
-      m = max(m, rectCov(vec2(s, q.y), vec2(0.0, tip - 26.0), vec2(0.45, tip - 2.0), fw));
-      m = max(m, stroke(vec2(s, q.y), vec2(0.0, tip - 0.6), vec2(4.2, tip - 7.6), 0.42, fw));
-    }
-  }
-  if (cls > 1.5 && y > 100.0) {
-    // aiming point: two blocks either side of the centerline
-    float dAim = lda < 800.0 ? 150.0 : lda < 1200.0 ? 250.0 : lda < 2400.0 ? 300.0 : 400.0;
-    float wAim = W >= 44.0 ? 9.0 : W >= 29.0 ? 6.0 : 4.0, inner = W >= 44.0 ? 9.0 : W >= 29.0 ? 4.5 : 3.0;
-    m = max(m, rectCov(vec2(s, y), vec2(inner, dAim), vec2(inner + wAim, dAim + (lda < 1200.0 ? 30.0 : 45.0)), fw));
-    if (cls > 2.5) {
-      // touchdown zone: pairs of bars every 150 m, three, then two, then one a side
-      float kmax = lda >= 2400.0 ? 6.0 : lda >= 1500.0 ? 5.0 : 4.0;
-      float k = floor(y / 150.0 + 0.5 - 11.25 / 150.0);
-      float yk = k * 150.0;
-      if (k >= 1.0 && k <= kmax && abs(yk - dAim) > 60.0 && yk + 22.5 < lda * 0.5) {
-        float nb = k <= 2.0 ? 3.0 : k <= 4.0 ? 2.0 : 1.0;
-        m = max(m, pulses(s - inner, 3.3, 1.8, fw.x) * cov1(inner, inner + nb * 3.3 - 1.5, s, fw.x) * cov1(yk, yk + 22.5, y, fw.y));
-      }
-    }
-  }
-  return m;
-}
+const strokeTSL = TSL.Fn(([p, a, b, hw, fw]) => {
+  const d0 = b.sub(a);
+  const l = TSL.max(TSL.length(d0), 1e-5);
+  const d = d0.div(l);
+  const n = TSL.vec2(d.y.negate(), d.x);
+  const pa = p.sub(a);
+  const q = TSL.vec2(TSL.dot(pa, d), TSL.dot(pa, n));
+  const f = TSL.vec2(
+    TSL.abs(d.x).mul(fw.x).add(TSL.abs(d.y).mul(fw.y)),
+    TSL.abs(n.x).mul(fw.x).add(TSL.abs(n.y).mul(fw.y))
+  );
+  return cov1TSL(TSL.float(0.0), l, q.x, f.x).mul(cov1TSL(hw.negate(), hw, q.y, f.y));
+}).setLayout({
+  name: 'af_stroke',
+  type: 'float',
+  inputs: [
+    { name: 'p', type: 'vec2' },
+    { name: 'a', type: 'vec2' },
+    { name: 'b', type: 'vec2' },
+    { name: 'hw', type: 'float' },
+    { name: 'fw', type: 'vec2' },
+  ],
+});
+const hash1TSL = TSL.Fn(([n]) => TSL.fract(TSL.sin(n.mul(12.9898)).mul(43758.5453))).setLayout({
+  name: 'af_hash1',
+  type: 'float',
+  inputs: [{ name: 'n', type: 'float' }],
+});
+const hash2TSL = TSL.Fn(([p]) => TSL.fract(TSL.sin(TSL.dot(p, TSL.vec2(127.1, 311.7))).mul(43758.5453))).setLayout({
+  name: 'af_hash2',
+  type: 'float',
+  inputs: [{ name: 'p', type: 'vec2' }],
+});
 
 // The slope that rings spreading from raindrops give standing water: one drop to a cell, each on its own clock.
-vec2 rings(vec2 p, float cell, float t) {
-  vec2 g = p / cell, c = floor(g);
-  float h = hash2(c), ph = fract(t * (0.9 + 0.5 * h) + h * 7.3);            // 0 as the drop lands .. 1 gone
-  vec2 d = g - c - (0.3 + 0.4 * vec2(hash2(c + 3.7), hash2(c + 9.2)));
-  float r = length(d), w = (r - 0.42 * ph) * 34.0;
-  return d / max(r, 1e-3) * (sin(w) * exp(-w * w * 0.06) * (1.0 - ph) * (1.0 - ph));
-}
+const ringsTSL = TSL.Fn(([p, cell, t]) => {
+  const g = p.div(cell), c = TSL.floor(g);
+  const h = hash2TSL(c);
+  const ph = TSL.fract(t.mul(h.mul(0.5).add(0.9)).add(h.mul(7.3)));            // 0 as the drop lands .. 1 gone
+  const d = g.sub(c).sub(TSL.vec2(hash2TSL(c.add(3.7)), hash2TSL(c.add(9.2))).mul(0.4).add(0.3));
+  const r = TSL.length(d), w = r.sub(ph.mul(0.42)).mul(34.0);
+  const env = TSL.float(1.0).sub(ph);
+  return d.div(TSL.max(r, 1e-3)).mul(TSL.sin(w).mul(TSL.exp(w.mul(w).mul(-0.06))).mul(env).mul(env));
+}).setLayout({
+  name: 'af_rings',
+  type: 'vec2',
+  inputs: [
+    { name: 'p', type: 'vec2' },
+    { name: 'cell', type: 'float' },
+    { name: 't', type: 'float' },
+  ],
+});
 // Microfacet lobe (GGX) of a surface of roughness a, at the angle between its normal and the half-vector.
-float lobe(float ndh, float a) { float a2 = a * a, d = ndh * ndh * (a2 - 1.0) + 1.0; return a2 / (3.14159 * d * d); }
+const lobeTSL = TSL.Fn(([ndh, a]) => {
+  const a2 = a.mul(a), d = ndh.mul(ndh).mul(a2.sub(1.0)).add(1.0);
+  return a2.div(d.mul(d).mul(3.14159));
+}).setLayout({
+  name: 'af_lobe',
+  type: 'float',
+  inputs: [
+    { name: 'ndh', type: 'float' },
+    { name: 'a', type: 'float' },
+  ],
+});
 // A lamp seen in a wet surface: what a point light at l (from the surface point, any frame) sends back to the eye
 // along V, for a lamp of unit strength. The streak drawn out toward the viewer is the lobe's own doing at a low angle.
-float glint(vec3 l, vec3 N, vec3 V, float a) {
-  float d2 = max(dot(l, l), 0.01); l *= inversesqrt(d2);
-  vec3 H = normalize(l + V + vec3(0.0, 1.0e-5, 0.0));
-  float F = 0.02 + 0.98 * pow(clamp(1.0 - dot(V, H), 0.0, 1.0), 5.0);
-  return lobe(max(dot(N, H), 0.0), a) * F * step(0.0, dot(N, l)) / (d2 * (4.0 * max(dot(N, V), 0.0) + 0.06));
+const glintTSL = TSL.Fn(([l, N, V, a]) => {
+  const d2 = TSL.max(TSL.dot(l, l), 0.01);
+  const lDir = l.mul(TSL.inverseSqrt(d2));
+  const H = TSL.normalize(lDir.add(V).add(TSL.vec3(0.0, 1.0e-5, 0.0)));
+  const F = TSL.float(0.02).add(TSL.pow(TSL.clamp(TSL.float(1.0).sub(TSL.dot(V, H)), 0.0, 1.0), 5.0).mul(0.98));
+  return lobeTSL(TSL.max(TSL.dot(N, H), 0.0), a)
+    .mul(F)
+    .mul(TSL.step(0.0, TSL.dot(N, lDir)))
+    .div(d2.mul(TSL.max(TSL.dot(N, V), 0.0).mul(4.0).add(0.06)));
+}).setLayout({
+  name: 'af_glint',
+  type: 'float',
+  inputs: [
+    { name: 'l', type: 'vec3' },
+    { name: 'N', type: 'vec3' },
+    { name: 'V', type: 'vec3' },
+    { name: 'a', type: 'float' },
+  ],
+});
+
+// Column-major 2D rotations matching GLSL mat2(0.84, 0.54, -0.54, 0.84) and mat2(0.60, -0.80, 0.80, 0.60).
+const rot1 = (v) => TSL.vec2(v.x.mul(0.84).sub(v.y.mul(0.54)), v.x.mul(0.54).add(v.y.mul(0.84)));
+const rot2 = (v) => TSL.vec2(v.x.mul(0.60).add(v.y.mul(0.80)), v.x.mul(-0.80).add(v.y.mul(0.60)));
+
+function makePaveMaterial(tPave, uGlyph, uLampGlow) {
+  // One numeral or letter (10 L, 11 C, 12 R): q in meters from the lower left corner of its box, h its height.
+  const digitTSL = TSL.Fn(([q, n, h, fw]) => {
+    const c = TSL.float(0.0).toVar();
+    const base = TSL.int(n.add(0.5)).mul(10);
+    const g = q.div(h), fg = fw.div(h);
+    TSL.Loop({ start: TSL.int(0), end: TSL.int(10), type: 'int' }, ({ i }) => {
+      const s = uGlyph.element(base.add(i)).toVar();
+      TSL.If(s.x.lessThan(-0.5), () => { TSL.Break(); });
+      c.assign(TSL.max(c, strokeTSL(g, s.xy, s.zw, TSL.float(0.043), fg)));
+    });
+    return c;
+  });
+  // A runway's designator as it is painted in the United States, read by a pilot looking along +y: one numeral or two
+  // (no leading zero: "4", not "04"), and under them, nearer the threshold, the letter of a parallel runway.
+  // code: the number + 100 x the letter (0 none, 1 L, 2 C, 3 R). q.y is measured from the foot of the lowest character;
+  // up: how far above that the numerals stand (designatorRise).
+  const designatorRiseTSL = TSL.Fn(([code, h]) => TSL.select(code.greaterThan(99.5), h.mul(1.33), TSL.float(0.0)));
+  const designatorTSL = TSL.Fn(([q, code, h, fw]) => {
+    const m = TSL.float(0.0).toVar();
+    const letter = TSL.floor(code.div(100.0).add(0.01));
+    const num = code.sub(letter.mul(100.0));
+    const up = designatorRiseTSL(code, h);
+    const inBox = TSL.abs(q.x).lessThanEqual(h.mul(0.42).add(fw.x))
+      .and(q.y.greaterThanEqual(fw.y.negate()))
+      .and(q.y.lessThanEqual(up.add(h).add(fw.y)));
+    TSL.If(inBox, () => {
+      TSL.If(q.y.greaterThan(up.sub(fw.y)), () => {
+        const tens = TSL.floor(num.div(10.0).add(0.01));
+        const ones = num.sub(tens.mul(10.0));
+        const qn = TSL.vec2(q.x, q.y.sub(up));
+        TSL.If(tens.greaterThan(0.5), () => {
+          m.assign(TSL.max(
+            digitTSL(qn.sub(TSL.vec2(h.mul(-0.40), 0.0)), tens, h, fw),
+            digitTSL(qn.sub(TSL.vec2(h.mul(0.07), 0.0)), ones, h, fw)
+          ));
+        }).Else(() => {
+          m.assign(digitTSL(qn.sub(TSL.vec2(h.mul(-0.165), 0.0)), ones, h, fw));
+        });
+      });
+      TSL.If(letter.greaterThan(0.5).and(q.y.lessThan(h.add(fw.y))), () => {
+        m.assign(TSL.max(m, digitTSL(q.sub(TSL.vec2(h.mul(-0.165), 0.0)), letter.add(9.0), h, fw)));
+      });
+    });
+    return m;
+  });
+
+  // Paint at one end of a runway. q.x: meters right of the centerline for a pilot landing over this end;
+  // q.y: meters in from the end of the pavement. dt: how far the threshold is displaced in.
+  // Sizes follow ICAO Annex 14 for the runway's width and landing distance. Returns vec2(paint, yCl).
+  const endMarksTSL = TSL.Fn(([q, dt, num, halfW, lda, cls, fw]) => {
+    const W = halfW.mul(2.0), s = TSL.abs(q.x), y = q.y.sub(dt);
+    const m = TSL.float(0.0).toVar();
+    const sc = TSL.clamp(W.div(30.0), 0.45, 1.0);                       // narrow strips carry smaller paint
+    // threshold: a comb of stripes, more of them on a wider runway, a double gap in the middle
+    const n = TSL.select(W.greaterThanEqual(59.0), TSL.float(8.0),
+      TSL.select(W.greaterThanEqual(44.0), TSL.float(6.0),
+        TSL.select(W.greaterThanEqual(29.0), TSL.float(4.0),
+          TSL.select(W.greaterThanEqual(22.0), TSL.float(3.0), TSL.float(2.0)))));
+    const a = halfW.sub(TSL.select(W.greaterThanEqual(29.0), TSL.float(3.0), TSL.float(1.2))).div(n.mul(2.0));
+    const y0 = sc.mul(6.0), y1 = y0.add(TSL.max(sc, 0.6).mul(30.0));
+    m.assign(TSL.max(m, pulsesTSL(s.sub(a), a.mul(2.0), a, fw.x).mul(cov1TSL(a, n.mul(2.0).mul(a), s, fw.x)).mul(cov1TSL(y0, y1, y, fw.y))));
+    // designator: 60 ft numerals, as the FAA paints them (smaller on a narrow runway)
+    const h = sc.mul(18.3), y2 = y1.add(sc.mul(12.0));
+    m.assign(TSL.max(m, designatorTSL(TSL.vec2(q.x, y.sub(y2)), num, h, fw)));
+    const yCl = dt.add(y2).add(designatorRiseTSL(num, h)).add(h).add(sc.mul(12.0));
+    TSL.If(dt.greaterThan(4.0), () => {
+      // displaced threshold: a bar across the runway, and arrows up the centerline leading to it
+      m.assign(TSL.max(m, rectCovTSL(TSL.vec2(s, y), TSL.vec2(0.0, -1.8), TSL.vec2(halfW.sub(1.5), 0.0), fw)));
+      TSL.Loop({ start: TSL.int(0), end: TSL.int(2), type: 'int' }, ({ i: k }) => {
+        const tip = dt.sub(5.0).sub(TSL.float(k).mul(34.0));
+        TSL.If(tip.lessThan(24.0), () => { TSL.Break(); });
+        m.assign(TSL.max(m, rectCovTSL(TSL.vec2(s, q.y), TSL.vec2(0.0, tip.sub(26.0)), TSL.vec2(0.45, tip.sub(2.0)), fw)));
+        m.assign(TSL.max(m, strokeTSL(TSL.vec2(s, q.y), TSL.vec2(0.0, tip.sub(0.6)), TSL.vec2(4.2, tip.sub(7.6)), TSL.float(0.42), fw)));
+      });
+    });
+    TSL.If(cls.greaterThan(1.5).and(y.greaterThan(100.0)), () => {
+      // aiming point: two blocks either side of the centerline
+      const dAim = TSL.select(lda.lessThan(800.0), TSL.float(150.0),
+        TSL.select(lda.lessThan(1200.0), TSL.float(250.0),
+          TSL.select(lda.lessThan(2400.0), TSL.float(300.0), TSL.float(400.0))));
+      const wAim = TSL.select(W.greaterThanEqual(44.0), TSL.float(9.0), TSL.select(W.greaterThanEqual(29.0), TSL.float(6.0), TSL.float(4.0)));
+      const inner = TSL.select(W.greaterThanEqual(44.0), TSL.float(9.0), TSL.select(W.greaterThanEqual(29.0), TSL.float(4.5), TSL.float(3.0)));
+      const aimLen = TSL.select(lda.lessThan(1200.0), TSL.float(30.0), TSL.float(45.0));
+      m.assign(TSL.max(m, rectCovTSL(TSL.vec2(s, y), TSL.vec2(inner, dAim), TSL.vec2(inner.add(wAim), dAim.add(aimLen)), fw)));
+      TSL.If(cls.greaterThan(2.5), () => {
+        // touchdown zone: pairs of bars every 150 m, three, then two, then one a side
+        const kmax = TSL.select(lda.greaterThanEqual(2400.0), TSL.float(6.0), TSL.select(lda.greaterThanEqual(1500.0), TSL.float(5.0), TSL.float(4.0)));
+        const k = TSL.floor(y.div(150.0).add(0.5 - 11.25 / 150.0));
+        const yk = k.mul(150.0);
+        const valid = k.greaterThanEqual(1.0).and(k.lessThanEqual(kmax))
+          .and(TSL.abs(yk.sub(dAim)).greaterThan(60.0))
+          .and(yk.add(22.5).lessThan(lda.mul(0.5)));
+        TSL.If(valid, () => {
+          const nb = TSL.select(k.lessThanEqual(2.0), TSL.float(3.0), TSL.select(k.lessThanEqual(4.0), TSL.float(2.0), TSL.float(1.0)));
+          m.assign(TSL.max(m, pulsesTSL(s.sub(inner), TSL.float(3.3), TSL.float(1.8), fw.x)
+            .mul(cov1TSL(inner, inner.add(nb.mul(3.3)).sub(1.5), s, fw.x))
+            .mul(cov1TSL(yk, yk.add(22.5), y, fw.y))));
+        });
+      });
+    });
+    return TSL.vec2(m, yCl);
+  });
+
+  // The scene is multisampled. A plain varying is evaluated at the pixel center even when only a corner of
+  // the pixel is covered, and on ground seen edge-on that center can lie past the plane's horizon, where
+  // the value is garbage. So everything that is used as a value is centroid-sampled (always inside the
+  // triangle); vGrad carries the same coordinates plainly, for screen-space derivatives only.
+  const vWorld = TSL.varying(TSL.vec3(0.0), 'vPaveWorld').setInterpolation('perspective', 'centroid');
+  const vN = TSL.varying(TSL.vec3(0.0, 1.0, 0.0), 'vPaveN').setInterpolation('perspective', 'centroid');
+  const vLocal = TSL.varying(TSL.vec2(0.0), 'vPaveLocal').setInterpolation('perspective', 'centroid');
+  const vRC = TSL.varying(TSL.vec4(0.0), 'vPaveRC').setInterpolation('perspective', 'centroid');
+  const vP0 = TSL.varying(TSL.vec4(0.0), 'vPaveP0').setInterpolation('perspective', 'centroid');
+  const vP1 = TSL.varying(TSL.vec4(0.0), 'vPaveP1').setInterpolation('perspective', 'centroid');
+  const vCold = TSL.varying(TSL.vec2(0.0), 'vPaveCold').setInterpolation('perspective', 'centroid');
+  const vGrad = TSL.varying(TSL.vec4(0.0), 'vPaveGrad');
+
+  const mat = tslMaterial({
+    side: THREE.DoubleSide,
+    // A decal on the graded ground: blended over it (land stays alpha 1 for the post-processing), never written to depth.
+    transparent: true,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -2,
+    polygonOffsetUnits: -6,
+  });
+
+  mat.vertexNode = TSL.Fn(() => {
+    const aRC = TSL.attribute('aRC', 'vec4');
+    const aP0 = TSL.attribute('aP0', 'vec4');
+    const aP1 = TSL.attribute('aP1', 'vec4');
+    const wp = TSL.modelWorldMatrix.mul(TSL.vec4(TSL.positionLocal, 1.0));
+    vWorld.assign(wp.xyz);
+    vLocal.assign(TSL.positionLocal.xz);
+    vN.assign(TSL.normalLocal);
+    vCold.assign(groundColdTSL(wp.xyz));
+    vRC.assign(aRC);
+    vP0.assign(aP0);
+    vP1.assign(aP1);
+    vGrad.assign(TSL.vec4(aRC.xy, TSL.positionLocal.xz));
+    // Far away the terrain under the pavement is a coarser mesh that no longer follows the graded plane
+    // to the centimeter: ride a little above it, by less than a pixel's worth.
+    const lift = TSL.max(TSL.distance(wp.xyz, TSL.cameraPosition).sub(600.0), 0.0).mul(0.0004);
+    const transformed = TSL.vec3(TSL.positionLocal.x, TSL.positionLocal.y.add(lift), TSL.positionLocal.z);
+    return TSL.cameraProjectionMatrix.mul(TSL.cameraViewMatrix).mul(TSL.modelWorldMatrix.mul(TSL.vec4(transformed, 1.0)));
+  })();
+
+  mat.fragmentNode = TSL.Fn(() => {
+    const type = TSL.floor(vRC.z.add(0.5)), kind = TSL.floor(vRC.w.add(0.5));
+    // A runway's fourth number carries how busy it is and, in twos, how well it is plowed: 0 not at all, 1 a lane, 2 the width.
+    const plowRaw = TSL.floor(vP1.w.mul(0.5).add(0.005));
+    const traffic = vP1.w.sub(plowRaw.mul(2.0));
+    const plow = plowRaw.mul(0.5);
+    const p = vLocal, rc = vRC.xy;
+    const Vraw = TSL.cameraPosition.sub(vWorld);
+    const dist = TSL.max(TSL.length(Vraw), 0.01);
+    const V = Vraw.div(dist);
+    // Screen-space derivatives eagerly evaluated in uniform control flow (WGSL requirement).
+    const gx = TSL.vec4(0.0).toVar(); gx.assign(TSL.clamp(TSL.dFdx(vGrad), -1e4, 1e4));
+    const gy = TSL.vec4(0.0).toVar(); gy.assign(TSL.clamp(TSL.dFdy(vGrad), -1e4, 1e4));
+    const wGx = TSL.vec2(0.0).toVar(); wGx.assign(TSL.dFdx(vWorld.xz));
+    const wGy = TSL.vec2(0.0).toVar(); wGy.assign(TSL.dFdy(vWorld.xz));
+    // Footprint of this pixel on the ground along each axis of the feature's own coordinates (m).
+    const fw = TSL.max(TSL.vec2(TSL.length(TSL.vec2(gx.x, gy.x)), TSL.length(TSL.vec2(gx.y, gy.y))), TSL.vec2(1e-4));
+    const fpx = TSL.max(TSL.max(TSL.length(gx.zw), TSL.length(gy.zw)), 1e-4);   // and its longest reach in any direction
+    const halfW = vP0.x, L = vP0.y;
+
+    // ---- detail, each scale on its own rotated grid (explicit gradients: see the note on vGrad)
+    const lx = gx.zw, ly = gy.zw;
+    const r1p = rot1(p), r1lx = rot1(lx), r1ly = rot1(ly);
+    const r2p = rot2(p), r2lx = rot2(lx), r2ly = rot2(ly);
+    const t0 = tPave.sample(p.div(1.37)).grad(lx.div(1.37), ly.div(1.37));                        // aggregate, about 3 mm a texel
+    const t1 = tPave.sample(r1p.div(7.3)).grad(r1lx.div(7.3), r1ly.div(7.3));
+    const t2 = tPave.sample(r2p.div(23.0)).grad(r2lx.div(23.0), r2ly.div(23.0));
+    const S3 = TSL.vec2(1.0 / 38.0, 1.0 / 170.0);                                                 // the coarse web is drawn out along the feature:
+    const t3 = tPave.sample(rc.mul(S3).add(0.31)).grad(gx.xy.mul(S3), gy.xy.mul(S3));             // pavement cracks along its paving lanes first
+    const d1 = ENV.tDetail.sample(r2p.div(61.0)).grad(r2lx.div(61.0), r2ly.div(61.0));
+    const d2 = ENV.tDetail.sample(p.div(410.0).add(0.17)).grad(lx.div(410.0), ly.div(410.0));
+    const S1 = TSL.vec2(1.0 / 2.9, 1.0 / 83.0), S2 = TSL.vec2(1.0 / 0.83, 1.0 / 37.0);
+    const st = tPave.sample(rc.mul(S1)).grad(gx.xy.mul(S1), gy.xy.mul(S1));                       // streaks drawn out along the feature
+    const st2 = tPave.sample(rc.mul(S2).add(TSL.vec2(0.4, 0.0))).grad(gx.xy.mul(S2), gy.xy.mul(S2));
+    const agg = t0.r, mot = t1.g, blot = t3.a;
+    const cd = t2.b.mul(0.27), sd = t3.b.mul(0.445);                                              // meters to the nearest crack in the fine and the coarse web
+    const cdw = fpx, sdw = fpx;                                                                   // a distance field changes by a meter a meter
+    const isRunway = TSL.step(1.5, type).mul(TSL.step(type, 2.5));
+    const isRibbon = TSL.step(0.5, type).mul(TSL.step(type, 1.5));
+
+    // ---- asphalt
+    const age = TSL.smoothstep(0.25, 0.8, d2.g.add(mot.sub(0.5).mul(0.3)));
+    const asph = TSL.mix(TSL.vec3(0.150, 0.153, 0.162), TSL.vec3(0.275, 0.270, 0.255), age)
+      .mul(d1.g.mul(0.22).add(0.80).add(d2.r.sub(0.5).mul(0.18))).toVar();
+    // resurfaced lengths of runway: a tone to each, with a hard joint between them
+    const secX = rc.y.div(233.0).add(0.37), secK = TSL.floor(secX);
+    const secTone = TSL.mix(hash1TSL(secK.sub(1.0)), hash1TSL(secK), TSL.clamp(secX.sub(secK).mul(233.0).div(fw.y), 0.0, 1.0));
+    asph.mulAssign(TSL.float(1.0).add(isRunway.mul(secTone.sub(0.5)).mul(0.16)));
+    // patches: now and then a rectangle of newer or older surface, with a tarred edge
+    const pScale = TSL.vec2(11.0, 37.0);
+    const pg = rc.div(pScale), pc = TSL.floor(pg);
+    const ph = hash2TSL(pc);
+    const lo = pc.add(TSL.vec2(hash2TSL(pc.add(3.1)).mul(0.3).add(0.08), hash2TSL(pc.add(5.7)).mul(0.3).add(0.08))).mul(pScale);
+    const sz = TSL.vec2(hash2TSL(pc.add(7.3)).mul(5.0).add(2.2), hash2TSL(pc.add(9.1)).mul(14.0).add(3.0));
+    const hasPatch = TSL.step(ph, 0.16);
+    const patchIn = rectCovTSL(rc, lo, lo.add(sz), fw).mul(hasPatch);
+    const patchEdge = rectCovTSL(rc, lo.sub(0.05), lo.add(sz).add(0.05), fw)
+      .sub(rectCovTSL(rc, lo.add(0.05), lo.add(sz).sub(0.05), fw)).mul(hasPatch);
+    asph.mulAssign(TSL.float(1.0).add(patchIn.mul(TSL.select(hash2TSL(pc.add(1.7)).greaterThan(0.5), TSL.float(-0.22), TSL.float(0.16)))));
+    asph.mulAssign(mot.mul(0.24).add(0.88));
+    asph.mulAssign(agg.mul(0.80).add(0.60));                                                      // stones in the binder; the mip chain smooths it with range
+    // cracks: a fine web where the surface is old, sealed with tar where it was worst
+    const upkeep = TSL.float(1.0).sub(isRunway.mul(traffic).mul(0.55));                           // a busy runway is kept in better repair
+    const old = TSL.smoothstep(0.52, 0.78, d1.r.add(blot.sub(0.5).mul(0.3))).mul(upkeep);
+    const crack = TSL.float(1.0).sub(TSL.smoothstep(0.004, cdw.mul(1.2).add(0.005), cd))
+      .mul(old).mul(TSL.smoothstep(0.38, 0.62, t1.a.add(st.g.sub(0.5).mul(0.4))));                // broken runs of it, never the whole net
+    const seal = TSL.float(1.0).sub(TSL.smoothstep(0.03, sdw.add(0.032), sd))
+      .mul(TSL.smoothstep(0.50, 0.66, d1.g.add(t1.a.sub(0.5).mul(0.35))));
+    // paving lanes: a joint every few meters across a runway or taxiway, running its whole length
+    const lanes = TSL.max(TSL.floor(halfW.mul(2.0).div(3.8).add(0.5)), 1.0);
+    const lw = halfW.mul(2.0).div(lanes);
+    const lj = TSL.abs(TSL.fract(rc.x.div(lw).add(TSL.mod(lanes, 2.0).mul(0.5)).add(0.5)).sub(0.5)).mul(lw).add(t1.a.sub(0.5).mul(0.04));
+    const joint0 = cov1TSL(TSL.float(-0.025), TSL.float(0.025), lj, fw.x)
+      .mul(isRunway.add(isRibbon)).mul(TSL.step(1.5, lanes)).mul(TSL.step(0.4, st.g).mul(0.5).add(0.5));
+    // and one across it at the end of each day's paving
+    const tx = rc.y.div(97.0).add(0.2);
+    const tj = TSL.abs(TSL.fract(tx).sub(0.5)).mul(97.0);
+    const joint = TSL.max(joint0, cov1TSL(TSL.float(-0.03), TSL.float(0.03), tj, fw.y).mul(isRunway));
+    asph.mulAssign(TSL.float(1.0).sub(TSL.max(TSL.max(crack, patchEdge), joint.mul(0.8)).mul(0.30)));
+    asph.assign(TSL.mix(asph, TSL.vec3(0.055, 0.055, 0.06), seal.mul(0.8).mul(upkeep.mul(0.45).add(0.55))));
+    // oil and fuel: drips down the middle of a taxiway, blots on an apron
+    const drip = TSL.exp(rc.x.mul(rc.x).negate().div(0.9)).mul(isRibbon).mul(st.a.mul(0.65).add(0.35));
+    const blots = TSL.smoothstep(0.70, 0.90, t1.a.mul(0.5).add(d1.b.mul(0.55))).mul(TSL.float(1.0).sub(isRunway));
+    asph.mulAssign(TSL.float(1.0).sub(drip.mul(0.3)).sub(blots.mul(0.3)));
+
+    // ---- concrete: pale slabs with dark joints, weather-stained
+    const sl = TSL.abs(TSL.fract(rc.div(6.0)).sub(0.5)).mul(6.0);
+    const slab = TSL.max(cov1TSL(TSL.float(-0.012), TSL.float(0.012), TSL.float(3.0).sub(sl.x), fw.x),
+      cov1TSL(TSL.float(-0.012), TSL.float(0.012), TSL.float(3.0).sub(sl.y), fw.y));
+    const sid = TSL.floor(rc.div(6.0));
+    const conc0 = TSL.vec3(0.56, 0.545, 0.50)
+      .mul(hash2TSL(sid).mul(0.2).add(0.86))
+      .mul(d1.g.mul(0.2).add(0.84))
+      .mul(mot.mul(0.2).add(0.9))
+      .mul(agg.mul(0.36).add(0.82))
+      .mul(TSL.float(1.0).sub(blots.mul(0.22)).sub(slab.mul(0.5)).sub(crack.mul(0.25)));
+    const conc = TSL.mix(conc0, TSL.vec3(0.06), seal.mul(0.6));
+
+    // ---- gravel and mown grass
+    const rutD = TSL.abs(rc.x).sub(1.3);
+    const grav = TSL.mix(TSL.vec3(0.30, 0.28, 0.24), TSL.vec3(0.50, 0.47, 0.42), d1.g)
+      .mul(agg.add(0.5))
+      .mul(mot.mul(0.36).add(0.82))
+      .mul(TSL.float(1.0).add(TSL.exp(rutD.mul(rutD).negate().div(0.5)).mul(0.16).mul(isRunway.add(isRibbon).add(TSL.step(4.5, type)))));   // wheel tracks, packed pale
+    const mow = pulsesTSL(rc.x.add(d1.r.sub(0.5).mul(0.6)), TSL.float(4.8), TSL.float(2.4), fw.x);
+    const gras = TSL.mix(TSL.vec3(0.115, 0.185, 0.055), TSL.vec3(0.20, 0.245, 0.085), d1.g)
+      .mul(mot.mul(0.44).add(0.78))
+      .mul(mow.mul(0.14).add(0.93));
+
+    const alb = TSL.select(kind.lessThan(0.5), asph, TSL.select(kind.lessThan(1.5), conc, TSL.select(kind.lessThan(2.5), grav, gras))).toVar();
+    const soft = TSL.step(1.5, kind);                                                             // gravel and grass have ragged edges
+    const alpha = TSL.float(1.0).toVar(), paint = TSL.float(0.0).toVar(), yellow = TSL.float(0.0).toVar();
+    const rubber = TSL.float(0.0).toVar();
+    const thin = TSL.float(1.0).toVar(), worn = TSL.float(0.0).toVar();                           // how much of the ground shows through this surface (grass is hardly a layer at all); wheel-worn hollows
+
+    TSL.If(type.lessThan(0.5), () => {
+      thin.assign(TSL.select(kind.greaterThan(2.5), TSL.float(0.34), TSL.select(kind.greaterThan(1.5), TSL.float(0.9), TSL.float(1.0))));
+      alpha.assign(thin);
+    }).ElseIf(type.lessThan(1.5), () => {
+      const rag = mot.sub(0.5).mul(TSL.mix(0.12, 1.6, soft));
+      thin.assign(TSL.select(kind.greaterThan(2.5), TSL.float(0.34), TSL.select(kind.greaterThan(1.5), TSL.float(0.9), TSL.float(1.0))));
+      alpha.assign(cov1TSL(halfW.negate(), halfW, rc.x.add(rag), fw.x.add(soft.mul(1.5))).mul(thin));
+    }).ElseIf(type.lessThan(2.5), () => {
+      // ---- a paved runway and its paint
+      const dtA = vP0.z, dtB = vP0.w, cls = vP1.z, lda = L.sub(dtA).sub(dtB), W = halfW.mul(2.0), sAbs = TSL.abs(rc.x);
+      alpha.assign(cov1TSL(halfW.negate(), halfW, rc.x.add(mot.sub(0.5).mul(0.14)), fw.x).mul(cov1TSL(TSL.float(0.0), L, rc.y, fw.y)));
+      // the two designators come packed in one number: this end's + 1024 x the far end's (see buildGround)
+      const codeB = TSL.floor(vP1.x.div(1024.0).add(0.001));
+      const codeA = vP1.x.sub(codeB.mul(1024.0));
+      const emA = endMarksTSL(rc, dtA, codeA, halfW, lda, cls, fw);
+      const emB = endMarksTSL(TSL.vec2(rc.x.negate(), L.sub(rc.y)), dtB, codeB, halfW, lda, cls, fw);
+      const yA = emA.y, yB = emB.y;
+      paint.assign(TSL.max(emA.x, emB.x));
+      // centerline, 30 m on and 20 m off between the two sets of numbers
+      const cw = TSL.select(W.greaterThanEqual(44.0), TSL.float(0.9), TSL.select(W.greaterThanEqual(29.0), TSL.float(0.45), TSL.float(0.3)));
+      paint.assign(TSL.max(paint, pulsesTSL(rc.y.sub(yA), TSL.float(50.0), TSL.float(30.0), fw.y)
+        .mul(cov1TSL(yA, L.sub(yB), rc.y, fw.y))
+        .mul(cov1TSL(cw.mul(-0.5), cw.mul(0.5), rc.x, fw.x))));
+      // side stripes
+      const sw = TSL.select(W.greaterThanEqual(29.0), TSL.float(0.9), TSL.float(0.45));
+      paint.assign(TSL.max(paint, cov1TSL(halfW.sub(0.4).sub(sw), halfW.sub(0.4), sAbs, fw.x)
+        .mul(cov1TSL(TSL.float(1.0), L.sub(1.0), rc.y, fw.y))));
+      // rubber where the wheels arrive, in streaks, heaviest a little past the aiming point; a duller band all the way down
+      const reach = TSL.clamp(lda.div(1600.0), 0.5, 1.0);
+      const za = rc.y.sub(dtA).sub(reach.mul(340.0)).div(reach.mul(250.0));
+      const zb = L.sub(rc.y).sub(dtB).sub(reach.mul(340.0)).div(reach.mul(250.0));
+      const lxR = rc.x.div(halfW.mul(0.42));
+      const zone = TSL.exp(za.mul(za).negate()).add(TSL.exp(zb.mul(zb).negate()));
+      const lat = TSL.exp(lxR.mul(lxR).negate());
+      const tracks = TSL.smoothstep(0.3, 0.75, st.a.mul(0.65).add(st2.g.mul(0.55)));
+      rubber.assign(TSL.clamp(zone.mul(lat).mul(tracks.mul(0.95).add(0.25)).mul(traffic).mul(1.25), 0.0, 0.92));
+      rubber.assign(TSL.max(rubber, lat.mul(0.16).mul(st.g.mul(0.6).add(0.4)).mul(traffic.mul(0.6).add(0.4))));
+      worn.assign(TSL.clamp(zone, 0.0, 1.0).mul(lat));
+    }).ElseIf(type.lessThan(3.5), () => {
+      // ---- a yellow line down a taxiway or onto a stand
+      yellow.assign(cov1TSL(vP0.x.negate(), vP0.x, rc.x, fw.x));
+      alpha.assign(yellow);
+    }).ElseIf(type.lessThan(4.5), () => {
+      // ---- holding position: two solid lines on the side you wait, two broken ones toward the runway
+      const w = vP0.y;
+      const bars = cov1TSL(TSL.float(0.0), w, rc.y, fw.y).add(cov1TSL(w.mul(2.0), w.mul(3.0), rc.y, fw.y));
+      const dash = cov1TSL(w.mul(4.0), w.mul(5.0), rc.y, fw.y).add(cov1TSL(w.mul(6.0), w.mul(7.0), rc.y, fw.y))
+        .mul(pulsesTSL(rc.x.add(halfW), w.mul(12.0), w.mul(6.0), fw.x));
+      yellow.assign(TSL.clamp(bars.add(dash), 0.0, 1.0).mul(cov1TSL(halfW.negate(), halfW, rc.x, fw.x)));
+      alpha.assign(yellow);
+    }).Else(() => {
+      // ---- a grass or gravel strip: a soft-edged band with white boards along its sides and across its ends
+      const dtA = vP0.z, dtB = vP0.w, sAbs = TSL.abs(rc.x);
+      const rag = mot.sub(0.5).mul(2.4).add(d1.r.sub(0.5).mul(3.0));
+      thin.assign(TSL.select(kind.greaterThan(2.5), TSL.float(0.46), TSL.float(0.93)));
+      alpha.assign(TSL.smoothstep(halfW.add(1.5), halfW.sub(2.5), sAbs.add(rag))
+        .mul(TSL.smoothstep(-2.0, 3.0, TSL.min(rc.y, L.sub(rc.y)).add(rag))).mul(thin));
+      const side = cov1TSL(halfW, halfW.add(1.2), sAbs, fw.x)
+        .mul(pulsesTSL(rc.y.sub(dtA), TSL.float(60.0), TSL.float(4.0), fw.y))
+        .mul(cov1TSL(dtA, L.sub(dtB).add(4.0), rc.y, fw.y));
+      const ends = pulsesTSL(halfW.sub(sAbs), TSL.float(6.0), TSL.float(4.0), fw.x)
+        .mul(cov1TSL(TSL.float(0.0), TSL.float(16.0), halfW.sub(sAbs), fw.x))
+        .mul(cov1TSL(dtA, dtA.add(1.2), rc.y, fw.y).add(cov1TSL(L.sub(dtB).sub(1.2), L.sub(dtB), rc.y, fw.y)));
+      paint.assign(TSL.max(side, ends));
+      alpha.assign(TSL.max(alpha, paint));
+    });
+
+    // Paint wears: thin in places, the surface showing through its cracks, rubber laid over the top of it.
+    const wear = TSL.float(1.0).sub(TSL.smoothstep(0.45, 0.8, t1.a).mul(0.3)).sub(crack.mul(0.25));
+    alb.assign(TSL.mix(alb, TSL.vec3(0.88, 0.88, 0.85).mul(agg.mul(0.28).add(0.76)).mul(mot.mul(0.2).add(0.9)), paint.mul(wear)));
+    alb.assign(TSL.mix(alb, TSL.vec3(0.90, 0.60, 0.05).mul(agg.mul(0.26).add(0.78)), yellow.mul(wear.mul(0.28).add(0.72))));
+    alb.assign(TSL.mix(alb, TSL.vec3(0.05, 0.05, 0.054).mul(agg.mul(0.6).add(0.7)), rubber));
+    const gloss = TSL.float(1.0).add(rubber.mul(2.0)).add(seal.mul(1.5)).add(paint.mul(0.5));
+
+    // ---- the weather on it: snow lying, the surface wet, water standing in the hollows
+    const paved = TSL.float(1.0).sub(soft), across = TSL.abs(rc.x).div(TSL.max(halfW, 0.5));
+    const vSnow = vCold.x, wetNow = ENV.uWet.mul(TSL.float(1.0).sub(vCold.y.mul(0.85)));          // frozen ground is not wet ground
+    // The lie of the surface over a few meters, and its finer unevenness: 0 the hollows .. 1 the high spots (in the field's
+    // frame, so the same under every layer; the noise keeps to the middle of its range, hence the stretch). A threshold
+    // drawn through one tiling texture shows its tile as a lattice, so three scales on three grids go into each.
+    const relief = TSL.float(0.5).toVar(), uneven = TSL.float(0.5).toVar();
+    TSL.If(vSnow.greaterThan(0.004).or(wetNow.greaterThan(0.004)), () => {
+      const dw = ENV.tDetail.sample(r1p.div(17.0).add(0.43)).grad(r1lx.div(17.0), r1ly.div(17.0));
+      relief.assign(TSL.clamp(t2.g.mul(0.45).add(d1.r.mul(0.3)).add(dw.g.mul(0.25)).sub(0.3).mul(2.5), 0.0, 1.0));
+      uneven.assign(TSL.clamp(dw.r.mul(0.45).add(d1.g.mul(0.3)).add(mot.mul(0.25)).sub(0.3).mul(2.5), 0.0, 1.0));
+    });
+    const snowOp = TSL.float(0.0).toVar();
+    TSL.If(vSnow.greaterThan(0.004), () => {
+      // The busy fields plow: the main runway of an airline airport across most of its width, with the markings
+      // showing in the cleared part and the snow left in a bank along each edge; a lane down the middle elsewhere, and
+      // down the taxiways; the aprons pass by pass, a ridge left between passes. A small strip lies as the snow left it.
+      const cleared = TSL.float(0.0).toVar();
+      TSL.If(plow.greaterThan(0.25), () => {
+        TSL.If(type.lessThan(0.5), () => {
+          cleared.assign(TSL.float(1.0).sub(pulsesTSL(rc.x.add(d1.g.sub(0.5).mul(2.0)), TSL.float(13.0), TSL.float(1.4), fw.x)).mul(0.85));
+        }).ElseIf(type.lessThan(1.5), () => {
+          cleared.assign(TSL.float(1.0).sub(TSL.smoothstep(0.5, 0.75, across)));
+        }).ElseIf(type.lessThan(2.5), () => {
+          cleared.assign(TSL.select(plow.greaterThan(0.75),
+            TSL.float(1.0).sub(TSL.smoothstep(0.66, 0.8, across)),
+            TSL.float(1.0).sub(TSL.smoothstep(0.3, 0.45, across)).mul(0.85)));
+        }).Else(() => {
+          cleared.assign(1.0);
+        });
+      });
+      const depth = vSnow.mul(TSL.float(1.0).sub(cleared.mul(0.86)));
+      // Where it settles first; what the plow leaves is in streaks along the runway. The first tenth of a full
+      // pack is a patchy dusting, by about half the ground is covered, and from there it only deepens.
+      const lie = TSL.mix(uneven, TSL.clamp(st.g.sub(0.3).mul(2.5), 0.0, 1.0), cleared.mul(isRunway).mul(0.6));
+      const cover = TSL.smoothstep(0.0, 1.0, depth.mul(3.5).sub(paved.mul(0.25)).sub(lie).mul(2.0));   // (pavement holds the day's warmth a little longer than grass)
+      snowOp.assign(cover.mul(TSL.mix(0.5, 1.0, TSL.smoothstep(0.1, 0.45, depth))));                  // a dusting is thin: the paint shows through it
+      const snowCol = TSL.vec3(0.86, 0.89, 0.93).mul(mot.mul(0.1).add(0.93)).toVar();
+      snowCol.assign(TSL.mix(snowCol, TSL.vec3(0.56, 0.57, 0.59), cleared.mul(0.45)));                // plowed and driven on: packed and gray
+      const slush = wetNow.mul(TSL.float(1.0).sub(TSL.smoothstep(0.2, 0.6, depth)));                  // melting: sodden and gray, going in patches
+      snowCol.assign(TSL.mix(snowCol, TSL.vec3(0.40, 0.42, 0.45), slush.mul(0.7)));
+      snowOp.mulAssign(TSL.float(1.0).sub(slush.mul(0.35)));
+      alb.assign(TSL.mix(alb, snowCol, snowOp));
+    });
+    // Wet: damp is the surface darkened by water in it (the high spots dry first, the ground around the hollows last),
+    // film the water lying over it while it is soaked, puddle the water standing where the surface is low. Puddles
+    // shrink as the ground dries and are the last thing to go.
+    const damp = TSL.float(0.0).toVar(), film = TSL.float(0.0).toVar(), puddle = TSL.float(0.0).toVar();
+    TSL.If(wetNow.greaterThan(0.004), () => {
+      const ruts = TSL.exp(rutD.mul(rutD).negate().div(0.5));
+      // how far up the hollows fill: most on an apron, least on a runway's crown, more toward its edges and where the wheels have worn it
+      const edgeW = TSL.smoothstep(0.45, 0.95, across);
+      const fill = TSL.select(type.lessThan(0.5), TSL.float(0.25),
+        TSL.select(type.lessThan(1.5), edgeW.mul(0.10).add(0.14),
+          TSL.select(type.lessThan(2.5), edgeW.mul(0.13).add(0.07).add(worn.mul(0.10)),
+            TSL.select(type.lessThan(4.5), TSL.float(0.14), ruts.mul(0.22).add(0.10)))));
+      const low = TSL.select(type.greaterThan(4.5), TSL.mix(relief, TSL.clamp(st.a.sub(0.3).mul(2.5), 0.0, 1.0), 0.45), relief);   // on a grass strip the water lies along the wheel tracks
+      // drying, the water sinks back into the lowest hollows, and the last of it goes only when the ground is all but dry
+      const noSnow = TSL.float(1.0).sub(snowOp);
+      puddle.assign(TSL.smoothstep(0.0, TSL.min(fpx, 2.0).mul(0.08).add(0.05), fill.sub(TSL.float(1.0).sub(TSL.sqrt(wetNow)).mul(0.22)).sub(low))
+        .mul(TSL.smoothstep(0.0, 0.1, wetNow)).mul(noSnow));
+      damp.assign(TSL.smoothstep(0.0, 0.2, wetNow.mul(1.9).sub(TSL.mix(uneven, relief, 0.5).mul(0.9))).mul(noSnow));
+      film.assign(damp.mul(TSL.smoothstep(0.3, 0.9, wetNow)));
+      const dark = TSL.select(kind.lessThan(0.5), TSL.float(0.52),
+        TSL.select(kind.lessThan(1.5), TSL.float(0.60),
+          TSL.select(kind.lessThan(2.5), TSL.float(0.62), TSL.float(0.84))));
+      alb.mulAssign(TSL.mix(1.0, TSL.mix(dark, 0.88, TSL.max(paint, yellow)), TSL.max(damp, puddle)));
+      alpha.assign(TSL.mix(alpha, alpha.div(thin), puddle.mul(0.85)));                                // standing water hides the grass it stands in
+    });
+
+    // ---- light, as the terrain is lit
+    const Nb = TSL.vec3(
+      t0.g.sub(0.5).mul(0.22).add(t1.r.sub(0.5).mul(0.06)),
+      0.0,
+      t0.a.sub(0.5).mul(0.22).add(t1.b.sub(0.5).mul(0.06))
+    ).mul(TSL.exp(dist.negate().div(90.0)));
+    const N = TSL.normalize(vN.add(Nb.mul(TSL.float(1.0).sub(snowOp.mul(0.8)))));
+    // Mountain shadow per pixel (its edge is sharp now, and a runway's triangles are long), then the aircraft's and the buildings' shadows.
+    const gLit = terrainLightTSL(vWorld, regionHeightTSL(vWorld.xz));
+    const trees = treeShadeTSL(vWorld, wGx, wGy);                     // trees beside the field shade it as they shade the land
+    const shadow = gLit.x.mul(localShadowTSL(vWorld)).mul(TSL.float(1.0).sub(cloudShadowTSL(vWorld).mul(0.9))).mul(TSL.float(1.0).sub(trees.mul(0.9)));
+    const ndl = TSL.max(TSL.dot(N, ENV.uSunDir), 0.0);
+    const amb = skyIrradianceTSL(N).mul(TSL.float(1.0).sub(gLit.y.mul(0.5))).mul(TSL.float(1.0).sub(trees.mul(ENV.uTreeShadeP.y).mul(0.21)));
+    // Seen at a low angle a dry road goes pale: the stones' flat tops catch the sky. (Wet, the water does the reflecting: below.)
+    const dry = TSL.float(1.0).sub(soft).mul(TSL.float(1.0).sub(TSL.max(TSL.max(damp, puddle), snowOp)));
+    const graze = TSL.pow(TSL.clamp(TSL.float(1.0).sub(V.y), 0.0, 1.0), 5.0).mul(dry);
+    const sunRefl = TSL.max(TSL.dot(TSL.reflect(ENV.uSunDir.negate(), N), V), 0.0);
+    const col = alb.mul(ENV.uSunCol.mul(ndl).mul(shadow).add(amb).add(localLightTSL(vWorld, N)))
+      .mul(graze.mul(0.5).add(1.0)).toVar();
+    col.addAssign(ENV.uSunCol.mul(shadow).mul(TSL.pow(sunRefl, 14.0)).mul(0.045).mul(dry).add(ENV.uAmbSky.mul(graze).mul(0.10)).mul(gloss));
+    col.addAssign(snowOp.mul(ENV.uSunCol).mul(shadow).mul(TSL.pow(sunRefl, 24.0)).mul(0.18));         // the sheen of snow, as on the terrain
+
+    // The water's own surface: it mirrors the sky by Fresnel's rule, sharply where it stands and in a blur where it is
+    // only a film over the stones; the sun (or the moon) glints in it, and so do the lamps.
+    const mirror = TSL.mix(damp.mul(paved.add(soft.mul(TSL.select(kind.greaterThan(2.5), TSL.float(0.12), TSL.float(0.45))))), 1.0, puddle);
+    TSL.If(mirror.greaterThan(0.004), () => {
+      // Standing water is level but for what the wind and the rain do to it: ripples that grow with the wind, rings
+      // from the drops. Too far off to draw, they roughen the mirror instead.
+      const rip = TSL.vec2(0.0).toVar();
+      const rough = TSL.float(0.025).toVar();
+      TSL.If(puddle.greaterThan(0.004), () => {
+        const blow = TSL.smoothstep(1.0, 9.0, ENV.uWind), nearK = TSL.exp(dist.negate().div(70.0));
+        const drift = TSL.vec2(0.11, 0.07).mul(ENV.uTime);
+        const rA = ENV.tDetail.sample(p.div(1.7).add(drift)).grad(lx.div(1.7), ly.div(1.7)).ba.sub(0.5);
+        const rB = ENV.tDetail.sample(r1p.div(0.63).sub(drift.mul(1.6))).grad(r1lx.div(0.63), r1ly.div(0.63)).ba.sub(0.5);
+        rip.assign(rA.add(rB.mul(0.6)).mul(blow.mul(0.5).add(0.03)).mul(nearK));
+        const seen = TSL.float(1.0).sub(TSL.smoothstep(0.012, 0.045, fpx));
+        const rainK = TSL.min(ENV.uRain.mul(2.5), 1.0);
+        TSL.If(ENV.uRain.greaterThan(0.02).and(seen.greaterThan(0.0)), () => {
+          rip.addAssign(ringsTSL(p, TSL.float(0.55), ENV.uTime)
+            .add(ringsTSL(p.add(3.1), TSL.float(0.34), ENV.uTime.mul(1.13))).mul(0.55).mul(rainK).mul(seen));
+        });
+        rough.addAssign(blow.mul(0.14).add(0.03).mul(TSL.float(1.0).sub(nearK)).add(rainK.mul(0.07).mul(TSL.float(1.0).sub(seen))));
+      });
+      const a = TSL.mix(TSL.mix(0.5, 0.2, film), rough, puddle);
+      // The film follows the surface under it, loosely. Its unevenness is taken from the two coarser scales of the
+      // detail: the finest repeats every meter or so, and a mirror shows that up as a lattice of glints at night.
+      const Nf = TSL.vec3(
+        t1.g.sub(0.5).mul(0.10).add(t2.a.sub(0.5).mul(0.08)),
+        0.0,
+        t1.a.sub(0.5).mul(0.10).add(t2.g.sub(0.5).mul(0.08))
+      ).mul(TSL.exp(dist.negate().div(250.0))).add(Nb.mul(TSL.exp(dist.negate().div(25.0)).mul(0.5)));
+      const Nw = TSL.normalize(vN.add(TSL.mix(Nf.mul(TSL.float(1.0).sub(film.mul(0.5))), TSL.vec3(rip.x, 0.0, rip.y), puddle)));
+      const ndv = TSL.max(TSL.dot(Nw, V), 1e-3);
+      // A film over the stones is not a sheet of glass: their tops stand through it and hide one another, so it only
+      // comes to a mirror at a much lower angle than standing water does, and never to as good a one.
+      const F = TSL.float(0.02).add(
+        TSL.float(1.0).sub(a).mul(TSL.mix(0.8, 1.0, puddle)).sub(0.02)
+          .mul(TSL.pow(TSL.max(TSL.float(1.0).sub(ndv), 0.0), TSL.mix(8.0, 5.0, puddle)))
+      ).mul(mirror);
+      const R0 = TSL.reflect(V.negate(), Nw);
+      // What lies just under the horizon in the mirror is the far ground, darker than the sky over it.
+      const sky = TSL.mix(0.45, 1.0, TSL.smoothstep(-0.03, 0.06, R0.y));
+      const R = TSL.vec3(R0.x, TSL.abs(R0.y), R0.z);
+      const spec = skyRadianceTSL(TSL.normalize(R.add(TSL.vec3(0.0, a.mul(0.5), 0.0)))).mul(sky).mul(F).toVar();
+      const H = TSL.normalize(ENV.uSunDir.add(V));
+      const sun = lobeTSL(TSL.max(TSL.dot(Nw, H), 0.0), TSL.max(a, 0.03))
+        .mul(3.14159)
+        .mul(TSL.float(0.02).add(TSL.pow(TSL.clamp(TSL.float(1.0).sub(TSL.dot(V, H)), 0.0, 1.0), 5.0).mul(0.98)))
+        .div(ndv.mul(4.0).add(0.15));
+      spec.addAssign(ENV.uSunCol.mul(shadow.mul(TSL.min(sun, 24.0)).mul(mirror).mul(TSL.smoothstep(0.0, 0.05, TSL.dot(Nw, ENV.uSunDir)))));
+      // The aircraft's landing light, for whoever looks back at it over wet ground.
+      const sp0 = ENV.uSpot.element(0), sp1 = ENV.uSpot.element(1), sp2 = ENV.uSpot.element(2);
+      TSL.If(sp2.w.greaterThan(0.0), () => {
+        const ls = sp0.xyz.sub(vWorld);
+        const r = TSL.length(ls);
+        const c = TSL.dot(ls.negate().div(TSL.max(r, 0.01)), sp1.xyz);
+        TSL.If(r.lessThan(sp0.w).and(c.greaterThan(sp1.w)), () => {
+          const cone = TSL.smoothstep(sp1.w, TSL.mix(sp1.w, 1.0, 0.55), c);
+          spec.addAssign(sp2.rgb.mul(
+            sp2.w.mul(cone).mul(cone)
+              .mul(TSL.float(1.0).sub(TSL.smoothstep(sp0.w.mul(0.6), sp0.w, r)))
+              .mul(mirror)
+              .mul(TSL.min(glintTSL(ls, Nw, V, TSL.max(a, 0.05)).mul(1100.0), 30.0))
+          ));
+        });
+      });
+      // The runway's own lamps. They stand in rows whose places are known from the runway's measurements alone, so
+      // the few that can show in this pixel are found by rule: along each edge the lamp abreast of it, the next one
+      // away from the eye, and the one the line of sight runs out to; and across each end the red ones nearest that line.
+      TSL.If(uLampGlow.greaterThan(0.0).and(type.greaterThan(1.5)).and(type.lessThan(2.5)).and(dist.lessThan(3000.0)), () => {
+        const cs = TSL.cos(vP1.y), sn = TSL.sin(vP1.y);                                           // the runway's direction on the map
+        // into its own frame: x across, y up, z along
+        const Vr = TSL.vec3(cs.mul(V.z).sub(sn.mul(V.x)), V.y, cs.mul(V.x).add(sn.mul(V.z)));
+        const Nr = TSL.vec3(cs.mul(Nw.z).sub(sn.mul(Nw.x)), Nw.y, cs.mul(Nw.x).add(sn.mul(Nw.z)));
+        const away = Vr.xz.negate().div(TSL.max(TSL.length(Vr.xz), 1e-4));
+        const pxBlur = fpx.mul(0.6).div(TSL.max(dist.mul(0.02), 0.3));
+        const ar = TSL.sqrt(a.mul(a).add(0.0004).add(pxBlur.mul(pxBlur)));                        // never a lobe thinner than the pixel
+        const from = vP0.z, to = L.sub(vP0.w);
+        const nL = TSL.max(2.0, TSL.floor(to.sub(from).div(60.0).add(0.5))), gap = to.sub(from).div(nL);
+        const dz = TSL.select(away.y.greaterThanEqual(0.0), TSL.float(1.0), TSL.float(-1.0));
+        const ia = TSL.floor(rc.y.sub(from).div(gap).add(0.5));
+        const white = TSL.float(0.0).toVar(), red = TSL.float(0.0).toVar();
+        TSL.Loop({ start: TSL.int(0), end: TSL.int(2), type: 'int' }, ({ i: sd }) => {
+          const ex = TSL.select(sd.equal(0), TSL.float(-1.0), TSL.float(1.0)).mul(halfW.add(1.5));
+          const tc = ex.sub(rc.x).div(TSL.select(TSL.abs(away.x).greaterThan(1e-4), away.x, TSL.float(1e-4)));
+          const ic = TSL.select(tc.greaterThan(0.0), TSL.floor(rc.y.add(away.y.mul(tc)).sub(from).div(gap).add(0.5)), ia.add(dz.mul(2.0))).toVar();
+          TSL.If(TSL.abs(ic.sub(ia).sub(dz.mul(0.5))).lessThan(1.0), () => { ic.assign(ia.add(dz.mul(2.0))); });
+          TSL.Loop({ start: TSL.int(0), end: TSL.int(3), type: 'int' }, ({ i: k }) => {
+            const idx = TSL.select(k.equal(0), ia, TSL.select(k.equal(1), ia.add(dz), ic));
+            TSL.If(idx.greaterThan(-0.5).and(idx.lessThan(nL.add(0.5))), () => {
+              white.addAssign(glintTSL(TSL.vec3(ex.sub(rc.x), 0.35, from.add(idx.mul(gap)).sub(rc.y)), Nr, Vr, ar));
+            });
+          });
+        });
+        // red lamps across each end, shining up the runway
+        const W = halfW.mul(2.0), nE = TSL.max(6.0, TSL.floor(W.div(3.2).add(0.5))), eg = W.div(nE);
+        TSL.Loop({ start: TSL.int(0), end: TSL.int(2), type: 'int' }, ({ i: e }) => {
+          const ez = TSL.select(e.equal(0), TSL.float(-1.5), L.add(1.5));
+          const into = TSL.select(e.equal(0), TSL.float(1.0), TSL.float(-1.0));
+          const tc = ez.sub(rc.y).div(TSL.select(TSL.abs(away.y).greaterThan(1e-4), away.y, TSL.float(1e-4)));
+          TSL.If(tc.greaterThan(0.0).and(TSL.abs(ez.sub(rc.y)).lessThanEqual(500.0)), () => {
+            const hitX = rc.x.add(away.x.mul(tc)).add(halfW);
+            const jc = TSL.clamp(TSL.floor(hitX.div(eg)), 0.0, nE.sub(1.0));
+            const side = TSL.select(hitX.sub(jc.add(0.5).mul(eg)).greaterThanEqual(0.0), TSL.float(1.0), TSL.float(-1.0));
+            TSL.Loop({ start: TSL.int(0), end: TSL.int(2), type: 'int' }, ({ i: k }) => {
+              const j = jc.add(TSL.float(k).mul(side));
+              TSL.If(j.greaterThanEqual(-0.5).and(j.lessThanEqual(nE.sub(0.5))), () => {
+                const l = TSL.vec3(halfW.negate().add(j.add(0.5).mul(eg)).sub(rc.x), 0.3, ez.sub(rc.y));
+                red.addAssign(glintTSL(l, Nr, Vr, ar).mul(TSL.smoothstep(0.02, 0.35, l.z.negate().mul(into).div(TSL.length(l)))));
+              });
+            });
+          });
+        });
+        spec.addAssign(TSL.vec3(1.0, 0.90, 0.74).mul(white).add(TSL.vec3(1.0, 0.09, 0.05).mul(red).mul(0.5))
+          .mul(uLampGlow.mul(mirror).mul(TSL.float(1.0).sub(TSL.smoothstep(2000.0, 3000.0, dist)))));
+      });
+      col.assign(col.mul(TSL.float(1.0).sub(F)).mul(TSL.float(1.0).sub(puddle.mul(0.25))).add(spec));
+    });
+    return finiteVec4(TSL.vec4(applyAtmosphereTSL(col, TSL.cameraPosition, vWorld), alpha));
+  })();
+
+  mat.uniforms = { tPave, uGlyph, uLampGlow };
+  return mat;
 }
 
-void main() {
-  float type = floor(vRC.z + 0.5), kind = floor(vRC.w + 0.5);
-  // A runway's fourth number carries how busy it is and, in twos, how well it is plowed: 0 not at all, 1 a lane, 2 the width.
-  float plow = floor(vP1.w * 0.5 + 0.005), traffic = vP1.w - 2.0 * plow; plow *= 0.5;
-  vec2 p = vLocal, rc = vRC.xy;
-  vec3 V = cameraPosition - vWorld; float dist = max(length(V), 0.01); V /= dist;
-  // Screen-space derivatives of the feature's coordinates (xy) and of the field's (zw), limited so that
-  // a pixel on the horizon cannot hand on an infinity.
-  vec4 gx = clamp(dFdx(vGrad), -1e4, 1e4), gy = clamp(dFdy(vGrad), -1e4, 1e4);
-  // Footprint of this pixel on the ground along each axis of the feature's own coordinates (m).
-  vec2 fw = max(vec2(length(vec2(gx.x, gy.x)), length(vec2(gx.y, gy.y))), vec2(1e-4));
-  float fpx = max(max(length(gx.zw), length(gy.zw)), 1e-4);   // and its longest reach in any direction
-  float halfW = vP0.x, L = vP0.y;
+function makeBuildingMaterial(uLamps) {
+  const vWorld = TSL.varying(TSL.vec3(0.0), 'vBldWorld').setInterpolation('perspective', 'centroid');
+  const vN = TSL.varying(TSL.vec3(0.0, 1.0, 0.0), 'vBldN').setInterpolation('perspective', 'centroid');
+  const vCol = TSL.varying(TSL.vec3(0.0), 'vBldCol').setInterpolation('perspective', 'centroid');
+  const vW = TSL.varying(TSL.vec3(0.0), 'vBldW').setInterpolation('perspective', 'centroid');
+  const vLight = TSL.varying(TSL.vec2(1.0, 0.0), 'vBldLight').setInterpolation('perspective', 'centroid');
+  const vCold = TSL.varying(TSL.vec2(0.0), 'vBldCold').setInterpolation('perspective', 'centroid');
 
-  // ---- detail, each scale on its own rotated grid (explicit gradients: see the note on vGrad)
-  const mat2 R1 = mat2(0.84, 0.54, -0.54, 0.84), R2 = mat2(0.60, -0.80, 0.80, 0.60);
-  vec2 lx = gx.zw, ly = gy.zw;
-  vec4 t0 = textureGrad(tPave, p / 1.37, lx / 1.37, ly / 1.37);                       // aggregate, about 3 mm a texel
-  vec4 t1 = textureGrad(tPave, R1 * p / 7.3, R1 * lx / 7.3, R1 * ly / 7.3);
-  vec4 t2 = textureGrad(tPave, R2 * p / 23.0, R2 * lx / 23.0, R2 * ly / 23.0);
-  const vec2 S3 = vec2(1.0 / 38.0, 1.0 / 170.0);                                        // the coarse web is drawn out along the feature:
-  vec4 t3 = textureGrad(tPave, rc * S3 + 0.31, gx.xy * S3, gy.xy * S3);               // pavement cracks along its paving lanes first
-  vec4 d1 = textureGrad(tDetail, R2 * p / 61.0, R2 * lx / 61.0, R2 * ly / 61.0);
-  vec4 d2 = textureGrad(tDetail, p / 410.0 + 0.17, lx / 410.0, ly / 410.0);
-  const vec2 S1 = vec2(1.0 / 2.9, 1.0 / 83.0), S2 = vec2(1.0 / 0.83, 1.0 / 37.0);
-  vec4 st = textureGrad(tPave, rc * S1, gx.xy * S1, gy.xy * S1);                      // streaks drawn out along the feature
-  vec4 st2 = textureGrad(tPave, rc * S2 + vec2(0.4, 0.0), gx.xy * S2, gy.xy * S2);
-  float agg = t0.r, mot = t1.g, blot = t3.a;
-  float cd = t2.b * 0.27, sd = t3.b * 0.445;                 // meters to the nearest crack in the fine and the coarse web
-  float cdw = fpx, sdw = fpx;                                // a distance field changes by a meter a meter
-  float isRunway = step(1.5, type) * step(type, 2.5), isRibbon = step(0.5, type) * step(type, 1.5);
+  const mat = tslMaterial({ side: THREE.DoubleSide });
 
-  // ---- asphalt
-  float age = smoothstep(0.25, 0.8, d2.g + 0.3 * (mot - 0.5));
-  vec3 asph = mix(vec3(0.150, 0.153, 0.162), vec3(0.275, 0.270, 0.255), age) * (0.80 + 0.22 * d1.g + 0.18 * (d2.r - 0.5));
-  // resurfaced lengths of runway: a tone to each, with a hard joint between them
-  float secX = rc.y / 233.0 + 0.37, secK = floor(secX);
-  float secTone = mix(hash1(secK - 1.0), hash1(secK), clamp((secX - secK) * 233.0 / fw.y, 0.0, 1.0));
-  asph *= 1.0 + isRunway * (secTone - 0.5) * 0.16;
-  // patches: now and then a rectangle of newer or older surface, with a tarred edge
-  vec2 pg = rc / vec2(11.0, 37.0), pc = floor(pg);
-  float ph = hash2(pc);
-  vec2 lo = (pc + vec2(0.08 + 0.3 * hash2(pc + 3.1), 0.08 + 0.3 * hash2(pc + 5.7))) * vec2(11.0, 37.0);
-  vec2 sz = vec2(2.2 + 5.0 * hash2(pc + 7.3), 3.0 + 14.0 * hash2(pc + 9.1));
-  float patchIn = rectCov(rc, lo, lo + sz, fw) * step(ph, 0.16);
-  float patchEdge = (rectCov(rc, lo - 0.05, lo + sz + 0.05, fw) - rectCov(rc, lo + 0.05, lo + sz - 0.05, fw)) * step(ph, 0.16);
-  asph *= 1.0 + patchIn * (hash2(pc + 1.7) > 0.5 ? -0.22 : 0.16);
-  asph *= 0.88 + 0.24 * mot;
-  asph *= 0.60 + 0.80 * agg;                                  // stones in the binder; the mip chain smooths it with range
-  // cracks: a fine web where the surface is old, sealed with tar where it was worst
-  float upkeep = 1.0 - 0.55 * isRunway * traffic;             // a busy runway is kept in better repair
-  float old = smoothstep(0.52, 0.78, d1.r + 0.3 * (blot - 0.5)) * upkeep;
-  float crack = (1.0 - smoothstep(0.004, 0.005 + cdw * 1.2, cd)) * old * smoothstep(0.38, 0.62, t1.a + 0.4 * (st.g - 0.5));    // broken runs of it, never the whole net
-  float seal = (1.0 - smoothstep(0.03, 0.032 + sdw, sd)) * smoothstep(0.50, 0.66, d1.g + 0.35 * (t1.a - 0.5));
-  // paving lanes: a joint every few meters across a runway or taxiway, running its whole length
-  float lanes = max(floor(2.0 * halfW / 3.8 + 0.5), 1.0), lw = 2.0 * halfW / lanes;
-  float lj = abs(fract(rc.x / lw + 0.5 * mod(lanes, 2.0) + 0.5) - 0.5) * lw + (t1.a - 0.5) * 0.04;
-  float joint = cov1(-0.025, 0.025, lj, fw.x) * (isRunway + isRibbon) * step(1.5, lanes) * (0.5 + 0.5 * step(0.4, st.g));
-  // and one across it at the end of each day's paving
-  float tx = rc.y / 97.0 + 0.2; float tj = abs(fract(tx) - 0.5) * 97.0;
-  joint = max(joint, cov1(-0.03, 0.03, tj, fw.y) * isRunway);
-  asph *= 1.0 - 0.30 * max(max(crack, patchEdge), joint * 0.8);
-  asph = mix(asph, vec3(0.055, 0.055, 0.06), seal * 0.8 * (0.55 + 0.45 * upkeep));
-  // oil and fuel: drips down the middle of a taxiway, blots on an apron
-  float drip = exp(-rc.x * rc.x / 0.9) * isRibbon * (0.35 + 0.65 * st.a);
-  float blots = smoothstep(0.70, 0.90, t1.a * 0.5 + d1.b * 0.55) * (1.0 - isRunway);
-  asph *= 1.0 - 0.3 * drip - 0.3 * blots;
+  mat.vertexNode = TSL.Fn(() => {
+    const aCol = TSL.attribute('color', 'vec3');
+    // meters along the wall, meters above the ground, what it is (0 wall, 1 roof, 2 glazed wall, 3 tower cab)
+    const aW = TSL.attribute('aW', 'vec3');
+    const wp = TSL.modelWorldMatrix.mul(TSL.vec4(TSL.positionLocal, 1.0));
+    vWorld.assign(wp.xyz);
+    vN.assign(TSL.normalLocal);
+    vCol.assign(aCol);
+    vW.assign(aW);
+    vCold.assign(groundColdTSL(wp.xyz));
+    const hReg = regionHeightTSL(wp.xz);
+    const tl = terrainLightTSL(wp.xyz, hReg);
+    vLight.assign(TSL.vec2(tl.x.mul(TSL.float(1.0).sub(cloudShadowTSL(wp.xyz).mul(0.9))), tl.y));
+    return TSL.cameraProjectionMatrix.mul(TSL.cameraViewMatrix).mul(wp);
+  })();
 
-  // ---- concrete: pale slabs with dark joints, weather-stained
-  vec2 sl = abs(fract(rc / 6.0) - 0.5) * 6.0;
-  float slab = max(cov1(-0.012, 0.012, 3.0 - sl.x, fw.x), cov1(-0.012, 0.012, 3.0 - sl.y, fw.y));
-  vec2 sid = floor(rc / 6.0);
-  vec3 conc = vec3(0.56, 0.545, 0.50) * (0.86 + 0.2 * hash2(sid)) * (0.84 + 0.2 * d1.g) * (0.9 + 0.2 * mot) * (0.82 + 0.36 * agg);
-  conc *= 1.0 - 0.22 * blots - 0.5 * slab - 0.25 * crack;
-  conc = mix(conc, vec3(0.06), seal * 0.6);
+  mat.fragmentNode = TSL.Fn(() => {
+    const N = TSL.normalize(vN);
+    const what = TSL.floor(vW.z.add(0.5));
+    const alb = vCol.toVar();
+    // Weather streaks down the cladding, a darker foot to the wall, sheets on the roof (hoisted eagerly for WGSL uniformity).
+    const streak = TSL.float(0.0).toVar(); streak.assign(ENV.tDetail.sample(TSL.vec2(vW.x.div(9.0), vW.y.div(90.0))).r);
+    const grain = TSL.float(0.0).toVar(); grain.assign(ENV.tDetail.sample(vWorld.xz.div(23.0)).g);
+    const fwW = TSL.vec2(0.0).toVar(); fwW.assign(TSL.vec2(TSL.fwidth(vW.x), TSL.fwidth(vW.y)));
+    TSL.If(what.lessThan(0.5), () => {
+      alb.mulAssign(streak.mul(0.3).add(0.84).mul(TSL.mix(0.72, 1.0, TSL.smoothstep(0.0, 1.1, vW.y))));
+    }).ElseIf(what.lessThan(1.5), () => {
+      alb.mulAssign(grain.mul(0.34).add(0.82));
+    });
+    // Glazing: a band of windows on each floor of a terminal, a ring of glass around a tower cab.
+    const glass = TSL.float(0.0).toVar(), lit = TSL.float(0.0).toVar();
+    TSL.If(what.greaterThan(1.5), () => {
+      const floorY = TSL.select(what.greaterThan(2.5), vW.y, TSL.mod(vW.y, 4.4));
+      const bandTop = TSL.select(what.greaterThan(2.5), TSL.float(2.7), TSL.float(3.4));
+      const band = TSL.clamp(TSL.min(floorY.sub(1.0), bandTop.sub(floorY)).div(TSL.max(fwW.y, 0.02)).add(0.5), 0.0, 1.0);
+      const bay = TSL.select(what.greaterThan(2.5), TSL.float(1.0),
+        TSL.float(1.0).sub(TSL.smoothstep(0.42, fwW.x.div(3.2).add(0.43), TSL.abs(TSL.fract(vW.x.div(3.2)).sub(0.5)))));
+      const aboveSill = TSL.step(1.0, vW.y);
+      const fine = TSL.max(fwW.x, fwW.y);
+      glass.assign(band.mul(bay).mul(aboveSill));
+      glass.assign(TSL.mix(glass, aboveSill.mul(0.45), TSL.smoothstep(0.5, 1.6, fine)));               // far off, the windows merge into the wall's tone
+      // Rooms lit after dark: this window or that one up close; once a window is a pixel or so they
+      // merge into an even glow, and from far off the glow is let go (nothing small and bright to twinkle).
+      lit.assign(TSL.mix(TSL.step(0.45, hash2TSL(TSL.vec2(TSL.floor(vW.x.div(3.2)), TSL.floor(vW.y.div(4.4))))), 0.55, TSL.smoothstep(0.35, 1.2, fine))
+        .mul(glass).mul(TSL.float(1.0).sub(TSL.smoothstep(0.9, 1.8, fine))));
+      alb.assign(TSL.mix(alb, TSL.vec3(0.035, 0.05, 0.065), glass));
+    });
+    // The weather: rain darkens the cladding and the roofing, snow lies on whatever faces up (roofs whiten before the
+    // pavement does: nothing warms them from below), going gray and patchy as it melts.
+    const vSnow = vCold.x, wetNow = ENV.uWet.mul(TSL.float(1.0).sub(vCold.y.mul(0.85)));
+    const up = TSL.smoothstep(0.25, 0.8, N.y);
+    const wetB = wetNow.mul(up.mul(0.55).add(0.45)).mul(TSL.float(1.0).sub(glass));
+    const slush = wetNow.mul(TSL.float(1.0).sub(TSL.smoothstep(0.2, 0.6, vSnow)));
+    const lying = TSL.smoothstep(0.0, 1.0, vSnow.mul(3.5).sub(grain).mul(2.0)).mul(up).mul(TSL.float(1.0).sub(slush.mul(0.4)));
+    alb.mulAssign(TSL.float(1.0).sub(wetB.mul(0.3)));
+    alb.assign(TSL.mix(alb, TSL.mix(TSL.vec3(0.86, 0.89, 0.93), TSL.vec3(0.45, 0.47, 0.50), slush.mul(0.6)), lying));
+    const ndl = TSL.max(TSL.dot(N, ENV.uSunDir), 0.0);
+    const amb = skyIrradianceTSL(N).mul(TSL.float(1.0).sub(vLight.y.mul(0.5)))
+      .mul(TSL.mix(0.8, 1.0, TSL.smoothstep(0.0, 2.5, vW.y)))
+      .add(ENV.uSunCol.mul(TSL.max(ENV.uSunDir.y, 0.0)).mul(vLight.x).mul(0.11).mul(TSL.float(1.0).sub(N.y.mul(N.y))).mul(TSL.vec3(1.0, 0.95, 0.82)));   // sunlit ground throws light back up a wall
+    const sunLit = vLight.x.mul(localShadowTSL(vWorld.add(N.mul(0.35))));                             // other buildings' shadows, and the aircraft's
+    const V = TSL.normalize(TSL.cameraPosition.sub(vWorld));
+    const fresBase = TSL.clamp(TSL.float(1.0).sub(TSL.dot(N, V)), 0.0, 1.0);
+    const col = alb.mul(ENV.uSunCol.mul(ndl).mul(sunLit).add(amb).add(localLightTSL(vWorld, N)))
+      .add(glass.mul(ENV.uAmbSky.mul(0.35).add(ENV.uSunCol.mul(sunLit).mul(TSL.pow(TSL.max(TSL.dot(TSL.reflect(ENV.uSunDir.negate(), N), V), 0.0), 24.0)).mul(0.2)))
+        .mul(TSL.pow(fresBase, 5.0).mul(0.96).add(0.04)))
+      // a wet roof or wall shines with the sky at a low angle
+      .add(wetB.mul(TSL.float(1.0).sub(lying)).mul(skyIrradianceTSL(TSL.vec3(0.0, up, TSL.sqrt(TSL.max(TSL.float(1.0).sub(up.mul(up)), 0.0)))))
+        .mul(0.6).mul(TSL.pow(fresBase, 4.0)))
+      .add(lit.mul(uLamps).mul(TSL.vec3(1.0, 0.72, 0.38)).mul(0.35));                                 // rooms lit after dark
+    return TSL.vec4(finiteVec3(applyAtmosphereTSL(col, TSL.cameraPosition, vWorld)), 1.0);
+  })();
 
-  // ---- gravel and mown grass
-  vec3 grav = mix(vec3(0.30, 0.28, 0.24), vec3(0.50, 0.47, 0.42), d1.g) * (0.5 + 1.0 * agg) * (0.82 + 0.36 * mot);
-  grav *= 1.0 + 0.16 * exp(-pow(abs(rc.x) - 1.3, 2.0) / 0.5) * (isRunway + isRibbon + step(4.5, type));          // wheel tracks, packed pale
-  float mow = pulses(rc.x + 0.6 * (d1.r - 0.5), 4.8, 2.4, fw.x);
-  vec3 gras = mix(vec3(0.115, 0.185, 0.055), vec3(0.20, 0.245, 0.085), d1.g) * (0.78 + 0.44 * mot) * (0.93 + 0.14 * mow);
-
-  vec3 alb = kind < 0.5 ? asph : kind < 1.5 ? conc : kind < 2.5 ? grav : gras;
-  float soft = step(1.5, kind);                               // gravel and grass have ragged edges
-  float alpha = 1.0, paint = 0.0, yellow = 0.0, rubber = 0.0, gloss = 1.0;
-  float thin = 1.0, worn = 0.0;                               // how much of the ground shows through this surface (grass is hardly a layer at all); wheel-worn hollows
-
-  if (type < 0.5) {
-    alpha = thin = kind > 2.5 ? 0.34 : kind > 1.5 ? 0.9 : 1.0;
-  } else if (type < 1.5) {
-    float rag = (mot - 0.5) * mix(0.12, 1.6, soft);
-    thin = kind > 2.5 ? 0.34 : kind > 1.5 ? 0.9 : 1.0;
-    alpha = cov1(-halfW, halfW, rc.x + rag, fw.x + soft * 1.5) * thin;
-  } else if (type < 2.5) {
-    // ---- a paved runway and its paint
-    float dtA = vP0.z, dtB = vP0.w, cls = vP1.z, lda = L - dtA - dtB, W = 2.0 * halfW, sAbs = abs(rc.x);
-    alpha = cov1(-halfW, halfW, rc.x + (mot - 0.5) * 0.14, fw.x) * cov1(0.0, L, rc.y, fw.y);
-    float yA, yB;
-    // the two designators come packed in one number: this end's + 1024 x the far end's (see buildGround)
-    float codeB = floor(vP1.x / 1024.0 + 0.001), codeA = vP1.x - codeB * 1024.0;
-    paint = endMarks(rc, dtA, codeA, halfW, lda, cls, fw, yA);
-    paint = max(paint, endMarks(vec2(-rc.x, L - rc.y), dtB, codeB, halfW, lda, cls, fw, yB));
-    // centerline, 30 m on and 20 m off between the two sets of numbers
-    float cw = W >= 44.0 ? 0.9 : W >= 29.0 ? 0.45 : 0.3;
-    paint = max(paint, pulses(rc.y - yA, 50.0, 30.0, fw.y) * cov1(yA, L - yB, rc.y, fw.y) * cov1(-0.5 * cw, 0.5 * cw, rc.x, fw.x));
-    // side stripes
-    float sw = W >= 29.0 ? 0.9 : 0.45;
-    paint = max(paint, cov1(halfW - 0.4 - sw, halfW - 0.4, sAbs, fw.x) * cov1(1.0, L - 1.0, rc.y, fw.y));
-    // rubber where the wheels arrive, in streaks, heaviest a little past the aiming point; a duller band all the way down
-    float reach = clamp(lda / 1600.0, 0.5, 1.0);
-    // (squares by multiplication: pow() of a negative base is undefined, and NaN on some GPUs)
-    float za = (rc.y - dtA - 340.0 * reach) / (250.0 * reach), zb = (L - rc.y - dtB - 340.0 * reach) / (250.0 * reach), lx = rc.x / (halfW * 0.42);
-    float zone = exp(-za * za) + exp(-zb * zb);
-    float lat = exp(-lx * lx);
-    float tracks = smoothstep(0.3, 0.75, st.a * 0.65 + st2.g * 0.55);
-    rubber = clamp(zone * lat * (0.25 + 0.95 * tracks) * traffic * 1.25, 0.0, 0.92);
-    rubber = max(rubber, lat * 0.16 * (0.4 + 0.6 * st.g) * (0.4 + 0.6 * traffic));
-    worn = clamp(zone, 0.0, 1.0) * lat;
-  } else if (type < 3.5) {
-    // ---- a yellow line down a taxiway or onto a stand
-    yellow = cov1(-vP0.x, vP0.x, rc.x, fw.x);
-    alpha = yellow;
-  } else if (type < 4.5) {
-    // ---- holding position: two solid lines on the side you wait, two broken ones toward the runway
-    float w = vP0.y, v = rc.y / w;
-    float bars = cov1(0.0, w, rc.y, fw.y) + cov1(2.0 * w, 3.0 * w, rc.y, fw.y);
-    float dash = (cov1(4.0 * w, 5.0 * w, rc.y, fw.y) + cov1(6.0 * w, 7.0 * w, rc.y, fw.y)) * pulses(rc.x + halfW, 12.0 * w, 6.0 * w, fw.x);
-    yellow = clamp(bars + dash, 0.0, 1.0) * cov1(-halfW, halfW, rc.x, fw.x);
-    alpha = yellow;
-  } else {
-    // ---- a grass or gravel strip: a soft-edged band with white boards along its sides and across its ends
-    float dtA = vP0.z, dtB = vP0.w, sAbs = abs(rc.x);
-    float rag = (mot - 0.5) * 2.4 + (d1.r - 0.5) * 3.0;
-    thin = kind > 2.5 ? 0.46 : 0.93;
-    alpha = smoothstep(halfW + 1.5, halfW - 2.5, sAbs + rag) * smoothstep(-2.0, 3.0, min(rc.y, L - rc.y) + rag) * thin;
-    float side = cov1(halfW, halfW + 1.2, sAbs, fw.x) * pulses(rc.y - dtA, 60.0, 4.0, fw.y) * cov1(dtA, L - dtB + 4.0, rc.y, fw.y);
-    float ends = pulses(halfW - sAbs, 6.0, 4.0, fw.x) * cov1(0.0, 16.0, halfW - sAbs, fw.x) * (cov1(dtA, dtA + 1.2, rc.y, fw.y) + cov1(L - dtB - 1.2, L - dtB, rc.y, fw.y));
-    paint = max(side, ends);
-    alpha = max(alpha, paint);
-  }
-
-  // Paint wears: thin in places, the surface showing through its cracks, rubber laid over the top of it.
-  float wear = 1.0 - 0.3 * smoothstep(0.45, 0.8, t1.a) - 0.25 * crack;
-  alb = mix(alb, vec3(0.88, 0.88, 0.85) * (0.76 + 0.28 * agg) * (0.9 + 0.2 * mot), paint * wear);
-  alb = mix(alb, vec3(0.90, 0.60, 0.05) * (0.78 + 0.26 * agg), yellow * (0.72 + 0.28 * wear));
-  alb = mix(alb, vec3(0.05, 0.05, 0.054) * (0.7 + 0.6 * agg), rubber);
-  gloss = 1.0 + 2.0 * rubber + 1.5 * seal + paint * 0.5;
-
-  // ---- the weather on it: snow lying, the surface wet, water standing in the hollows
-  float paved = 1.0 - soft, across = abs(rc.x) / max(halfW, 0.5);
-  float vSnow = vCold.x, wetNow = uWet * (1.0 - 0.85 * vCold.y);     // frozen ground is not wet ground
-  // The lie of the surface over a few meters, and its finer unevenness: 0 the hollows .. 1 the high spots (in the field's
-  // frame, so the same under every layer; the noise keeps to the middle of its range, hence the stretch). A threshold
-  // drawn through one tiling texture shows its tile as a lattice, so three scales on three grids go into each.
-  float relief = 0.5, uneven = 0.5;
-  if (vSnow > 0.004 || wetNow > 0.004) {
-    vec4 dw = textureGrad(tDetail, R1 * p / 17.0 + 0.43, R1 * lx / 17.0, R1 * ly / 17.0);
-    relief = clamp((0.45 * t2.g + 0.3 * d1.r + 0.25 * dw.g - 0.3) * 2.5, 0.0, 1.0);
-    uneven = clamp((0.45 * dw.r + 0.3 * d1.g + 0.25 * mot - 0.3) * 2.5, 0.0, 1.0);
-  }
-  float snowOp = 0.0;
-  if (vSnow > 0.004) {
-    // The busy fields plow: the main runway of an airline airport across most of its width, with the markings
-    // showing in the cleared part and the snow left in a bank along each edge; a lane down the middle elsewhere, and
-    // down the taxiways; the aprons pass by pass, a ridge left between passes. A small strip lies as the snow left it.
-    float cleared = 0.0;
-    if (plow > 0.25) {
-      if (type < 0.5) cleared = 0.85 * (1.0 - pulses(rc.x + 2.0 * (d1.g - 0.5), 13.0, 1.4, fw.x));
-      else if (type < 1.5) cleared = 1.0 - smoothstep(0.5, 0.75, across);
-      else if (type < 2.5) cleared = plow > 0.75 ? 1.0 - smoothstep(0.66, 0.8, across) : 0.85 * (1.0 - smoothstep(0.3, 0.45, across));
-      else cleared = 1.0;
-    }
-    float depth = vSnow * (1.0 - 0.86 * cleared);
-    // Where it settles first; what the plow leaves is in streaks along the runway. The first tenth of a full
-    // pack is a patchy dusting, by about half the ground is covered, and from there it only deepens.
-    float lie = mix(uneven, clamp((st.g - 0.3) * 2.5, 0.0, 1.0), 0.6 * cleared * isRunway);
-    float cover = smoothstep(0.0, 1.0, (depth * 3.5 - 0.25 * paved - lie) * 2.0);       // (pavement holds the day's warmth a little longer than grass)
-    snowOp = cover * mix(0.5, 1.0, smoothstep(0.1, 0.45, depth));              // a dusting is thin: the paint shows through it
-    vec3 snowCol = vec3(0.86, 0.89, 0.93) * (0.93 + 0.1 * mot);
-    snowCol = mix(snowCol, vec3(0.56, 0.57, 0.59), 0.45 * cleared);          // plowed and driven on: packed and gray
-    float slush = wetNow * (1.0 - smoothstep(0.2, 0.6, depth));                 // melting: sodden and gray, going in patches
-    snowCol = mix(snowCol, vec3(0.40, 0.42, 0.45), 0.7 * slush);
-    snowOp *= 1.0 - 0.35 * slush;
-    alb = mix(alb, snowCol, snowOp);
-  }
-  // Wet: damp is the surface darkened by water in it (the high spots dry first, the ground around the hollows last),
-  // film the water lying over it while it is soaked, puddle the water standing where the surface is low. Puddles
-  // shrink as the ground dries and are the last thing to go.
-  float damp = 0.0, film = 0.0, puddle = 0.0;
-  if (wetNow > 0.004) {
-    float ruts = exp(-(abs(rc.x) - 1.3) * (abs(rc.x) - 1.3) / 0.5);
-    // how far up the hollows fill: most on an apron, least on a runway's crown, more toward its edges and where the wheels have worn it
-    float fill = type < 0.5 ? 0.25 : type < 1.5 ? 0.14 + 0.10 * smoothstep(0.45, 0.95, across) : type < 2.5 ? 0.07 + 0.13 * smoothstep(0.45, 0.95, across) + 0.10 * worn : type < 4.5 ? 0.14 : 0.10 + 0.22 * ruts;
-    float low = type > 4.5 ? mix(relief, clamp((st.a - 0.3) * 2.5, 0.0, 1.0), 0.45) : relief;      // on a grass strip the water lies along the wheel tracks
-    // drying, the water sinks back into the lowest hollows, and the last of it goes only when the ground is all but dry
-    puddle = smoothstep(0.0, 0.05 + 0.08 * min(fpx, 2.0), fill - 0.22 * (1.0 - sqrt(wetNow)) - low) * smoothstep(0.0, 0.1, wetNow) * (1.0 - snowOp);
-    damp = smoothstep(0.0, 0.2, wetNow * 1.9 - 0.9 * mix(uneven, relief, 0.5)) * (1.0 - snowOp);
-    film = damp * smoothstep(0.3, 0.9, wetNow);
-    float dark = kind < 0.5 ? 0.52 : kind < 1.5 ? 0.60 : kind < 2.5 ? 0.62 : 0.84;
-    alb *= mix(1.0, mix(dark, 0.88, max(paint, yellow)), max(damp, puddle));
-    alpha = mix(alpha, alpha / thin, 0.85 * puddle);          // standing water hides the grass it stands in
-  }
-
-  // ---- light, as the terrain is lit
-  vec3 Nb = vec3((t0.g - 0.5) * 0.22 + (t1.r - 0.5) * 0.06, 0.0, (t0.a - 0.5) * 0.22 + (t1.b - 0.5) * 0.06) * exp(-dist / 90.0);
-  vec3 N = normalize(vN + Nb * (1.0 - 0.8 * snowOp));
-  // Mountain shadow per pixel (its edge is sharp now, and a runway's triangles are long), then the aircraft's and the buildings' shadows.
-  vec2 gLit = terrainLight(vWorld, regionHeight(vWorld.xz));
-  float trees = treeShade(vWorld, dFdx(vWorld.xz), dFdy(vWorld.xz));      // trees beside the field shade it as they shade the land
-  float shadow = gLit.x * localShadow(vWorld) * (1.0 - 0.9 * cloudShadow(vWorld)) * (1.0 - 0.9 * trees);
-  float ndl = max(dot(N, uSunDir), 0.0);
-  vec3 amb = skyIrradiance(N) * (1.0 - 0.5 * gLit.y) * (1.0 - 0.21 * trees * uTreeShadeP.y);
-  // Seen at a low angle a dry road goes pale: the stones' flat tops catch the sky. (Wet, the water does the reflecting: below.)
-  float dry = (1.0 - soft) * (1.0 - max(max(damp, puddle), snowOp));
-  float graze = pow(clamp(1.0 - V.y, 0.0, 1.0), 5.0) * dry;
-  vec3 col = alb * (uSunCol * ndl * shadow + amb + localLight(vWorld, N)) * (1.0 + 0.5 * graze);
-  col += (uSunCol * shadow * pow(max(dot(reflect(-uSunDir, N), V), 0.0), 14.0) * 0.045 * dry + uAmbSky * graze * 0.10) * gloss;
-  col += snowOp * uSunCol * shadow * pow(max(dot(reflect(-uSunDir, N), V), 0.0), 24.0) * 0.18;          // the sheen of snow, as on the terrain
-
-  // The water's own surface: it mirrors the sky by Fresnel's rule, sharply where it stands and in a blur where it is
-  // only a film over the stones; the sun (or the moon) glints in it, and so do the lamps.
-  float mirror = mix(damp * (paved + soft * (kind > 2.5 ? 0.12 : 0.45)), 1.0, puddle);
-  if (mirror > 0.004) {
-    // Standing water is level but for what the wind and the rain do to it: ripples that grow with the wind, rings
-    // from the drops. Too far off to draw, they roughen the mirror instead.
-    vec2 rip = vec2(0.0);
-    float rough = 0.025;
-    if (puddle > 0.004) {
-      float blow = smoothstep(1.0, 9.0, uWind), nearK = exp(-dist / 70.0);
-      vec2 drift = uTime * vec2(0.11, 0.07);
-      rip = ((textureGrad(tDetail, p / 1.7 + drift, lx / 1.7, ly / 1.7).ba - 0.5) + (textureGrad(tDetail, R1 * p / 0.63 - drift * 1.6, R1 * lx / 0.63, R1 * ly / 0.63).ba - 0.5) * 0.6) * (0.03 + 0.5 * blow) * nearK;
-      float seen = 1.0 - smoothstep(0.012, 0.045, fpx);
-      if (uRain > 0.02 && seen > 0.0) rip += (rings(p, 0.55, uTime) + rings(p + 3.1, 0.34, uTime * 1.13)) * 0.55 * min(uRain * 2.5, 1.0) * seen;
-      rough += (0.03 + 0.14 * blow) * (1.0 - nearK) + 0.07 * min(uRain * 2.5, 1.0) * (1.0 - seen);
-    }
-    float a = mix(mix(0.5, 0.2, film), rough, puddle);
-    // The film follows the surface under it, loosely. Its unevenness is taken from the two coarser scales of the
-    // detail: the finest repeats every meter or so, and a mirror shows that up as a lattice of glints at night.
-    vec3 Nf = vec3((t1.g - 0.5) * 0.10 + (t2.a - 0.5) * 0.08, 0.0, (t1.a - 0.5) * 0.10 + (t2.g - 0.5) * 0.08) * exp(-dist / 250.0) + Nb * (0.5 * exp(-dist / 25.0));
-    vec3 Nw = normalize(vN + mix(Nf * (1.0 - 0.5 * film), vec3(rip.x, 0.0, rip.y), puddle));
-    float ndv = max(dot(Nw, V), 1e-3);
-    // A film over the stones is not a sheet of glass: their tops stand through it and hide one another, so it only
-    // comes to a mirror at a much lower angle than standing water does, and never to as good a one.
-    float F = (0.02 + ((1.0 - a) * mix(0.8, 1.0, puddle) - 0.02) * pow(max(1.0 - ndv, 0.0), mix(8.0, 5.0, puddle))) * mirror;
-    vec3 R = reflect(-V, Nw);
-    // What lies just under the horizon in the mirror is the far ground, darker than the sky over it.
-    float sky = mix(0.45, 1.0, smoothstep(-0.03, 0.06, R.y));
-    R.y = abs(R.y);
-    vec3 spec = skyRadiance(normalize(R + vec3(0.0, 0.5 * a, 0.0))) * sky * F;
-    vec3 H = normalize(uSunDir + V);
-    float sun = lobe(max(dot(Nw, H), 0.0), max(a, 0.03)) * 3.14159 * (0.02 + 0.98 * pow(clamp(1.0 - dot(V, H), 0.0, 1.0), 5.0)) / (4.0 * ndv + 0.15);
-    spec += uSunCol * (shadow * min(sun, 24.0) * mirror * smoothstep(0.0, 0.05, dot(Nw, uSunDir)));
-    // The aircraft's landing light, for whoever looks back at it over wet ground.
-    if (uSpot[2].w > 0.0) {
-      vec3 ls = uSpot[0].xyz - vWorld; float r = length(ls), c = dot(-ls / max(r, 0.01), uSpot[1].xyz);
-      if (r < uSpot[0].w && c > uSpot[1].w) {
-        float cone = smoothstep(uSpot[1].w, mix(uSpot[1].w, 1.0, 0.55), c);
-        spec += uSpot[2].rgb * (uSpot[2].w * cone * cone * (1.0 - smoothstep(0.6 * uSpot[0].w, uSpot[0].w, r)) * mirror * min(glint(ls, Nw, V, max(a, 0.05)) * 1100.0, 30.0));
-      }
-    }
-    // The runway's own lamps. They stand in rows whose places are known from the runway's measurements alone, so
-    // the few that can show in this pixel are found by rule: along each edge the lamp abreast of it, the next one
-    // away from the eye, and the one the line of sight runs out to; and across each end the red ones nearest that line.
-    if (uLampGlow > 0.0 && type > 1.5 && type < 2.5 && dist < 3000.0) {
-      float cs = cos(vP1.y), sn = sin(vP1.y);                 // the runway's direction on the map
-      // into its own frame: x across, y up, z along
-      vec3 Vr = vec3(cs * V.z - sn * V.x, V.y, cs * V.x + sn * V.z), Nr = vec3(cs * Nw.z - sn * Nw.x, Nw.y, cs * Nw.x + sn * Nw.z);
-      vec2 away = -Vr.xz / max(length(Vr.xz), 1e-4);
-      float ar = sqrt(a * a + 0.0004 + pow(0.6 * fpx / max(dist * 0.02, 0.3), 2.0));          // never a lobe thinner than the pixel
-      float from = vP0.z, to = L - vP0.w, nL = max(2.0, floor((to - from) / 60.0 + 0.5)), gap = (to - from) / nL;
-      float dz = away.y >= 0.0 ? 1.0 : -1.0, ia = floor((rc.y - from) / gap + 0.5);
-      float white = 0.0, red = 0.0;
-      for (int sd = 0; sd < 2; sd++) {
-        float ex = (sd == 0 ? -1.0 : 1.0) * (halfW + 1.5), tc = (ex - rc.x) / (abs(away.x) > 1e-4 ? away.x : 1e-4);
-        float ic = tc > 0.0 ? floor((rc.y + away.y * tc - from) / gap + 0.5) : ia + 2.0 * dz;
-        if (abs(ic - ia - 0.5 * dz) < 1.0) ic = ia + 2.0 * dz;
-        for (int k = 0; k < 3; k++) {
-          float i = k == 0 ? ia : k == 1 ? ia + dz : ic;
-          if (i > -0.5 && i < nL + 0.5) white += glint(vec3(ex - rc.x, 0.35, from + i * gap - rc.y), Nr, Vr, ar);
-        }
-      }
-      // red lamps across each end, shining up the runway
-      float W = 2.0 * halfW, nE = max(6.0, floor(W / 3.2 + 0.5)), eg = W / nE;
-      for (int e = 0; e < 2; e++) {
-        float ez = e == 0 ? -1.5 : L + 1.5, into = e == 0 ? 1.0 : -1.0, tc = (ez - rc.y) / (abs(away.y) > 1e-4 ? away.y : 1e-4);
-        if (tc <= 0.0 || abs(ez - rc.y) > 500.0) continue;
-        float jc = clamp(floor((rc.x + away.x * tc + halfW) / eg), 0.0, nE - 1.0), side = rc.x + away.x * tc + halfW - (jc + 0.5) * eg >= 0.0 ? 1.0 : -1.0;
-        for (int k = 0; k < 2; k++) {
-          float j = jc + float(k) * side;
-          if (j < -0.5 || j > nE - 0.5) continue;
-          vec3 l = vec3(-halfW + (j + 0.5) * eg - rc.x, 0.3, ez - rc.y);
-          red += glint(l, Nr, Vr, ar) * smoothstep(0.02, 0.35, -l.z * into / length(l));
-        }
-      }
-      spec += (vec3(1.0, 0.90, 0.74) * white + vec3(1.0, 0.09, 0.05) * red * 0.5) * (uLampGlow * mirror * (1.0 - smoothstep(2000.0, 3000.0, dist)));
-    }
-    col = col * (1.0 - F) * (1.0 - 0.25 * puddle) + spec;
-  }
-  vec4 outc = vec4(applyAtmosphere(col, cameraPosition, vWorld), alpha);
-  if (any(isnan(outc)) || any(isinf(outc)) || !(outc.r + outc.g + outc.b + outc.a < 1e4)) discard;         // never hand the post-processing a bad pixel
-  gl_FragColor = outc;
-}`;
-
-const BLD_VERT = /* glsl */`
-attribute vec3 color;
-attribute vec3 aW;            // meters along the wall, meters above the ground, what it is (0 wall, 1 roof, 2 glazed wall, 3 tower cab)
-centroid varying vec3 vWorld, vN, vCol, vW;
-centroid varying vec2 vLight;
-centroid varying vec2 vCold;
-${LIGHT_GLSL}
-void main() {
-  vec4 wp = modelMatrix * vec4(position, 1.0);
-  vWorld = wp.xyz; vN = normal; vCol = color; vW = aW;
-  vCold = groundCold(wp.xyz);
-  float hReg = regionHeight(wp.xz);
-  vLight = vec2(terrainShadow(wp.xyz, hReg) * (1.0 - 0.9 * cloudShadow(wp.xyz)), skyOcclusion(wp.xyz, hReg));
-  gl_Position = projectionMatrix * viewMatrix * wp;
-}`;
-const BLD_FRAG = /* glsl */`
-uniform float uLamps;
-centroid varying vec3 vWorld, vN, vCol, vW;
-centroid varying vec2 vLight;
-centroid varying vec2 vCold;
-${LIGHT_GLSL}
-${ATMO_GLSL}
-float hashB(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
-void main() {
-  vec3 N = normalize(vN);
-  float what = floor(vW.z + 0.5);
-  vec3 alb = vCol;
-  // Weather streaks down the cladding, a darker foot to the wall, sheets on the roof.
-  float streak = texture2D(tDetail, vec2(vW.x / 9.0, vW.y / 90.0)).r, grain = texture2D(tDetail, vWorld.xz / 23.0).g;
-  if (what < 0.5) alb *= (0.84 + 0.3 * streak) * mix(0.72, 1.0, smoothstep(0.0, 1.1, vW.y));
-  else if (what < 1.5) alb *= 0.82 + 0.34 * grain;
-  // Glazing: a band of windows on each floor of a terminal, a ring of glass around a tower cab.
-  float glass = 0.0, lit = 0.0;
-  if (what > 1.5) {
-    vec2 fwW = vec2(fwidth(vW.x), fwidth(vW.y));
-    float floorY = what > 2.5 ? vW.y : mod(vW.y, 4.4);
-    float band = clamp((min(floorY - 1.0, (what > 2.5 ? 2.7 : 3.4) - floorY)) / max(fwW.y, 0.02) + 0.5, 0.0, 1.0);
-    float bay = what > 2.5 ? 1.0 : 1.0 - smoothstep(0.42, 0.42 + fwW.x / 3.2 + 0.01, abs(fract(vW.x / 3.2) - 0.5));
-    glass = band * bay * step(1.0, vW.y);
-    glass = mix(glass, 0.45 * step(1.0, vW.y), smoothstep(0.5, 1.6, max(fwW.x, fwW.y)));     // far off, the windows merge into the wall's tone
-    // Rooms lit after dark: this window or that one up close; once a window is a pixel or so they
-    // merge into an even glow, and from far off the glow is let go (nothing small and bright to twinkle).
-    float fine = max(fwW.x, fwW.y);
-    lit = mix(step(0.45, hashB(vec2(floor(vW.x / 3.2), floor(vW.y / 4.4)))), 0.55, smoothstep(0.35, 1.2, fine)) * glass * (1.0 - smoothstep(0.9, 1.8, fine));
-    alb = mix(alb, vec3(0.035, 0.05, 0.065), glass);
-  }
-  // The weather: rain darkens the cladding and the roofing, snow lies on whatever faces up (roofs whiten before the
-  // pavement does: nothing warms them from below), going gray and patchy as it melts.
-  float vSnow = vCold.x, wetNow = uWet * (1.0 - 0.85 * vCold.y);
-  float up = smoothstep(0.25, 0.8, N.y), wetB = wetNow * (0.45 + 0.55 * up) * (1.0 - glass);
-  float slush = wetNow * (1.0 - smoothstep(0.2, 0.6, vSnow));
-  float lying = smoothstep(0.0, 1.0, (vSnow * 3.5 - grain) * 2.0) * up * (1.0 - 0.4 * slush);
-  alb *= 1.0 - 0.3 * wetB;
-  alb = mix(alb, mix(vec3(0.86, 0.89, 0.93), vec3(0.45, 0.47, 0.50), 0.6 * slush), lying);
-  float ndl = max(dot(N, uSunDir), 0.0);
-  vec3 amb = skyIrradiance(N) * (1.0 - 0.5 * vLight.y) * mix(0.8, 1.0, smoothstep(0.0, 2.5, vW.y));
-  amb += uSunCol * max(uSunDir.y, 0.0) * vLight.x * 0.11 * (1.0 - N.y * N.y) * vec3(1.0, 0.95, 0.82);     // sunlit ground throws light back up a wall
-  float sunLit = vLight.x * localShadow(vWorld + N * 0.35);     // other buildings' shadows, and the aircraft's
-  vec3 col = alb * (uSunCol * ndl * sunLit + amb + localLight(vWorld, N));
-  vec3 V = normalize(cameraPosition - vWorld);
-  col += glass * (uAmbSky * 0.35 + uSunCol * sunLit * pow(max(dot(reflect(-uSunDir, N), V), 0.0), 24.0) * 0.2) * (0.04 + 0.96 * pow(clamp(1.0 - dot(N, V), 0.0, 1.0), 5.0));
-  // a wet roof or wall shines with the sky at a low angle
-  col += wetB * (1.0 - lying) * skyIrradiance(vec3(0.0, up, sqrt(max(1.0 - up * up, 0.0)))) * 0.6 * pow(clamp(1.0 - dot(N, V), 0.0, 1.0), 4.0);
-  col += lit * uLamps * vec3(1.0, 0.72, 0.38) * 0.35;         // rooms lit after dark
-  vec3 outc = applyAtmosphere(col, cameraPosition, vWorld);
-  if (any(isnan(outc)) || any(isinf(outc)) || !(outc.r + outc.g + outc.b < 1e4)) discard;
-  gl_FragColor = vec4(outc, 1.0);
-}`;
+  mat.uniforms = { uLamps };
+  return mat;
+}
 
 // Buildings throw their shadows as flat shapes on the graded ground: each footprint swept along the
 // sun's direction, drawn as a multiply over whatever is there. The pieces of one sweep overlap (and so do
 // neighbors' shadows), so every fragment writes the same depth, worked out from its pixel's ray and
 // the field's plane, and the depth test (strictly nearer) lets only the first one at each pixel through.
-const SHADE_VERT = /* glsl */`
-attribute vec2 aSh;          // the building's height; 1 on the vertices that are thrown along the shadow
-centroid varying vec3 vWorld;
-centroid varying vec2 vLight;
-${LIGHT_GLSL}
-void main() {
-  vec3 p = position;
-  vec2 S = -uSunDir.xz / max(uSunDir.y, 0.16) * aSh.x * aSh.y;
-  p.xz += S; p.y -= (normal.x * S.x + normal.z * S.y) / normal.y;          // stay on the field's plane
-  vec4 wp = modelMatrix * vec4(p, 1.0);
-  vWorld = wp.xyz;
-  float hReg = regionHeight(wp.xz);
-  vLight = vec2(terrainShadow(wp.xyz, hReg) * (1.0 - 0.9 * cloudShadow(wp.xyz)), skyOcclusion(wp.xyz, hReg));
-  gl_Position = projectionMatrix * viewMatrix * wp;
-}`;
-const SHADE_FRAG = /* glsl */`
-uniform mat4 projectionMatrix;
-uniform vec4 uPlane;         // the field's plane in view space: dot(xyz, p) = w
-uniform vec2 uRes;
-centroid varying vec3 vWorld;
-centroid varying vec2 vLight;
-${LIGHT_GLSL}
-${ATMO_GLSL}
-void main() {
-  vec2 ndc = gl_FragCoord.xy / uRes * 2.0 - 1.0;
-  vec3 ray = vec3((ndc.x + projectionMatrix[2][0]) / projectionMatrix[0][0], (ndc.y + projectionMatrix[2][1]) / projectionMatrix[1][1], -1.0);
-  float t = uPlane.w / dot(uPlane.xyz, ray);
-  if (!(t > 0.5 && t < 2.0e5)) discard;
-  float zv = -(t * 0.999 - 0.04);                             // a shade nearer than the ground itself
-  gl_FragDepth = clamp((projectionMatrix[2][2] * zv + projectionMatrix[3][2]) / -zv * 0.5 + 0.5, 0.0, 1.0);
-  // What is left of the light where the sun is cut off: the sky's share of it.
-  vec3 direct = uSunCol * max(uSunDir.y, 0.0) * vLight.x;
-  vec3 amb = mix(uAmbGround, uAmbSky, 0.97) * (1.0 - 0.5 * vLight.y);
-  vec3 k = amb / max(direct + amb, vec3(1e-4));
-  // (where the sun's shadow maps reach, the buildings throw real shadows and this flat one stands down)
-  float fade = (1.0 - smoothstep(3000.0, 6000.0, distance(cameraPosition, vWorld))) * (1.0 - sunMapCover(vWorld));
-  vec3 outc = mix(vec3(1.0), k, clamp(atmosphereTransmittance(cameraPosition, vWorld) * fade, 0.0, 1.0));
-  if (any(isnan(outc)) || any(isinf(outc))) discard;
-  gl_FragColor = vec4(outc, 1.0);
-}`;
+function makeShadeMaterial() {
+  const uPlane = uVal(new THREE.Vector4(0, 1, 0, 0));         // the field's plane in view space: dot(xyz, p) = w
+  const uRes = uVal(new THREE.Vector2(1920, 1080));
+  const vWorld = TSL.varying(TSL.vec3(0.0), 'vShWorld').setInterpolation('perspective', 'centroid');
+  const vLight = TSL.varying(TSL.vec2(1.0, 0.0), 'vShLight').setInterpolation('perspective', 'centroid');
 
-// Lights are point sprites. The lamp has a real size, so close by it is a small bright disk; once that
+  const mat = tslMaterial({
+    side: THREE.DoubleSide,
+    transparent: true,
+    depthWrite: true,
+    depthFunc: THREE.LessDepth,
+    // Multiply what is behind by the fragment's color; leave the surface tag in alpha alone.
+    blending: THREE.CustomBlending,
+    blendEquation: THREE.AddEquation,
+    blendSrc: THREE.ZeroFactor,
+    blendDst: THREE.SrcColorFactor,
+    blendSrcAlpha: THREE.ZeroFactor,
+    blendDstAlpha: THREE.OneFactor,
+  });
+
+  mat.vertexNode = TSL.Fn(() => {
+    const aSh = TSL.attribute('aSh', 'vec2');                  // the building's height; 1 on the vertices that are thrown along the shadow
+    const S = ENV.uSunDir.xz.negate().div(TSL.max(ENV.uSunDir.y, 0.16)).mul(aSh.x).mul(aSh.y);
+    const p = TSL.vec3(
+      TSL.positionLocal.x.add(S.x),
+      TSL.positionLocal.y.sub(TSL.normalLocal.x.mul(S.x).add(TSL.normalLocal.z.mul(S.y)).div(TSL.normalLocal.y)),   // stay on the field's plane
+      TSL.positionLocal.z.add(S.y)
+    );
+    const wp = TSL.modelWorldMatrix.mul(TSL.vec4(p, 1.0));
+    vWorld.assign(wp.xyz);
+    const hReg = regionHeightTSL(wp.xz);
+    const tl = terrainLightTSL(wp.xyz, hReg);
+    vLight.assign(TSL.vec2(tl.x.mul(TSL.float(1.0).sub(cloudShadowTSL(wp.xyz).mul(0.9))), tl.y));
+    return TSL.cameraProjectionMatrix.mul(TSL.cameraViewMatrix).mul(wp);
+  })();
+
+  mat.depthNode = TSL.Fn(() => {
+    const ndc = screenToNdc(TSL.screenUV);
+    const pm = TSL.cameraProjectionMatrix;
+    const ray = TSL.vec3(
+      ndc.x.add(pm.element(TSL.int(2)).x).div(pm.element(TSL.int(0)).x),
+      ndc.y.add(pm.element(TSL.int(2)).y).div(pm.element(TSL.int(1)).y),
+      TSL.float(-1.0)
+    );
+    const t = uPlane.w.div(TSL.dot(uPlane.xyz, ray));
+    TSL.If(t.greaterThan(0.5).and(t.lessThan(2.0e5)).not(), () => { TSL.Discard(); });
+    const zv = t.mul(0.999).sub(0.04).negate();                // a shade nearer than the ground itself
+    return TSL.clamp(TSL.viewZToPerspectiveDepth(zv, TSL.cameraNear, TSL.cameraFar), 0.0, 1.0);
+  })();
+
+  mat.fragmentNode = TSL.Fn(() => {
+    // What is left of the light where the sun is cut off: the sky's share of it.
+    const direct = ENV.uSunCol.mul(TSL.max(ENV.uSunDir.y, 0.0)).mul(vLight.x);
+    const amb = TSL.mix(ENV.uAmbGround, ENV.uAmbSky, 0.97).mul(TSL.float(1.0).sub(vLight.y.mul(0.5)));
+    const k = amb.div(TSL.max(direct.add(amb), TSL.vec3(1e-4)));
+    // (where the sun's shadow maps reach, the buildings throw real shadows and this flat one stands down)
+    const fade = TSL.float(1.0).sub(TSL.smoothstep(3000.0, 6000.0, TSL.distance(TSL.cameraPosition, vWorld)))
+      .mul(TSL.float(1.0).sub(sunMapCoverTSL(vWorld)));
+    const outc = TSL.mix(TSL.vec3(1.0), k, TSL.clamp(atmosphereTransmittanceTSL(TSL.cameraPosition, vWorld).mul(fade), 0.0, 1.0));
+    const s = outc.x.add(outc.y).add(outc.z);
+    TSL.If(s.greaterThanEqual(-1e4).and(s.lessThan(1e4)).not(), () => { TSL.Discard(); });
+    return TSL.vec4(outc, 1.0);
+  })();
+
+  mat.uniforms = { uPlane, uRes };
+  return mat;
+}
+
+// Lights are instanced billboard sprites. The lamp has a real size, so close by it is a small bright disk; once that
 // would be under about four and a half pixels (at 1080 lines; it scales with the frame) the sprite stops
 // shrinking and the brightness falls instead. A soft round spot that size lands on the same pixels
 // whichever way the anti-aliasing jitter has nudged the frame, where a hard one-pixel point hops
 // between them and flickers. Nothing here switches hard on or off either: the beacon swells and fades.
-const LAMP_VERT = /* glsl */`
-attribute vec3 color;        // color and strength
-attribute vec3 aCol2;        // second color (two-sided lamps), or x = the angle a PAPI unit changes at (degrees)
-attribute vec4 aDir;         // xyz: where the beam points; w: 0 all around, 1 beam, 2 PAPI, 3 one color each side, 4 beacon
-attribute float aSize;       // meters across
-uniform float uViewH, uLevel, uTime, uMinPx;
-varying vec3 vCol;
-varying float vShape;
-${ATMO_GLSL}
-void main() {
-  vec4 wp = modelMatrix * vec4(position, 1.0);
-  vec3 toCam = cameraPosition - wp.xyz; float d = max(length(toCam), 0.5); toCam /= d;
-  vec3 col = color; float I = 1.0, k = aDir.w;
-  float along = dot(toCam, aDir.xyz);
-  if (k > 3.5) {
-    // The beacon turns: a white beam and a green one, half a turn apart, each a slow swell as it passes.
-    float a = atan(toCam.x, toCam.z + 1.0e-6) - uTime * 0.9, b = cos(a);
-    col = b > 0.0 ? color : aCol2; I = pow(abs(b), 48.0);
-  } else if (k > 2.5) { col = along < 0.0 ? aCol2 : color; }
-  else if (k > 1.5) {
-    float elev = degrees(asin(clamp(toCam.y, -1.0, 1.0)));
-    col = mix(vec3(1.0, 0.05, 0.03), vec3(1.0, 0.95, 0.86), smoothstep(aCol2.x - 0.06, aCol2.x + 0.06, elev)) * color.r;
-    I = smoothstep(0.90, 0.985, along);
-  } else if (k > 0.5) { I = smoothstep(0.02, 0.35, along); }
-  vec4 mv = viewMatrix * wp;
-  gl_Position = projectionMatrix * mv;
-  float phys = aSize * uViewH * 0.5 * projectionMatrix[1][1] / d;          // the lamp's width in pixels
-  float px = uViewH / 1080.0, core = clamp(phys, uMinPx * px, 14.0 * px);
-  // Held at its smallest size the spot dims with range, but slowly, the way a lamp stays a hard bright
-  // point to the eye for miles; the air between does the rest.
-  I *= pow(min(1.0, phys / core), 0.42) * uLevel;
-  vCol = col * atmosphereTransmittance(cameraPosition, wp.xyz) * I;
-  // Close by, the sprite is drawn wider than the lamp to hold a faint glow around it.
-  float size = max(core, min(phys * 3.5, 44.0 * px));
-  vShape = (size * size) / (core * core);
-  gl_PointSize = size;
-  if (I < 0.002) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-}`;
-const LAMP_FRAG = /* glsl */`
-varying vec3 vCol;
-varying float vShape;
-void main() {
-  vec2 q = gl_PointCoord * 2.0 - 1.0;
-  float r2 = dot(q, q), skirt = exp(-r2 * 3.2) - 0.0408;      // a round spot that reaches zero at the sprite's edge
-  if (skirt <= 0.0) discard;
-  float a = vShape > 1.02 ? exp(-r2 * 3.2 * vShape) + 0.06 * skirt * smoothstep(1.0, 2.5, vShape) : skirt;
-  gl_FragColor = vec4(vCol * a, 0.0);
-}`;
+function makeLampMaterial(uViewH, uLevel, uMinPx) {
+  const vCol = TSL.varying(TSL.vec3(0.0), 'vLampCol');
+  const vShape = TSL.varying(TSL.float(1.0), 'vLampShape');
+  const vQ = TSL.varying(TSL.vec2(0.0), 'vLampQ');
+
+  const mat = tslMaterial({
+    side: THREE.DoubleSide,
+    transparent: true,
+    depthWrite: false,
+    // Light adds to what is behind it and leaves the surface tag in alpha alone.
+    blending: THREE.CustomBlending,
+    blendEquation: THREE.AddEquation,
+    blendSrc: THREE.OneFactor,
+    blendDst: THREE.OneFactor,
+    blendSrcAlpha: THREE.ZeroFactor,
+    blendDstAlpha: THREE.OneFactor,
+  });
+
+  mat.vertexNode = TSL.Fn(() => {
+    const aPos = TSL.attribute('aPos', 'vec3');
+    const aCol = TSL.attribute('aCol', 'vec3');                // color and strength
+    const aCol2 = TSL.attribute('aCol2', 'vec3');              // second color (two-sided lamps), or x = the angle a PAPI unit changes at (degrees)
+    const aDir = TSL.attribute('aDir', 'vec4');                // xyz: where the beam points; w: 0 all around, 1 beam, 2 PAPI, 3 one color each side, 4 beacon
+    const aSize = TSL.attribute('aSize', 'float');             // meters across
+    const aCorner = TSL.attribute('aCorner', 'vec2');
+
+    const wp = TSL.modelWorldMatrix.mul(TSL.vec4(aPos, 1.0));
+    const toCamRaw = TSL.cameraPosition.sub(wp.xyz);
+    const d = TSL.max(TSL.length(toCamRaw), 0.5);
+    const toCam = toCamRaw.div(d);
+    const col = aCol.toVar();
+    const I = TSL.float(1.0).toVar();
+    const k = aDir.w;
+    const along = TSL.dot(toCam, aDir.xyz);
+    TSL.If(k.greaterThan(3.5), () => {
+      // The beacon turns: a white beam and a green one, half a turn apart, each a slow swell as it passes.
+      const a = TSL.atan(toCam.x, toCam.z.add(1.0e-6)).sub(ENV.uTime.mul(0.9));
+      const b = TSL.cos(a);
+      col.assign(TSL.select(b.greaterThan(0.0), aCol, aCol2));
+      I.assign(TSL.pow(TSL.max(TSL.abs(b), 1e-6), 48.0));
+    }).ElseIf(k.greaterThan(2.5), () => {
+      col.assign(TSL.select(along.lessThan(0.0), aCol2, aCol));
+    }).ElseIf(k.greaterThan(1.5), () => {
+      const elev = TSL.degrees(TSL.asin(TSL.clamp(toCam.y, -1.0, 1.0)));
+      col.assign(TSL.mix(TSL.vec3(1.0, 0.05, 0.03), TSL.vec3(1.0, 0.95, 0.86), TSL.smoothstep(aCol2.x.sub(0.06), aCol2.x.add(0.06), elev)).mul(aCol.r));
+      I.assign(TSL.smoothstep(0.90, 0.985, along));
+    }).ElseIf(k.greaterThan(0.5), () => {
+      I.assign(TSL.smoothstep(0.02, 0.35, along));
+    });
+    const clip = TSL.cameraProjectionMatrix.mul(TSL.cameraViewMatrix).mul(wp);
+    const viewH = TSL.screenSize.y;
+    const p11 = TSL.cameraProjectionMatrix.element(TSL.int(1)).y;
+    const phys = aSize.mul(viewH).mul(0.5).mul(p11).div(d);    // the lamp's width in pixels
+    const px = viewH.div(1080.0);
+    const core = TSL.clamp(phys, uMinPx.mul(px), px.mul(14.0));
+    // Held at its smallest size the spot dims with range, but slowly, the way a lamp stays a hard bright
+    // point to the eye for miles; the air between does the rest.
+    I.mulAssign(TSL.pow(TSL.min(1.0, phys.div(core)), 0.42).mul(uLevel));
+    vCol.assign(col.mul(atmosphereTransmittanceTSL(TSL.cameraPosition, wp.xyz)).mul(I));
+    // Close by, the sprite is drawn wider than the lamp to hold a faint glow around it.
+    const size = TSL.max(core, TSL.min(phys.mul(3.5), px.mul(44.0)));
+    vShape.assign(size.mul(size).div(core.mul(core)));
+    vQ.assign(aCorner.mul(2.0));
+    const qClip = billboardClip(clip, size, aCorner);
+    return TSL.select(I.lessThan(0.002), TSL.vec4(2.0, 2.0, 2.0, 1.0), qClip);
+  })();
+
+  mat.fragmentNode = TSL.Fn(() => {
+    const r2 = TSL.dot(vQ, vQ);
+    const skirt = TSL.exp(r2.mul(-3.2)).sub(0.0408);           // a round spot that reaches zero at the sprite's edge
+    TSL.If(skirt.lessThanEqual(0.0), () => { TSL.Discard(); });
+    const a = TSL.select(
+      vShape.greaterThan(1.02),
+      TSL.exp(r2.mul(-3.2).mul(vShape)).add(skirt.mul(0.06).mul(TSL.smoothstep(1.0, 2.5, vShape))),
+      skirt
+    );
+    return TSL.vec4(vCol.mul(a), 0.0);
+  })();
+
+  mat.uniforms = { uViewH, uLevel, uMinPx };
+  return mat;
+}
 
 // ------------------------------------------------------------------ textures and tables
 
@@ -836,7 +1148,7 @@ class Ground {
   area(ring, kind, p1 = [0, 0, 0, 0]) {
     const a = this.a, m = a.runways[0], v2 = [];
     for (let i = 0; i < ring.length; i += 2) v2.push(new THREE.Vector2(ring[i], ring[i + 1]));
-    const tris = THREE.ShapeUtils.triangulateShape(v2, []), base = this.n, zero = [0, 0, 0, 0];
+    const tris = THREE.ShapeUtils.triangulateShape(v2, []), base = this.n;
     for (let i = 0; i < ring.length; i += 2) {
       const dx = ring[i] - m.lx, dz = ring[i + 1] - m.lz;
       this.vert(ring[i], ring[i + 1], dz * m.ux - dx * m.uz, dx * m.ux + dz * m.uz, T_AREA, kind, [8, 0, 0, 0], p1);
@@ -933,7 +1245,7 @@ function holdLines(a) {
 }
 
 function buildGround(a, material) {
-  const g = new Ground(a), zero = [0, 0, 0, 0];
+  const g = new Ground(a);
   // Snow is cleared at the busy fields: the whole width of an airline airport's main runway (2), a lane down the
   // other runways and the taxiways there and at the busier general-aviation fields (1); nothing at a small strip (0).
   // It rides in the fourth number of a feature, in twos, above the runway's traffic (see the pavement shader).
@@ -974,7 +1286,9 @@ function buildBuildings(a, material) {
   const pos = [], nrm = [], col = [], aw = [], idx = [];
   let n = 0;
   const v = (x, y, z, nx, ny, nz, c, u, h, what) => { pos.push(x, y, z); nrm.push(nx, ny, nz); col.push(c[0], c[1], c[2]); aw.push(u, h, what); return n++; };
-  const rnd = mulberry32(a.id.charCodeAt(2) * 131 + a.id.charCodeAt(3) * 7 + 5);
+  let seed = 5;
+  for (let i = 0; i < a.id.length; i++) seed = (Math.imul(seed, 131) + a.id.charCodeAt(i)) | 0;
+  const rnd = mulberry32(seed >>> 0);
   let top = null;
   for (const b of a.buildings) {
     const p = b.p, m = p.length / 2;
@@ -1164,13 +1478,23 @@ function buildLamps(a, material, beaconAt) {
     }
   }
   if (beaconAt) { pos.push(beaconAt.x, beaconAt.y, beaconAt.z); col.push(1.0, 0.97, 0.9); col2.push(0.12, 1.0, 0.33); dir.push(0, 1, 0, 4); size.push(0.9); }
-  const g = new THREE.BufferGeometry();
-  g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(pos), 3));
-  g.setAttribute('color', new THREE.BufferAttribute(new Float32Array(col), 3));
-  g.setAttribute('aCol2', new THREE.BufferAttribute(new Float32Array(col2), 3));
-  g.setAttribute('aDir', new THREE.BufferAttribute(new Float32Array(dir), 4));
-  g.setAttribute('aSize', new THREE.BufferAttribute(new Float32Array(size), 1));
-  const pts = new THREE.Points(g, material);
+  const count = pos.length / 3;
+  const g = makePointQuadGeo();
+  g.setAttribute('aPos', new THREE.InstancedBufferAttribute(new Float32Array(pos), 3));
+  g.setAttribute('aCol', new THREE.InstancedBufferAttribute(new Float32Array(col), 3));
+  g.setAttribute('aCol2', new THREE.InstancedBufferAttribute(new Float32Array(col2), 3));
+  g.setAttribute('aDir', new THREE.InstancedBufferAttribute(new Float32Array(dir), 4));
+  g.setAttribute('aSize', new THREE.InstancedBufferAttribute(new Float32Array(size), 1));
+  g.instanceCount = count;
+  if (count > 0) {
+    const box = new THREE.Box3(), pt = new THREE.Vector3();
+    for (let i = 0; i < pos.length; i += 3) box.expandByPoint(pt.set(pos[i], pos[i + 1], pos[i + 2]));
+    g.boundingSphere = box.getBoundingSphere(new THREE.Sphere());
+    g.boundingSphere.radius += 10;
+  } else {
+    g.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1);
+  }
+  const pts = new THREE.Mesh(g, material);
   pts.renderOrder = 5;
   return pts;
 }
@@ -1185,35 +1509,17 @@ function inside(r, px, pz) {
 export class Airfields {
   constructor(scene) {
     this.group = new THREE.Group(); this.group.name = 'airfields'; this.group.userData.airfields = this;
+    this.group.matrixAutoUpdate = false; this.group.matrixWorldAutoUpdate = false;
     scene.add(this.group);
     this.fields = new Map();          // id -> { group, socks, tris }
-    this.uLevel = { value: 0 }; this.uViewH = { value: 1080 }; this.uMinPx = { value: 4.5 }; this.uLamps = { value: 0 };
-    this.uLampGlow = { value: 0 };    // strength of a runway lamp as the wet pavement mirrors it (0: lamps off)
+    this.uLevel = uVal(0); this.uViewH = uVal(1080); this.uMinPx = uVal(4.5); this.uLamps = uSharedVal(0);
+    this.uLampGlow = uSharedVal(0);         // strength of a runway lamp as the wet pavement mirrors it (0: lamps off)
 
-    this.paveMat = new THREE.ShaderMaterial({
-      uniforms: { ...THREE.UniformsUtils.clone(THREE.UniformsLib.lights), ...shared(LIGHT_UNIFORMS), ...shared(ATMO_UNIFORMS), tPave: { value: makePaveTexture() }, uGlyph: { value: makeGlyphs() },
-        uRain: ENV.uRain, uWind: ENV.uWind, uTime: ENV.uTime, uLampGlow: this.uLampGlow },
-      vertexShader: PAVE_VERT, fragmentShader: PAVE_FRAG, lights: true, side: THREE.DoubleSide,
-      // A decal on the graded ground: blended over it (land stays alpha 1 for the post-processing), never written to depth.
-      transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -6,
-    });
-    this.bldMat = new THREE.ShaderMaterial({
-      uniforms: { ...shared(LIGHT_UNIFORMS), ...shared(ATMO_UNIFORMS), uLamps: this.uLamps },
-      vertexShader: BLD_VERT, fragmentShader: BLD_FRAG, side: THREE.DoubleSide,
-    });
-    this.shadeMat = new THREE.ShaderMaterial({
-      uniforms: { ...shared(LIGHT_UNIFORMS), ...shared(ATMO_UNIFORMS), uPlane: { value: new THREE.Vector4(0, 1, 0, 0) }, uRes: { value: new THREE.Vector2(1920, 1080) } },
-      vertexShader: SHADE_VERT, fragmentShader: SHADE_FRAG, side: THREE.DoubleSide, transparent: true, depthFunc: THREE.LessDepth,
-      // Multiply what is behind by the fragment's color; leave the surface tag in alpha alone.
-      blending: THREE.CustomBlending, blendEquation: THREE.AddEquation, blendSrc: THREE.ZeroFactor, blendDst: THREE.SrcColorFactor, blendSrcAlpha: THREE.ZeroFactor, blendDstAlpha: THREE.OneFactor,
-    });
-    this.lampMat = new THREE.ShaderMaterial({
-      uniforms: { ...shared(ATMO_UNIFORMS), uViewH: this.uViewH, uLevel: this.uLevel, uMinPx: this.uMinPx, uTime: ENV.uTime },
-      vertexShader: LAMP_VERT, fragmentShader: LAMP_FRAG, transparent: true, depthWrite: false,
-      // Light adds to what is behind it and leaves the surface tag in alpha alone.
-      blending: THREE.CustomBlending, blendEquation: THREE.AddEquation, blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor, blendSrcAlpha: THREE.ZeroFactor, blendDstAlpha: THREE.OneFactor,
-    });
-    const lam = (c, o = {}) => new THREE.MeshStandardMaterial({ color: c, roughness: 0.85, metalness: 0, ...o });
+    this.paveMat = makePaveMaterial(uTex(makePaveTexture()), uArr(makeGlyphs()), this.uLampGlow);
+    this.bldMat = makeBuildingMaterial(this.uLamps);
+    this.shadeMat = makeShadeMaterial();
+    this.lampMat = makeLampMaterial(this.uViewH, this.uLevel, this.uMinPx);
+    const lam = (c, o = {}) => new THREE.MeshStandardNodeMaterial({ color: c, roughness: 0.85, metalness: 0, ...o });
     this.poleMat = lam(0x8c8c8c); this.sockMat = lam(0xff6a14, { side: THREE.DoubleSide });
     this.sockGeo = new THREE.ConeGeometry(0.55, 3.6, 10, 1, true); this.sockGeo.rotateX(Math.PI / 2); this.sockGeo.translate(0, 0, 1.8);
     this.poleGeo = new THREE.CylinderGeometry(0.07, 0.09, 6.5, 6); this.poleGeo.translate(0, 3.25, 0);
@@ -1245,25 +1551,27 @@ export class Airfields {
     lamps.onBeforeRender = (renderer) => { const rt = renderer.getRenderTarget(); this.uViewH.value = rt ? rt.height : renderer.domElement.height; };
     group.add(lamps);
     this.group.add(group);
+    group.updateMatrixWorld(true);
+    group.traverse((o) => { o.matrixAutoUpdate = false; });
     const tris = (ground.geometry.index.count + (bld ? bld.geometry.index.count : 0) + (shade ? shade.geometry.index.count : 0)) / 3;
-    this.fields.set(a.id, { a, group, socks, lamps, shade, small, tris, lampCount: lamps.geometry.attributes.position.count });
+    this.fields.set(a.id, { a, group, socks, lamps, shade, small, tris, lampCount: lamps.geometry.instanceCount });
   }
 
   drop(id) {
     const f = this.fields.get(id);
+    if (!f) return;
     this.group.remove(f.group);
-    f.group.traverse((o) => { if (o.geometry && o.geometry !== this.sockGeo && o.geometry !== this.poleGeo) o.geometry.dispose(); });
+    f.group.traverse((o) => {
+      o.visible = false;
+      if (o.geometry && o.geometry !== this.sockGeo && o.geometry !== this.poleGeo) o.geometry.dispose();
+    });
     this.fields.delete(id);
+    this.onDrop?.();
   }
 
   /** Let go of every field: the window of the world is about to move. */
   reset() { for (const id of [...this.fields.keys()]) this.drop(id); }
 
-  /**
-   * Build the fields in range and let go of those left behind, swing the windsocks to the wind, and set
-   * the lamps for the light: off in full daylight, on from dusk and in murk. exposure is the eye's
-   * adaptation (the image is brightened by it), so lamps are held back as it opens up.
-   */
   update(time, weather, dark, camPos, exposure = 1) {
     // One field is built a frame at the most, the nearest first: a hub takes a few tens of milliseconds.
     let next = null, nd = BUILD_DIST;
@@ -1277,14 +1585,15 @@ export class Airfields {
       if (f.shade) f.shade.visible = d < SHADE_DIST;
       for (const o of f.small) o.visible = d < SOCK_DIST;
     }
-    const w = { x: 0, z: 0 };
+    const w = this._wind || (this._wind = { x: 0, z: 0 });
     for (const f of this.fields.values()) {
       for (const s of f.socks) {
-        if (Math.abs(s.x - camPos.x) > 6000 || Math.abs(s.z - camPos.z) > 6000) continue;
+        if (!s.sock.visible || Math.abs(s.x - camPos.x) > 6000 || Math.abs(s.z - camPos.z) > 6000) continue;
         weather.wind(s.x, s.z, s.y + 7, s.y, w);
         const sp = Math.hypot(w.x, w.z);
         s.sock.rotation.y = Math.atan2(w.x, w.z) + Math.sin(time * 3 + s.x) * 0.08 * Math.min(1, sp / 3);    // tail streams downwind
         s.sock.rotation.x = Math.max(0, 1.2 - sp / 7);                                                    // droops in light wind
+        s.sock.updateMatrix(); s.sock.updateMatrixWorld(true);
       }
     }
     // How dark it is, from the sky itself (so the lamps come on at dusk, before night proper) or from murk.

@@ -23,7 +23,7 @@ import { perf } from '../render/perf.js';
 export const BASE_Z = 8, MAX_Z = 14;
 export const ATTRIBUTION = 'Terrain: Mapzen Terrain Tiles on AWS (USGS 3DEP, SRTM, GMTED, ETOPO1 and national surveys: github.com/tilezen/joerd/blob/master/docs/attribution.md)';
 export const tileUrl = (z, x, y) => `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`;
-const KEY = (z, x, y) => z * 67108864 + (x & ((1 << z) - 1)) * 16384 + y;          // (the column wrapped round the earth)
+const KEY = (z, x, y) => ((z * 16384) + (x & ((1 << z) - 1))) * 16384 + y;          // (the column wrapped round the earth; 14 bits each for x and y avoids z=13/14 collision)
 const MAX_ACTIVE = 8, CACHE_LIMIT = 300;
 
 // A tile asked for only in passing (ensure(): a patch that wants it asks again every frame) is let go if
@@ -76,7 +76,7 @@ function failed(p, e, dropped) {
   active--; p.active = false;
   // we stopped it ourselves (see sweep): forgotten, unless it has been asked for again in the meantime
   if (dropped) { if (!p.keep && performance.now() - p.seen >= STALE_MS) forget(p); pump(); return; }
-  if (++p.tries < 3) { setTimeout(() => pump(), 400 * p.tries); return; }
+  if (++p.tries < 3) { const wait = 400 * p.tries; p.retryAt = performance.now() + wait; setTimeout(() => pump(), wait); return; }
   // Give up on this tile: stand in a flat patch of the best coarser data so meshing can proceed.
   stats.failed++; active++;
   const t0 = performance.now(), h = new Float32Array(65536), mpp = metersPerPixel(p.z);
@@ -104,7 +104,8 @@ function finish(p, h, water) {
 function forget(p) { pending.delete(KEY(p.z, p.x, p.y)); stats.dropped++; }
 function pump() {
   if (active >= MAX_ACTIVE || !pending.size) return;
-  const waiting = [...pending.values()].filter((p) => !p.active).sort((a, b) => a.prio - b.prio);
+  const now = performance.now();
+  const waiting = [...pending.values()].filter((p) => !p.active && !(p.retryAt > now)).sort((a, b) => a.prio - b.prio);
   for (const p of waiting) { if (active >= MAX_ACTIVE) break; start(p); }
 }
 /** Let go of requests nobody has repeated for a while: those still waiting are forgotten, a download under way is stopped. */

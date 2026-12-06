@@ -175,19 +175,36 @@ export function canvas(w, h, fill) {
 }
 export const rough = (v) => `rgb(0,${Math.round(v * 255)},0)`;
 
-export function normalFromHeight(src, strength) {
-  const w = src.width, h = src.height, s = src.getContext('2d').getImageData(0, 0, w, h).data;
+export function normalFromHeight(src, strength, { wrapX = true, wrapY = false, width, height } = {}) {
+  const raw = ArrayBuffer.isView(src);
+  const w = raw ? (width || Math.round(Math.sqrt(src.length))) : src.width;
+  const h = raw ? (height || Math.round(src.length / w)) : src.height;
+  const s = raw ? src : src.getContext('2d').getImageData(0, 0, w, h).data;
   const [out, g] = canvas(w, h), img = g.createImageData(w, h), d = img.data;
   for (let y = 0; y < h; y++) {
-    const yu = y > 0 ? y - 1 : y, yd = y < h - 1 ? y + 1 : y;
+    const yu = wrapY ? (y + h - 1) % h : (y > 0 ? y - 1 : y);
+    const yd = wrapY ? (y + 1) % h : (y < h - 1 ? y + 1 : y);
     for (let x = 0; x < w; x++) {
-      const dx = (s[(y * w + ((x + 1) % w)) * 4] - s[(y * w + ((x + w - 1) % w)) * 4]) / 255, dy = (s[(yd * w + x) * 4] - s[(yu * w + x) * 4]) / 255;
+      const xl = wrapX ? (x + w - 1) % w : (x > 0 ? x - 1 : x);
+      const xr = wrapX ? (x + 1) % w : (x < w - 1 ? x + 1 : x);
+      const dx = raw ? s[y * w + xr] - s[y * w + xl] : (s[(y * w + xr) * 4] - s[(y * w + xl) * 4]) / 255;
+      const dy = raw ? s[yd * w + x] - s[yu * w + x] : (s[(yd * w + x) * 4] - s[(yu * w + x) * 4]) / 255;
       const nx = -dx * strength, ny = dy * strength, l = 1 / Math.hypot(nx, ny, 1), o = (y * w + x) * 4;
       d[o] = (nx * l * 0.5 + 0.5) * 255; d[o + 1] = (ny * l * 0.5 + 0.5) * 255; d[o + 2] = (l * 0.5 + 0.5) * 255; d[o + 3] = 255;
     }
   }
   g.putImageData(img, 0, 0);
   return out;
+}
+let _glowTex = null;
+/** Soft radial glow sprite texture for navigation and landing lights (shared across variants). */
+export function glowTexture() {
+  if (_glowTex) return _glowTex;
+  const [c, g] = canvas(64, 64), gr = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+  gr.addColorStop(0, 'rgba(255,255,255,1)'); gr.addColorStop(0.12, 'rgba(255,255,255,0.85)'); gr.addColorStop(0.4, 'rgba(255,255,255,0.16)'); gr.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = gr; g.fillRect(0, 0, 64, 64);
+  _glowTex = new THREE.CanvasTexture(c); _glowTex.userData.shared = true;
+  return _glowTex;
 }
 export function tex(c, srgb, repeatT = false) {
   const t = new THREE.CanvasTexture(c);

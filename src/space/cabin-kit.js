@@ -16,7 +16,9 @@
 // inside one merged geometry, and the drawing helpers for panels (sheets in meters, lettering, seven-segment
 // digits).
 
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import * as TSL from 'three/tsl';
+import { uVal, uArr } from '../render/tsl.js';
 import { TAU, FONT, canvas, tex, merge, prim } from './model-kit.js';
 import { sweep } from '../aircraft/kit.js';
 
@@ -30,15 +32,70 @@ export const dirToVehicle = (d) => new THREE.Vector3(-d[0], -d[2], -d[1]).normal
 /** The uniforms every material of one cabin shares. windows: [{ c, n, a, b, o, round }] in the cab's axes (see shellWall). */
 export function cabinLight(windows) {
   const v = (k) => windows.map((w) => new THREE.Vector3(...w[k]));
+  const arr = (list) => (list.length ? uArr(list) : { array: list });
   return {
-    uFlood: { value: new THREE.Vector3(1, 1, 1) }, uDay: { value: new THREE.Vector3(0, 0, 0) },
-    uSunCol: { value: new THREE.Vector3(0, 0, 0) }, uSunDir: { value: new THREE.Vector3(0, 1, 0) },
-    uEL: { value: 0 }, uSceneK: { value: 0.05 },
-    uWinC: { value: v('c') }, uWinN: { value: v('n') }, uWinO: { value: v('o') },
-    uWinA: { value: windows.map((w) => new THREE.Vector3(...w.a).multiplyScalar(1 / w.ha)) },     // axis / half-size: |dot| < 1 inside
-    uWinB: { value: windows.map((w) => new THREE.Vector3(...w.b).multiplyScalar(1 / w.hb)) },
-    uWinR: { value: windows.map((w) => (w.round ? 1 : 0)) },
+    uFlood: uVal(new THREE.Vector3(1, 1, 1)), uDay: uVal(new THREE.Vector3(0, 0, 0)),
+    uSunCol: uVal(new THREE.Vector3(0, 0, 0)), uSunDir: uVal(new THREE.Vector3(0, 1, 0)),
+    uEL: uVal(0), uSceneK: uVal(0.05),
+    uWinC: arr(v('c')), uWinN: arr(v('n')), uWinO: arr(v('o')),
+    uWinA: arr(windows.map((w) => new THREE.Vector3(...w.a).multiplyScalar(1 / w.ha))),     // axis / half-size: |dot| < 1 inside
+    uWinB: arr(windows.map((w) => new THREE.Vector3(...w.b).multiplyScalar(1 / w.hb))),
+    uWinR: arr(windows.map((w) => (w.round ? 1 : 0))),
   };
+}
+
+class CabNodeMaterial extends THREE.MeshStandardNodeMaterial {
+  constructor(U, opts, o) {
+    super({ vertexColors: true, fog: false, roughness: 0.8, metalness: 0, envMapIntensity: 0.1, ...opts });
+    this._cabU = U;
+    this._cabO = o;
+  }
+  setup(builder) {
+    const U = this._cabU, o = this._cabO;
+    const shafts = o.shafts !== false, el = !!o.el, sharp = o.sharp || 0, nw = U.uWinC.array.length;
+    const hasVCol = this.vertexColors && builder.geometry.hasAttribute('color');
+    const matCol = (sharp && this.map)
+      ? TSL.vec4(TSL.materialReference('color', 'color'), 1.0).mul(TSL.texture(this.map).bias(sharp))
+      : TSL.vec4(TSL.materialColor);
+    const baseRgb = hasVCol ? matCol.rgb.mul(TSL.vertexColor().rgb) : matCol.rgb;
+    this.colorNode = TSL.vec4(matCol.rgb.mul(U.uSceneK), matCol.a);
+    const vLit = TSL.varying(TSL.attribute('lit', 'vec2'), 'vCabLit');
+    const vCabP = TSL.varying(TSL.positionLocal, 'vCabP');
+    const vCabN = TSL.varying(TSL.normalLocal, 'vCabN');
+    this.emissiveNode = TSL.Fn(() => {
+      const cabL = U.uFlood.mul(vLit.x).add(U.uDay.mul(vLit.y)).toVar();
+      if (shafts && nw > 0) {
+        const s = TSL.float(0.0).toVar();
+        TSL.Loop({ start: TSL.int(0), end: TSL.int(nw), type: 'int' }, ({ i }) => {
+          const wC = U.uWinC.element(i), wN = U.uWinN.element(i), wO = U.uWinO.element(i);
+          const wA = U.uWinA.element(i), wB = U.uWinB.element(i), wR = U.uWinR.element(i);
+          const dn = TSL.dot(U.uSunDir, wN);
+          TSL.If(dn.greaterThan(0.03), () => {
+            const t = TSL.dot(wC.sub(vCabP), wN).div(dn);
+            TSL.If(t.greaterThan(0.004), () => {
+              const q = vCabP.add(U.uSunDir.mul(t)).sub(wC);
+              const q2 = q.add(U.uSunDir.mul(TSL.dot(wO, wN).div(dn))).sub(wO);
+              const a = TSL.vec2(TSL.dot(q, wA), TSL.dot(q, wB));
+              const b = TSL.vec2(TSL.dot(q2, wA), TSL.dot(q2, wB));
+              const ra = TSL.mix(TSL.max(TSL.abs(a.x), TSL.abs(a.y)), TSL.length(a), wR);
+              const rb = TSL.mix(TSL.max(TSL.abs(b.x), TSL.abs(b.y)), TSL.length(b), wR);
+              const soft = TSL.float(0.03).add(t.mul(0.03));
+              s.addAssign(TSL.float(1.0).sub(TSL.smoothstep(TSL.float(1.0).sub(soft), TSL.float(1.0).add(soft), TSL.max(ra, rb))));
+            });
+          });
+        });
+        cabL.addAssign(U.uSunCol.mul(TSL.min(s, 1.0)).mul(TSL.max(TSL.dot(TSL.normalize(vCabN), U.uSunDir), 0.0)));
+      }
+      const em = TSL.materialEmissive.add(baseRgb.mul(cabL)).toVar();
+      if (el) {
+        em.addAssign(
+          U.uEL.mul(TSL.smoothstep(0.42, 0.75, TSL.dot(baseRgb, TSL.vec3(0.3, 0.6, 0.1)))).mul(TSL.vec3(0.7, 1.0, 0.88))
+        );
+      }
+      return em;
+    })();
+    super.setup(builder);
+  }
 }
 
 /**
@@ -47,48 +104,7 @@ export function cabinLight(windows) {
  * o.el: bright ink in the map glows by uEL, o.sharp: mip bias for lettering.
  */
 export function cabMat(U, opts = {}, o = {}) {
-  const shafts = o.shafts !== false, el = !!o.el, sharp = o.sharp || 0, nw = U.uWinC.value.length;
-  const m = new THREE.MeshStandardMaterial({ vertexColors: true, fog: false, roughness: 0.8, metalness: 0, envMapIntensity: 0.1, ...opts });
-  m.onBeforeCompile = (sh) => {
-    for (const k of Object.keys(U)) sh.uniforms[k] = U[k];
-    sh.vertexShader = sh.vertexShader
-      .replace('#include <common>', '#include <common>\nattribute vec2 lit;\nvarying vec2 vLit;\nvarying vec3 vCabP;\nvarying vec3 vCabN;')
-      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvLit = lit; vCabP = position; vCabN = normal;');
-    let f = sh.fragmentShader.replace('#include <common>', `#include <common>
-varying vec2 vLit; varying vec3 vCabP; varying vec3 vCabN;
-uniform vec3 uFlood; uniform vec3 uDay; uniform vec3 uSunCol; uniform vec3 uSunDir; uniform float uEL; uniform float uSceneK;
-${shafts && nw ? `uniform vec3 uWinC[${nw}]; uniform vec3 uWinN[${nw}]; uniform vec3 uWinO[${nw}]; uniform vec3 uWinA[${nw}]; uniform vec3 uWinB[${nw}]; uniform float uWinR[${nw}];
-float cabShaft(vec3 P) {
-  float s = 0.0;
-  for (int i = 0; i < ${nw}; i++) {
-    float dn = dot(uSunDir, uWinN[i]);
-    if (dn > 0.03) {
-      float t = dot(uWinC[i] - P, uWinN[i]) / dn;
-      if (t > 0.004) {
-        vec3 q = P + uSunDir * t - uWinC[i];
-        vec3 q2 = q + uSunDir * (dot(uWinO[i], uWinN[i]) / dn) - uWinO[i];
-        vec2 a = vec2(dot(q, uWinA[i]), dot(q, uWinB[i])), b = vec2(dot(q2, uWinA[i]), dot(q2, uWinB[i]));
-        float ra = mix(max(abs(a.x), abs(a.y)), length(a), uWinR[i]), rb = mix(max(abs(b.x), abs(b.y)), length(b), uWinR[i]);
-        float soft = 0.03 + 0.03 * t;
-        s += 1.0 - smoothstep(1.0 - soft, 1.0 + soft, max(ra, rb));
-      }
-    }
-  }
-  return min(s, 1.0);
-}` : ''}`);
-    f = f.replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
-{
-  vec3 cabL = uFlood * vLit.x + uDay * vLit.y;
-  ${shafts && nw ? 'cabL += uSunCol * cabShaft(vCabP) * max(dot(normalize(vCabN), uSunDir), 0.0);' : ''}
-  totalEmissiveRadiance += diffuseColor.rgb * cabL;
-  ${el ? 'totalEmissiveRadiance += uEL * smoothstep(0.42, 0.75, dot(diffuseColor.rgb, vec3(0.3, 0.6, 0.1))) * vec3(0.7, 1.0, 0.88);' : ''}
-  diffuseColor.rgb *= uSceneK;
-}`);
-    if (sharp) f = f.replace('#include <map_fragment>', `#ifdef USE_MAP\n vec4 sampledDiffuseColor = texture2D( map, vMapUv, ${sharp.toFixed(2)} );\n diffuseColor *= sampledDiffuseColor;\n#endif`);
-    sh.fragmentShader = f;
-  };
-  m.customProgramCacheKey = () => `cab${nw}${shafts ? 's' : ''}${el ? 'e' : ''}${sharp}`;
-  return m;
+  return new CabNodeMaterial(U, opts, o);
 }
 
 /** A box that blocks light in the bake: M stands it in the cab (its own axes are its edges), half its half-sizes. */
@@ -445,7 +461,7 @@ export const triangle = (w, h, y0 = 0) => [[-w / 2, y0], [w / 2, y0], [0, y0 + h
 
 /** A canvas texture that is redrawn only when its key changes; flushLive() spreads the redraws over frames. */
 export class Live {
-  constructor(w, h, draw, mips = true) {
+  constructor(w, h, draw, mips = false) {
     [this.c, this.g] = canvas(w, h, '#000');
     this.tex = tex(this.c, true); this.tex.generateMipmaps = mips; if (!mips) this.tex.minFilter = THREE.LinearFilter;
     this.draw = draw; this.key = null; this.dirty = true; this.state = null;

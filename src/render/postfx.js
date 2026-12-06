@@ -19,106 +19,148 @@
 //
 // The game drives it through one plain object, postfx.fx (see the constructor).
 
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import * as TSL from 'three/tsl';
 import { ENV } from '../core/env.js';
+import { uVal, uArr, uTex, uTexDepth, tslMaterial } from './tsl.js';
 import { FullscreenQuad, fsMaterial, hdrTarget } from './fullscreen.js';
-import { AO_FRAG, SCENE_FRAG, TAA_FRAG, MBLUR_FRAG, FOCUS_FRAG, TILE_FRAG, DOF_FRAG } from './postfx-scene.js';
+import {
+  createAOFragment, createSceneFragment, createTAAFragment,
+  createMBlurFragment, createFocusFragment, createTileFragment, createDOFFragment,
+} from './postfx-scene.js';
 import { perf } from './perf.js';
-import { GLASS_VERT, GLASS_FRAG, FINAL_VERT, FINAL_FRAG, STREAK_FRAG, OUT_FRAG, makeLensDirt } from './postfx-lens.js';
+import {
+  createGlassNodes, createFinalFragment, createStreakFragment, createOutFragment, makeLensDirt,
+} from './postfx-lens.js';
 
 // 'low' is the old stack and nothing else: no pass that reads depth. 'med' and 'high'
 // run everything and differ in sample counts.
 //   deep: depth passes at all   ao: slices x steps per side   ssr: march steps   mb, dof: taps
 //   maxCoc: widest blur circle, pixels of radius at 1080 lines
+const lumRGB = (c) => c.r * 0.2126 + c.g * 0.7152 + c.b * 0.0722;
+
 const TIERS = {
   low: { levels: 5, chroma: 0, raySteps: 8, deep: 0, ao: [0, 0], ssr: 0, taa: 0, mb: 0, dof: 0, maxCoc: 0, streak: 0 },
-  med: { levels: 6, chroma: 1, raySteps: 10, deep: 1, ao: [2, 4], ssr: 28, taa: 1, mb: 9, dof: 18, maxCoc: 10, streak: 1 },
-  high: { levels: 7, chroma: 1, raySteps: 16, deep: 1, ao: [4, 6], ssr: 56, taa: 1, mb: 15, dof: 32, maxCoc: 14, streak: 1 },
-  ultra: { levels: 7, chroma: 1, raySteps: 24, deep: 1, ao: [4, 8], ssr: 72, taa: 1, mb: 15, dof: 32, maxCoc: 14, streak: 1 },
+  med: { levels: 5, chroma: 1, raySteps: 10, deep: 1, ao: [2, 4], ssr: 28, taa: 1, mb: 9, dof: 18, maxCoc: 10, streak: 1 },
+  high: { levels: 5, chroma: 1, raySteps: 16, deep: 1, ao: [4, 6], ssr: 56, taa: 1, mb: 15, dof: 32, maxCoc: 14, streak: 1 },
+  ultra: { levels: 6, chroma: 1, raySteps: 24, deep: 1, ao: [4, 8], ssr: 72, taa: 1, mb: 15, dof: 32, maxCoc: 14, streak: 1 },
 };
 
-const DOWN_FRAG = /* glsl */`
-precision highp float;
-uniform sampler2D tSrc;
-uniform vec2 uTexel;
-in vec2 vUv;
-out vec4 outColor;
-#if FIRST
-  // A NaN or infinite pixel from the scene would otherwise be clamped to a 64.0 flare and bloom across the frame.
-  // (The test is on the bits as well: some shader compilers assume there are no such numbers and drop isnan() and isinf().)
-  bool unreal(vec3 c) { return any(equal(floatBitsToUint(c) & uvec3(0x7F800000u), uvec3(0x7F800000u))); }
-  vec3 s(float x, float y) { vec3 c = texture(tSrc, vUv + vec2(x, y) * uTexel).rgb; return unreal(c) || any(isnan(c)) || any(isinf(c)) || !(c.r + c.g + c.b < 1.0e5) ? vec3(0.0) : clamp(c, 0.0, 6.0e4); }
-#else
-  vec3 s(float x, float y) { return texture(tSrc, vUv + vec2(x, y) * uTexel).rgb; }
-#endif
-float kw(vec3 c) { return 1.0 / (1.0 + max(c.r, max(c.g, c.b))); }
-void main() {
-  // 13-tap downsample: five overlapping 2x2 boxes, the center one weighted double.
-  vec3 a = s(-2.0, 2.0), b = s(0.0, 2.0), c = s(2.0, 2.0), d = s(-2.0, 0.0), e = s(0.0, 0.0), f = s(2.0, 0.0);
-  vec3 g = s(-2.0, -2.0), h = s(0.0, -2.0), i = s(2.0, -2.0), j = s(-1.0, 1.0), k = s(1.0, 1.0), l = s(-1.0, -1.0), m = s(1.0, -1.0);
-  vec3 g0 = (j + k + l + m) * 0.25, g1 = (a + b + d + e) * 0.25, g2 = (b + c + e + f) * 0.25, g3 = (d + e + g + h) * 0.25, g4 = (e + f + h + i) * 0.25;
-  #if FIRST
-    // Weight each box by 1/(1+brightness) so one hot pixel cannot flicker the whole bloom.
-    g0 = min(g0, vec3(64.0)); g1 = min(g1, vec3(64.0)); g2 = min(g2, vec3(64.0)); g3 = min(g3, vec3(64.0)); g4 = min(g4, vec3(64.0));
-    float w0 = 0.5 * kw(g0), w1 = 0.125 * kw(g1), w2 = 0.125 * kw(g2), w3 = 0.125 * kw(g3), w4 = 0.125 * kw(g4);
-    outColor = vec4((g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) / (w0 + w1 + w2 + w3 + w4), 1.0);
-  #else
-    outColor = vec4(g0 * 0.5 + (g1 + g2 + g3 + g4) * 0.125, 1.0);
-  #endif
-}`;
+const EXP_MASK3 = TSL.uvec3(0x7F800000);
 
-const UP_FRAG = /* glsl */`
-precision highp float;
-uniform sampler2D tLow, tHigh;
-uniform vec2 uTexel;
-uniform float uMix;
-in vec2 vUv;
-out vec4 outColor;
-void main() {
-  vec2 d = uTexel;
-  vec3 t = texture(tLow, vUv).rgb * 4.0
-    + (texture(tLow, vUv + vec2(d.x, 0.0)).rgb + texture(tLow, vUv - vec2(d.x, 0.0)).rgb + texture(tLow, vUv + vec2(0.0, d.y)).rgb + texture(tLow, vUv - vec2(0.0, d.y)).rgb) * 2.0
-    + texture(tLow, vUv + d).rgb + texture(tLow, vUv - d).rgb + texture(tLow, vUv + vec2(d.x, -d.y)).rgb + texture(tLow, vUv + vec2(-d.x, d.y)).rgb;
-  outColor = vec4(mix(texture(tHigh, vUv).rgb, t / 16.0, uMix), 1.0);
-}`;
+function createDownFragment(u, { first = false } = {}) {
+  const { tSrc, uTexel } = u;
+  const kw = (c) => TSL.float(1.0).div(TSL.float(1.0).add(TSL.max(c.r, TSL.max(c.g, c.b))));
+
+  return TSL.Fn(() => {
+    const uv = TSL.screenUV;
+    const s = (x, y) => {
+      const c = tSrc.sample(uv.add(TSL.vec2(x, y).mul(uTexel))).rgb;
+      if (!first) return c;
+      // A NaN or infinite pixel from the scene would otherwise be clamped to a 64.0 flare and bloom across the frame.
+      const bad = TSL.floatBitsToUint(c).bitAnd(EXP_MASK3).equal(EXP_MASK3);
+      const sum = c.x.add(c.y).add(c.z);
+      const isBad = bad.x.or(bad.y).or(bad.z).or(sum.lessThan(1.0e5).not());
+      return TSL.select(isBad, TSL.vec3(0.0), TSL.clamp(c, 0.0, 6.0e4));
+    };
+
+    // 13-tap downsample: five overlapping 2x2 boxes, the center one weighted double.
+    const a = s(-2.0, 2.0), b = s(0.0, 2.0), c = s(2.0, 2.0);
+    const d = s(-2.0, 0.0), e = s(0.0, 0.0), f = s(2.0, 0.0);
+    const g = s(-2.0, -2.0), h = s(0.0, -2.0), i = s(2.0, -2.0);
+    const j = s(-1.0, 1.0), k = s(1.0, 1.0), l = s(-1.0, -1.0), m = s(1.0, -1.0);
+    const g0r = j.add(k).add(l).add(m).mul(0.25);
+    const g1r = a.add(b).add(d).add(e).mul(0.25);
+    const g2r = b.add(c).add(e).add(f).mul(0.25);
+    const g3r = d.add(e).add(g).add(h).mul(0.25);
+    const g4r = e.add(f).add(h).add(i).mul(0.25);
+
+    if (first) {
+      // Weight each box by 1/(1+brightness) so one hot pixel cannot flicker the whole bloom.
+      const g0 = TSL.min(g0r, TSL.vec3(64.0));
+      const g1 = TSL.min(g1r, TSL.vec3(64.0));
+      const g2 = TSL.min(g2r, TSL.vec3(64.0));
+      const g3 = TSL.min(g3r, TSL.vec3(64.0));
+      const g4 = TSL.min(g4r, TSL.vec3(64.0));
+      const w0 = kw(g0).mul(0.5);
+      const w1 = kw(g1).mul(0.125);
+      const w2 = kw(g2).mul(0.125);
+      const w3 = kw(g3).mul(0.125);
+      const w4 = kw(g4).mul(0.125);
+      const rgb = g0.mul(w0).add(g1.mul(w1)).add(g2.mul(w2)).add(g3.mul(w3)).add(g4.mul(w4))
+        .div(w0.add(w1).add(w2).add(w3).add(w4));
+      return TSL.vec4(rgb, 1.0);
+    }
+    return TSL.vec4(g0r.mul(0.5).add(g1r.add(g2r).add(g3r).add(g4r).mul(0.125)), 1.0);
+  })();
+}
+
+function createUpFragment(u) {
+  const { tLow, tHigh, uTexel, uMix } = u;
+
+  return TSL.Fn(() => {
+    const uv = TSL.screenUV;
+    const d = uTexel;
+    const t = tLow.sample(uv).rgb.mul(4.0)
+      .add(
+        tLow.sample(uv.add(TSL.vec2(d.x, 0.0))).rgb
+          .add(tLow.sample(uv.sub(TSL.vec2(d.x, 0.0))).rgb)
+          .add(tLow.sample(uv.add(TSL.vec2(0.0, d.y))).rgb)
+          .add(tLow.sample(uv.sub(TSL.vec2(0.0, d.y))).rgb)
+          .mul(2.0)
+      )
+      .add(tLow.sample(uv.add(d)).rgb)
+      .add(tLow.sample(uv.sub(d)).rgb)
+      .add(tLow.sample(uv.add(TSL.vec2(d.x, d.y.negate()))).rgb)
+      .add(tLow.sample(uv.add(TSL.vec2(d.x.negate(), d.y))).rgb);
+    return TSL.vec4(TSL.mix(tHigh.sample(uv).rgb, t.div(16.0), uMix), 1.0);
+  })();
+}
 
 // Radial blur of "how much bright sky shows" toward the sun's place on screen.
 // Run twice (coarse then fine) it costs a few taps yet behaves like their product.
-const RAYS_FRAG = /* glsl */`
-precision highp float;
-uniform sampler2D tSrc;
-uniform vec2 uSun;        // sun position in uv
-uniform float uAspect, uSpan, uFirst;
-in vec2 vUv;
-out vec4 outColor;
-void main() {
-  vec2 dir = (uSun - vUv) * uSpan / float(RAY_STEPS);
-  float acc = 0.0, wsum = 0.0;
-  for (int i = 0; i < RAY_STEPS; i++) {
-    vec2 uv = vUv + dir * (float(i) + 0.5);
-    float w = 1.0 - float(i) / float(RAY_STEPS) * 0.55;
-    float m;
-    if (uFirst > 0.5) {
-      // Only sky close to the sun is bright enough to throw shafts.
-      vec2 q = (uv - uSun) * vec2(uAspect, 1.0);
-      float glow = exp(-dot(q, q) * 3.4) * 0.8 + exp(-dot(q, q) * 26.0) * 0.5;
-      m = texture(tSrc, uv).a * glow;
-      if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) m = glow * 0.6;
-    } else m = texture(tSrc, uv).r;
-    acc += m * w; wsum += w;
-  }
-  outColor = vec4(acc / wsum, 0.0, 0.0, 1.0);
-}`;
+function createRaysFragment(u, { raySteps = 10 } = {}) {
+  const RAY_STEPS = Math.max(1, raySteps | 0);
+  const { tSrc, uSun, uAspect, uSpan, uFirst } = u;
 
+  return TSL.Fn(() => {
+    const baseUv = TSL.screenUV;
+    const dir = uSun.sub(baseUv).mul(uSpan).div(RAY_STEPS);
+    const acc = TSL.float(0.0).toVar();
+    const wsum = TSL.float(0.0).toVar();
+
+    TSL.Loop({ start: TSL.int(0), end: TSL.int(RAY_STEPS), type: 'int' }, ({ i }) => {
+      const fi = TSL.float(i);
+      const uv = baseUv.add(dir.mul(fi.add(0.5)));
+      const w = TSL.float(1.0).sub(fi.div(RAY_STEPS).mul(0.55));
+      const m = TSL.float(0.0).toVar();
+      TSL.If(uFirst.greaterThan(0.5), () => {
+        // Only sky close to the sun is bright enough to throw shafts.
+        const q = uv.sub(uSun).mul(TSL.vec2(uAspect, 1.0));
+        const q2 = TSL.dot(q, q);
+        const glow = TSL.exp(q2.mul(-3.4)).mul(0.8).add(TSL.exp(q2.mul(-26.0)).mul(0.5));
+        const oob = uv.x.lessThan(0.0).or(uv.x.greaterThan(1.0)).or(uv.y.lessThan(0.0)).or(uv.y.greaterThan(1.0));
+        m.assign(TSL.select(oob, glow.mul(0.6), tSrc.sample(uv).level(0).a.mul(glow)));
+      }).Else(() => {
+        m.assign(tSrc.sample(uv).level(0).r);
+      });
+      acc.addAssign(m.mul(w));
+      wsum.addAssign(w);
+    });
+
+    return TSL.vec4(acc.div(wsum), 0.0, 0.0, 1.0);
+  })();
+}
 
 // Shows one intermediate buffer instead of the picture (postfx.debug = 'ao' | 'vel' | 'dof' | 'tile' | 'rays' | 'streak').
-const DEBUG_FRAG = /* glsl */`
-precision highp float;
-uniform sampler2D tSrc;
-uniform vec4 uScale;
-in vec2 vUv;
-out vec4 outColor;
-void main() { vec4 c = texture(tSrc, vUv); outColor = vec4(pow(clamp(uScale.w > 1.5 ? vec3(c.r) : abs(c.rgb * uScale.rgb), 0.0, 1.0), vec3(1.0 / 2.2)), 1.0); }`;
+function createDebugFragment(u) {
+  const { tSrc, uScale } = u;
+  return TSL.Fn(() => {
+    const c = tSrc.sample(TSL.screenUV);
+    const rgb = TSL.select(uScale.w.greaterThan(1.5), TSL.vec3(c.r), c.rgb.mul(uScale.rgb).abs());
+    return TSL.vec4(TSL.pow(TSL.clamp(rgb, 0.0, 1.0), TSL.vec3(1.0 / 2.2)), 1.0);
+  })();
+}
 
 const vPos = new THREE.Vector3(), vA = new THREE.Vector3(), vB = new THREE.Vector3(), cTmp = new THREE.Color();
 const mV = new THREE.Matrix4(), mVP = new THREE.Matrix4(), mInv = new THREE.Matrix4(), mD = new THREE.Matrix4(), qA = new THREE.Quaternion();
@@ -126,12 +168,14 @@ const { clamp, lerp, smoothstep } = THREE.MathUtils;
 const halton = (i, b) => { let f = 1, r = 0; while (i > 0) { f /= b; r += f * (i % b); i = Math.floor(i / b); } return r; };
 // Where the exhaust stacks end, in the aircraft's own coordinates (nose toward -z).
 const EXHAUST = [[0.79, -0.11, -3.72], [-0.79, -0.11, -3.72]];
-const U = (value) => ({ value });
-const V2 = () => U(new THREE.Vector2()), V3 = () => U(new THREE.Vector3()), M3 = () => U(new THREE.Matrix3()), M4 = () => U(new THREE.Matrix4());
+const V2 = () => uVal(new THREE.Vector2());
+const V3 = () => uVal(new THREE.Vector3());
+const M3 = () => uVal(new THREE.Matrix3());
+const M4 = () => uVal(new THREE.Matrix4());
 const pixel = (r, g, b, a) => { const t = new THREE.DataTexture(new Uint8Array([r, g, b, a]), 1, 1); t.needsUpdate = true; return t; };
 
 export class PostFX {
-  constructor(renderer) {
+  constructor(renderer, tier = 'med') {
     this.renderer = renderer;
     perf.init(renderer);
     /**
@@ -163,7 +207,7 @@ export class PostFX {
       mist: 1, heat: 1, filmic: 1, wb: 1, clarity: 1, grade: 1, sharpen: 1, vignette: 1, grain: 1, chroma: 1,
     };
     this.flashExtra = 0;
-    this.tier = 'med';
+    this.tier = TIERS[tier] ? tier : 'med';
     this.wet = 0;                 // smoothed wetness so the glass dries gradually
     this.lastTime = 0; this.frame = 0; this.reset = true; this.taaValid = false; this.dofValid = false; this.jit = false;
     this.prevVP = new THREE.Matrix4(); this.prevPos = new THREE.Vector3(); this.prevSub = new THREE.Matrix4(); this.prevQuat = new THREE.Quaternion();
@@ -174,61 +218,99 @@ export class PostFX {
     this.quad = new FullscreenQuad();
     const T = TIERS[this.tier];
 
-    this.downFirst = fsMaterial(DOWN_FRAG, { tSrc: U(null), uTexel: V2() }, { defines: { FIRST: 1 } });
-    this.down = fsMaterial(DOWN_FRAG, { tSrc: U(null), uTexel: V2() }, { defines: { FIRST: 0 } });
-    this.up = fsMaterial(UP_FRAG, { tLow: U(null), tHigh: U(null), uTexel: V2(), uMix: U(0.6) });
-    this.uSun = V2(); this.uAspect = U(1); this.uRes = V2();
-    this.raysMat = fsMaterial(RAYS_FRAG, { tSrc: U(null), uSun: this.uSun, uAspect: this.uAspect, uSpan: U(1), uFirst: U(1) }, { defines: { RAY_STEPS: T.raySteps } });
-    this.streakMat = fsMaterial(STREAK_FRAG, { tSrc: U(null), uStep: V2(), uThreshold: U(0) });
+    const downFirstU = { tSrc: uTex(null), uTexel: V2() };
+    this.downFirst = fsMaterial(createDownFragment(downFirstU, { first: true }), downFirstU);
+    const downU = { tSrc: uTex(null), uTexel: V2() };
+    this.down = fsMaterial(createDownFragment(downU, { first: false }), downU);
+    const upU = { tLow: uTex(null), tHigh: uTex(null), uTexel: V2(), uMix: uVal(0.6) };
+    this.up = fsMaterial(createUpFragment(upU), upU);
+
+    this.uSun = V2(); this.uAspect = uVal(1); this.uRes = V2();
+    const raysU = { tSrc: uTex(null), uSun: this.uSun, uAspect: this.uAspect, uSpan: uVal(1), uFirst: uVal(1) };
+    this.raysMat = fsMaterial(createRaysFragment(raysU, { raySteps: T.raySteps }), raysU);
+    const streakU = { tSrc: uTex(null), uStep: V2(), uThreshold: uVal(0) };
+    this.streakMat = fsMaterial(createStreakFragment(streakU), streakU);
 
     // Depth passes share the depth texture and the projection.
-    this.uDepth = U(null); this.uProj = U(new THREE.Vector4()); this.uFrame = U(0);
-    this.aoMat = fsMaterial(AO_FRAG, { tDepth: this.uDepth, uProj: this.uProj, uRes: this.uRes, uFrame: this.uFrame }, { defines: { AO_SLICES: T.ao[0], AO_STEPS: T.ao[1] } });
-    this.sceneMat = fsMaterial(SCENE_FRAG, {
+    this.uDepth = uTexDepth(null); this.uProj = uVal(new THREE.Vector4()); this.uFrame = uVal(0);
+    const aoU = { tDepth: this.uDepth, uProj: this.uProj, uRes: this.uRes, uFrame: this.uFrame };
+    this.aoMat = fsMaterial(createAOFragment(aoU, { slices: T.ao[0], steps: T.ao[1] }), aoU);
+
+    const sceneU = {
       tDepth: this.uDepth, uProj: this.uProj, uRes: this.uRes, uFrame: this.uFrame,
-      tHdr: U(null), tScene: U(null), tAO: U(null), tCloud: U(null), tDetail: ENV.tDetail,
+      tHdr: uTex(null), tScene: uTex(null), tAO: uTex(null), tCloud: uTex(null), tDetail: ENV.tDetail,
       uCamRot: M3(), uCamRotInv: M3(), uPrevVP: M4(), uCamDelta: V3(), uCamPos: V3(), uSunCol: ENV.uSunCol,
       uSubInvRot: M3(), uSubDRot: M3(), uSubInvOff: V3(), uSubDOff: V3(), uBoxMin: V3(), uBoxMax: V3(),
-      uHeatA: U([new THREE.Vector4(), new THREE.Vector4()]), uHeatB: U([new THREE.Vector4(), new THREE.Vector4()]),
-      uTime: ENV.uTime, uWind: ENV.uWind, uFog: ENV.uFogDensity, uAO: U(1), uSSR: U(1), uHeat: U(0), uRough: U(1), uRigid: U(0),
-    }, { defines: { SSR_STEPS: T.ssr, AO_ON: T.ao[0] ? 1 : 0 } });
-    this.copyMat = fsMaterial('precision highp float;\nuniform sampler2D tSrc;\nin vec2 vUv;\nout vec4 outColor;\nvoid main() { outColor = texture(tSrc, vUv); }', { tSrc: U(null) });
-    this.taaMat = fsMaterial(TAA_FRAG, { tCur: U(null), tVel: U(null), tHist: U(null), tCloud: U(null), uRes: this.uRes, uBlend: U(0.1), uReset: U(1), uPrecip: U(0), uSubject: U(0), uJitter: V2() });
-    this.mbMat = fsMaterial(MBLUR_FRAG, { tSrc: U(null), tVel: U(null), uRes: this.uRes, uScale: U(0), uMaxPx: U(32), uFrame: this.uFrame }, { defines: { MB_TAPS: T.mb || 1 } });
-    this.uCoc = U(0); this.uMaxCoc = U(10);
-    this.focusMat = fsMaterial(FOCUS_FRAG, { tVel: U(null), tPrev: U(null), uRate: U(1), uAspect: this.uAspect });
-    this.tileMat = fsMaterial(TILE_FRAG, { tVel: U(null), tFocus: U(null), uRes: this.uRes, uCoc: this.uCoc, uMaxCoc: this.uMaxCoc });
-    this.dofMat = fsMaterial(DOF_FRAG, { tSrc: U(null), tVel: U(null), tTile: U(null), tFocus: U(null), uRes: this.uRes, uCoc: this.uCoc, uMaxCoc: this.uMaxCoc }, { defines: { DOF_TAPS: T.dof || 1 } });
+      uHeatA: uArr([new THREE.Vector4(), new THREE.Vector4()]), uHeatB: uArr([new THREE.Vector4(), new THREE.Vector4()]),
+      uTime: ENV.uTime, uWind: ENV.uWind, uFog: ENV.uFogDensity, uAO: uVal(1), uSSR: uVal(1), uHeat: uVal(0), uRough: uVal(1), uRigid: uVal(0),
+    };
+    this.sceneMat = fsMaterial(createSceneFragment(sceneU, { ssrSteps: T.ssr, aoOn: !!T.ao[0] }), sceneU);
 
-    this.finalMat = fsMaterial(FINAL_FRAG, {
-      tHdr: U(null), tBloom: U(null), tWide: U(null), tBlur: U(null), tDrop: U(null), tAvg: U(null), tRays: U(null),
-      tDof: U(this.black), tVel: U(this.black), tDirt: U(this.dirt), tStreak: U(this.black), tCloud: U(this.white),
-      uInset: M3(), uOutset: M3(), uSunCol: ENV.uSunCol, uWB: U(new THREE.Vector3(1, 1, 1)), uSun: this.uSun, uRes: this.uRes, uAspect: this.uAspect, uSunOn: U(0),
-      uTime: U(0), uExposure: U(0.64), uBloom: U(0.07), uGlow: U(0), uFlash: U(0), uRayGain: U(0), uFlare: U(1), uGlare: U(1),
-      tGlass: U(this.black), tGlassD: U(this.black), tDepth: U(this.black), uNF: V2(), uGlassOn: U(0), uAir: U(0),
-      uWet: U(0), uMist: U(0), uIce: U(0), uVignette: U(0.32), uChroma: U(0.005), uDistort: U(0.022),
-      uDofOn: U(0), uDeep: U(0), uDirt: U(0), uStreak: U(0), uHalation: U(0), uClarity: U(0), uGrade: U(1), uMurk: U(0),
-    }, { vertexShader: FINAL_VERT, defines: { CHROMA: T.chroma } });
+    const copyU = { tSrc: uTex(null) };
+    this.copyMat = fsMaterial(copyU.tSrc.sample(TSL.screenUV), copyU);
+
+    const taaU = {
+      tCur: uTex(null), tVel: uTex(null), tHist: uTex(null), tCloud: uTex(null),
+      uRes: this.uRes, uBlend: uVal(0.1), uReset: uVal(1), uPrecip: uVal(0), uSubject: uVal(0), uJitter: V2(),
+    };
+    this.taaMat = fsMaterial(createTAAFragment(taaU), taaU);
+
+    const mbU = { tSrc: uTex(null), tVel: uTex(null), uRes: this.uRes, uScale: uVal(0), uMaxPx: uVal(32), uFrame: this.uFrame };
+    this.mbMat = fsMaterial(createMBlurFragment(mbU, { taps: T.mb || 1 }), mbU);
+
+    this.uCoc = uVal(0); this.uMaxCoc = uVal(10);
+    const focusU = { tVel: uTex(null), tPrev: uTex(null), uRate: uVal(1), uAspect: this.uAspect };
+    this.focusMat = fsMaterial(createFocusFragment(focusU), focusU);
+    const tileU = { tVel: uTex(null), tFocus: uTex(null), uRes: this.uRes, uCoc: this.uCoc, uMaxCoc: this.uMaxCoc };
+    this.tileMat = fsMaterial(createTileFragment(tileU), tileU);
+    const dofU = { tSrc: uTex(null), tVel: uTex(null), tTile: uTex(null), tFocus: uTex(null), uRes: this.uRes, uCoc: this.uCoc, uMaxCoc: this.uMaxCoc };
+    this.dofMat = fsMaterial(createDOFFragment(dofU, { taps: T.dof || 1 }), dofU);
+
+    const finalU = {
+      tHdr: uTex(null), tBloom: uTex(null), tWide: uTex(null), tBlur: uTex(null), tDrop: uTex(null), tAvg: uTex(null), tRays: uTex(null),
+      tDof: uTex(this.black), tVel: uTex(this.black), tDirt: uTex(this.dirt), tStreak: uTex(this.black), tCloud: uTex(this.white),
+      uInset: M3(), uOutset: M3(), uSunCol: ENV.uSunCol, uWB: uVal(new THREE.Vector3(1, 1, 1)), uSun: this.uSun, uRes: this.uRes, uAspect: this.uAspect, uSunOn: uVal(0),
+      uTime: uVal(0), uExposure: uVal(0.64), uBloom: uVal(0.07), uGlow: uVal(0), uFlash: uVal(0), uRayGain: uVal(0), uFlare: uVal(1), uGlare: uVal(1),
+      tGlass: uTex(this.black), tGlassD: uTex(this.black), tDepth: uTexDepth(null), uNF: V2(), uGlassOn: uVal(0), uAir: uVal(0),
+      uWet: uVal(0), uMist: uVal(0), uIce: uVal(0), uVignette: uVal(0.32), uChroma: uVal(0.005), uDistort: uVal(0.022),
+      uDofOn: uVal(0), uDeep: uVal(0), uDirt: uVal(0), uStreak: uVal(0), uHalation: uVal(0), uClarity: uVal(0), uGrade: uVal(1), uMurk: uVal(0),
+    };
+    this.finalMat = fsMaterial(createFinalFragment(finalU, { chroma: T.chroma }), finalU);
+
     // The cockpit glazing, drawn as "where on the glass is this pixel" (see postfx-lens.js).
-    this.glassMat = new THREE.RawShaderMaterial({
-      glslVersion: THREE.GLSL3, vertexShader: GLASS_VERT, fragmentShader: GLASS_FRAG, uniforms: { tMask: U(null), uBase: U(-0.945) },
-      side: THREE.DoubleSide, depthTest: false, depthWrite: false,
+    const glassU = { tMask: uTex(null), uBase: uVal(-0.945) };
+    const glassNodes = createGlassNodes(glassU);
+    this.glassMat = tslMaterial({
+      vertexNode: glassNodes.vertexNode,
+      fragmentNode: glassNodes.fragmentNode,
+      uniforms: glassU,
+      side: THREE.DoubleSide,
+      depthTest: false,
+      depthWrite: false,
+      blending: THREE.NoBlending,
     });
-    this.glassMesh = null; this.glassFor = null; this.glassRT = null;
+    this.glassScene = null; this.glassMesh = null; this.glassFor = null; this.glassRT = null;
+
     this.debug = null;
-    this.debugMat = fsMaterial(DEBUG_FRAG, { tSrc: U(null), uScale: U(new THREE.Vector4(1, 1, 1, 1)) });
-    this.outMat = fsMaterial(OUT_FRAG, { tSrc: U(null), uTexel: V2(), uTime: U(0), uGrain: U(0.018), uSharp: U(0.14), uFxaa: U(1) });
+    const debugU = { tSrc: uTex(null), uScale: uVal(new THREE.Vector4(1, 1, 1, 1)) };
+    this.debugMat = fsMaterial(createDebugFragment(debugU), debugU);
+    const outU = { tSrc: uTex(null), uTexel: V2(), uTime: uVal(0), uGrain: uVal(0.018), uSharp: uVal(0.14), uFxaa: uVal(1) };
+    this.outMat = fsMaterial(createOutFragment(outU), outU);
     this.mips = []; this.ups = []; this.rays = []; this.extra = []; this.ldr = null; this.sceneRT = null;
   }
 
-  setQuality(tier) {
+  setQuality(tier, resize = true) {
     if (!TIERS[tier] || tier === this.tier) return;
     this.tier = tier;
-    const t = TIERS[tier], set = (m, d) => { Object.assign(m.defines, d); m.needsUpdate = true; };
-    set(this.finalMat, { CHROMA: t.chroma }); set(this.raysMat, { RAY_STEPS: t.raySteps });
-    set(this.aoMat, { AO_SLICES: t.ao[0], AO_STEPS: t.ao[1] }); set(this.sceneMat, { SSR_STEPS: t.ssr, AO_ON: t.ao[0] ? 1 : 0 });
-    set(this.mbMat, { MB_TAPS: t.mb || 1 }); set(this.dofMat, { DOF_TAPS: t.dof || 1 });
-    if (this.w) this.setSize(this.w, this.h);
+    const t = TIERS[tier];
+    const setFrag = (m, frag) => { m.fragmentNode = frag; m.needsUpdate = true; };
+    setFrag(this.finalMat, createFinalFragment(this.finalMat.uniforms, { chroma: t.chroma }));
+    setFrag(this.raysMat, createRaysFragment(this.raysMat.uniforms, { raySteps: t.raySteps }));
+    setFrag(this.aoMat, createAOFragment(this.aoMat.uniforms, { slices: t.ao[0], steps: t.ao[1] }));
+    setFrag(this.sceneMat, createSceneFragment(this.sceneMat.uniforms, { ssrSteps: t.ssr, aoOn: !!t.ao[0] }));
+    setFrag(this.mbMat, createMBlurFragment(this.mbMat.uniforms, { taps: t.mb || 1 }));
+    setFrag(this.dofMat, createDOFFragment(this.dofMat.uniforms, { taps: t.dof || 1 }));
+    if (resize && this.w) this.setSize(this.w, this.h);
   }
 
   setSize(w, h) {
@@ -246,12 +328,12 @@ export class PostFX {
       if (i < n - 1) this.ups.push(hdrTarget(...part(2 ** (i + 1))));
     }
     this.rays = [hdrTarget(...part(4)), hdrTarget(...part(4))];
-    this.ldr = new THREE.WebGLRenderTarget(w, h, { depthBuffer: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter });
-    this.glassRT = new THREE.WebGLRenderTarget(w, h, { type: THREE.HalfFloatType, count: 2, depthBuffer: false, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter });
-    this.sceneRT = null;
+    this.ldr = hdrTarget(w, h);                          // HalfFloat prevents 8-bit sky banding before sharpening & final TPDF dither
+    this.glassRT = null;                                 // allocated lazily on first rainy/icy cockpit frame (saves 33-132 MB VRAM)
+    this.sceneRT = this.aoRT = this.taa = this.mbRT = this.dofRT = this.tileRT = this.focus = this.streak = null;
     if (T.deep) {
       const near = { minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter };
-      this.sceneRT = new THREE.WebGLRenderTarget(w, h, { type: THREE.HalfFloatType, count: 2, depthBuffer: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter });
+      this.sceneRT = new THREE.RenderTarget(w, h, { type: THREE.HalfFloatType, count: 2, depthBuffer: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter });
       this.aoRT = hdrTarget(...part(2), near);
       this.taa = [hdrTarget(w, h), hdrTarget(w, h)];
       this.mbRT = hdrTarget(w, h);
@@ -274,6 +356,16 @@ export class PostFX {
       r.setRenderTarget(prev);
     } else { this.reset = true; this.taaValid = false; }
     carry?.dispose();
+  }
+
+  dispose() {
+    for (const t of [...this.mips, ...this.ups, ...this.rays, ...this.extra, this.ldr, this.glassRT]) t?.dispose();
+    this.mips = []; this.ups = []; this.rays = []; this.extra = [];
+    this.ldr = this.glassRT = this.sceneRT = this.aoRT = this.taa = this.mbRT = this.dofRT = this.tileRT = this.focus = this.streak = null;
+    this.glassScene = this.glassMesh = this.glassFor = this.boxFor = null;
+    for (const m of [this.downFirst, this.down, this.up, this.raysMat, this.streakMat, this.aoMat, this.sceneMat, this.taaMat, this.copyMat, this.mbMat, this.focusMat, this.tileMat, this.dofMat, this.finalMat, this.glassMat, this.debugMat, this.outMat]) m?.dispose();
+    this.black?.dispose(); this.white?.dispose(); this.dirt?.dispose();
+    this.quad?.dispose?.();
   }
 
   /** Forget temporal history (after a teleport). A camera jump of more than 400 m does this by itself. */
@@ -340,7 +432,7 @@ export class PostFX {
     const fu = this.finalMat.uniforms;
     let color = hdr, dofOn = false;
     perf.frame();
-
+    try {
     // Glass: wetness builds quickly and dries slowly, whichever view is up. Only the cockpit shows it:
     // the glazing is drawn from the pilot's eye so the final pass knows where on the glass each pixel is.
     const wetTarget = (fx.rain || 0) + (fx.snow || 0) * 0.3;
@@ -349,15 +441,23 @@ export class PostFX {
     const glassOn = !!(glass && cockpit > 0.5 && opts.depth && (this.wet > 0.004 || (fx.ice || 0) > 0.01));
     if (glassOn) {
       perf.begin('glass');
+      if (!this.glassRT) this.glassRT = new THREE.RenderTarget(w, h, { type: THREE.HalfFloatType, count: 2, depthBuffer: false, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter });
       if (this.glassFor !== glass) {
+        if (!this.glassScene) {
+          this.glassScene = new THREE.Scene();
+          this.glassScene.matrixAutoUpdate = false;
+          this.glassScene.matrixWorldAutoUpdate = false;
+        }
+        if (this.glassMesh) this.glassScene.remove(this.glassMesh);
         this.glassMesh = new THREE.Mesh(glass.geometry, this.glassMat);
         this.glassMesh.matrixAutoUpdate = false; this.glassMesh.matrixWorldAutoUpdate = false; this.glassMesh.frustumCulled = false;
+        this.glassScene.add(this.glassMesh);
         this.glassFor = glass;
       }
       this.glassMesh.matrixWorld.copy(glass.matrixWorld);
       this.glassMat.uniforms.tMask.value = glass.material.alphaMap;
       const alpha = r.getClearAlpha(); r.getClearColor(cTmp); r.setClearColor(0x000000, 0);
-      r.setRenderTarget(this.glassRT); r.render(this.glassMesh, camera);
+      r.setRenderTarget(this.glassRT); r.render(this.glassScene, camera);
       r.setClearColor(cTmp, alpha);
     }
     this.uFrame.value = T.taa && (fx.taa ?? 1) > 0 ? this.frame % 64 : 0;       // sampling patterns only move when something averages them
@@ -366,8 +466,7 @@ export class PostFX {
       this.uDepth.value = opts.depth;
       this.uProj.value.set(camera.near, camera.far, tanX, tanY);
       const aoOn = T.ao[0] > 0 && (fx.ao ?? 1) > 0;
-      perf.begin('ao');
-      if (aoOn) q.draw(r, this.aoMat, this.aoRT);
+      if (aoOn) { perf.begin('ao'); q.draw(r, this.aoMat, this.aoRT); }
 
       // Scene pass: occlusion, water reflections, exhaust heat; also writes motion and distance.
       perf.begin('scene fx');
@@ -392,7 +491,7 @@ export class PostFX {
         heat = (fx.heat ?? 1) * (1 - 0.65 * smoothstep(spd, 15, 55));
         const ex = fx.exhaust || EXHAUST;
         for (let i = 0; i < 2; i++) {
-          const A = su.uHeatA.value[i], B = su.uHeatB.value[i], e = ex[i];
+          const A = su.uHeatA.array[i], B = su.uHeatB.array[i], e = ex[i];
           A.w = 0;
           if (!e || !(heat > 0)) continue;
           vA.set(e[0], e[1], e[2]).applyMatrix4(sub.matrixWorld).applyMatrix4(camera.matrixWorldInverse);
@@ -400,8 +499,9 @@ export class PostFX {
           const len = e[3] || 3.4, wide = e[4] || 1;
           vB.set(e[0] * (e[3] ? 1 : 1.15), e[1] + (e[3] ? 0 : 0.12), e[2] + len).applyMatrix4(sub.matrixWorld).applyMatrix4(camera.matrixWorldInverse);
           if (-vA.z < camera.near + 0.3 || -vB.z < camera.near + 0.3) continue;
-          A.set(vA.x / (-vA.z * tanX) * 0.5 + 0.5, vA.y / (-vA.z * tanY) * 0.5 + 0.5, -vA.z, 0.2 * wide / (-vA.z * 2 * tanY));
-          B.set(vB.x / (-vB.z * tanX) * 0.5 + 0.5, vB.y / (-vB.z * tanY) * 0.5 + 0.5, -vB.z, 0.55 * wide / (-vB.z * 2 * tanY));
+          // Top-left screenUV: ndcY (+1 up) maps to 0.5 - ndcY * 0.5.
+          A.set(vA.x / (-vA.z * tanX) * 0.5 + 0.5, 0.5 - vA.y / (-vA.z * tanY) * 0.5, -vA.z, 0.2 * wide / (-vA.z * 2 * tanY));
+          B.set(vB.x / (-vB.z * tanX) * 0.5 + 0.5, 0.5 - vB.y / (-vB.z * tanY) * 0.5, -vB.z, 0.55 * wide / (-vB.z * 2 * tanY));
         }
       } else { su.uBoxMin.value.set(1, 1, 1); su.uBoxMax.value.set(-1, -1, -1); }
       su.uHeat.value = heat; su.uRigid.value = sub ? 0 : cockpit > 0.5 ? 4 : 38;
@@ -422,17 +522,14 @@ export class PostFX {
       } else this.taaValid = false;
 
       // Motion blur: how far things moved while the shutter was open. Not run at all when the longest streak the
-      // camera's own motion can draw is under half a pixel (parked, paused, or high above everything). The world
-      // stands still, so that streak is known without looking at the picture: the turn of the camera since the
-      // last frame, plus its travel seen at the nearest the scenery can be (fx.clearance), widened for the
-      // corners of the frame.
+      // camera's own motion can draw is under half a pixel (parked, paused, or high above everything).
       const shutter = (fx.motionBlur ?? 1) / 100, scale = dt > 1e-4 ? Math.min(shutter / dt, 4) : 0;
       const fpx = (h * 0.5) / tanY, wide = 1 + tanX * tanX + tanY * tanY;
       qA.setFromRotationMatrix(camera.matrixWorld);
       const streak = scale * fpx * wide * (reset ? 0 : qA.angleTo(this.prevQuat) + pos.distanceTo(this.prevPos) / Math.max(fx.clearance ?? 20, 1));
       this.prevQuat.copy(qA);
       this.mbRan = false;
-      if (T.mb && scale > 0 && !reset && streak >= 0.5) {
+      if (T.mb && scale > 0 && !reset && streak >= 1.2) {
         perf.begin('motion blur');
         this.mbRan = true;
         const mu = this.mbMat.uniforms;
@@ -443,8 +540,6 @@ export class PostFX {
 
       // Depth of field from a real lens: 24 mm of sensor height behind this field of view, f/4 by
       // day opening to f/2 at night. Outside the cockpit nothing is close enough to matter, so skip it.
-      // From the cockpit there is none: an eye refocuses wherever it looks, and the panel and the horizon
-      // must both be sharp.
       const fl = 0.012 / tanY, coc = (fl * fl) / (4 - 2 * ENV.uNight.value) / 0.024 * h * 0.5 * (fx.dof ?? 1);
       const nearest = sub ? Math.max(pos.distanceTo(vA.setFromMatrixPosition(sub.matrixWorld)) - 6, 3) : 12;
       dofOn = T.dof > 0 && cockpit < 0.5 && coc / nearest > 0.9;
@@ -465,29 +560,33 @@ export class PostFX {
     fu.tDof.value = dofOn ? this.dofRT.texture : this.black;
     fu.tVel.value = deep ? this.sceneRT.textures[1] : this.black;
 
-    // Bloom: walk down the mip chain, then back up blending each level in.
-    perf.begin('bloom');
-    let src = color, sw = w, sh = h;
-    for (let i = 0; i < this.mips.length; i++) {
-      const m = i === 0 ? this.downFirst : this.down;
-      m.uniforms.tSrc.value = src; m.uniforms.uTexel.value.set(1 / sw, 1 / sh);
-      q.draw(r, m, this.mips[i]);
-      src = this.mips[i].texture; sw = this.mips[i].width; sh = this.mips[i].height;
-    }
-    let low = this.mips[this.mips.length - 1];
-    for (let i = this.ups.length - 1; i >= 0; i--) {
-      const u = this.up.uniforms;
-      u.tLow.value = low.texture; u.tHigh.value = this.mips[i].texture; u.uTexel.value.set(1 / low.width, 1 / low.height);
-      u.uMix.value = i === 0 ? 0.72 : 0.62;
-      q.draw(r, this.up, this.ups[i]);
-      low = this.ups[i];
+    // Bloom: walk down the mip chain, then back up blending each level in (skip when every consumer is off).
+    const exposure = Math.max(fx.exposure ?? 0.64, 1e-4), streak = (fx.streak ?? 1) * 0.3;
+    const streakOn = deep && T.streak && streak > 0;
+    const bloomNeed = (fx.bloom ?? 0.07) > 0 || (fx.mist ?? 1) > 0 || (fx.dirt ?? 1) > 0 || (fx.halation ?? 1) > 0 || (fx.clarity ?? 1) > 0 || (fx.glare ?? 1) > 0 || streakOn || glassOn;
+    let low = null;
+    if (bloomNeed) {
+      perf.begin('bloom');
+      let src = color, sw = w, sh = h;
+      for (let i = 0; i < this.mips.length; i++) {
+        const m = i === 0 ? this.downFirst : this.down;
+        m.uniforms.tSrc.value = src; m.uniforms.uTexel.value.set(1 / sw, 1 / sh);
+        q.draw(r, m, this.mips[i]);
+        src = this.mips[i].texture; sw = this.mips[i].width; sh = this.mips[i].height;
+      }
+      low = this.mips[this.mips.length - 1];
+      for (let i = this.ups.length - 1; i >= 0; i--) {
+        const u = this.up.uniforms;
+        u.tLow.value = low.texture; u.tHigh.value = this.mips[i].texture; u.uTexel.value.set(1 / low.width, 1 / low.height);
+        u.uMix.value = i === 0 ? 0.72 : 0.62;
+        q.draw(r, this.up, this.ups[i]);
+        low = this.ups[i];
+      }
     }
 
     // Anamorphic streak: the very brightest light, smeared sideways twice.
-    const exposure = fx.exposure ?? 0.64, streak = (fx.streak ?? 1) * 0.3;
-    const streakOn = deep && T.streak && streak > 0;
-    perf.begin('streak, rays');
     if (streakOn) {
+      perf.begin('streak, rays');
       const st = this.streakMat.uniforms, sx = 1 / this.streak[0].width;
       st.tSrc.value = this.mips[2].texture; st.uStep.value.set(sx * 1.5, 0); st.uThreshold.value = 2.2 / exposure; q.draw(r, this.streakMat, this.streak[0]);
       st.tSrc.value = this.streak[0].texture; st.uStep.value.set(sx * 6, 0); st.uThreshold.value = 0; q.draw(r, this.streakMat, this.streak[1]);
@@ -499,7 +598,8 @@ export class PostFX {
     const fogD = ENV.uFogDensity.value;
     if (vA.z < -0.02) {
       const nx = (vA.x * pe[0]) / -vA.z, ny = (vA.y * pe[5]) / -vA.z;
-      this.uSun.value.set(nx * 0.5 + 0.5, ny * 0.5 + 0.5);
+      // Top-left screenUV: ndcY (+1 up) maps to 0.5 - ny * 0.5.
+      this.uSun.value.set(nx * 0.5 + 0.5, 0.5 - ny * 0.5);
       const off = Math.max(Math.abs(nx), Math.abs(ny));
       sunOn = 1 - smoothstep(off, 1.0, 1.5);
       // Shafts need haze to show up in: more in murk, and when the sun is low and the light path long.
@@ -507,15 +607,16 @@ export class PostFX {
       const haze = clamp(fogD / 0.00012, 0.3, 1.8), lowSun = 1 + 0.3 * (1 - smoothstep(ENV.uSunDir.value.y, 0.05, 0.45));
       rayGain = (1 - smoothstep(off, 1.1, 2.2)) * haze * lowSun * 0.44 * Math.min(lum, 1.5) * (fx.rays ?? 1);
     }
-    if (rayGain > 0.003) {
+    if (rayGain > 0.015) {
+      if (!streakOn) perf.begin('streak, rays');
       const ru = this.raysMat.uniforms;
       ru.tSrc.value = color; ru.uSpan.value = 0.9; ru.uFirst.value = 1; q.draw(r, this.raysMat, this.rays[0]);
       ru.tSrc.value = this.rays[0].texture; ru.uSpan.value = 0.9 / T.raySteps; ru.uFirst.value = 0; q.draw(r, this.raysMat, this.rays[1]);
     } else rayGain = 0;
 
     const nm = this.mips.length;
-    fu.tHdr.value = color; fu.tBloom.value = low.texture; fu.tWide.value = this.ups[Math.min(2, this.ups.length - 1)].texture;
-    fu.tBlur.value = this.mips[1].texture; fu.tDrop.value = this.mips[Math.min(3, nm - 1)].texture; fu.tAvg.value = this.mips[nm - 1].texture;
+    fu.tHdr.value = color; fu.tBloom.value = low ? low.texture : this.black; fu.tWide.value = low ? this.ups[Math.min(2, this.ups.length - 1)].texture : this.black;
+    fu.tBlur.value = low ? this.mips[1].texture : color; fu.tDrop.value = low ? this.mips[Math.min(3, nm - 1)].texture : color; fu.tAvg.value = low ? this.mips[nm - 1].texture : this.black;
     fu.tRays.value = this.rays[1].texture; fu.tStreak.value = streakOn ? this.streak[1].texture : this.black;
     fu.uSunOn.value = sunOn; fu.uRayGain.value = rayGain; fu.uFlare.value = fx.flare ?? 1; fu.uGlare.value = fx.glare ?? 1;
     fu.uTime.value = time; fu.uExposure.value = exposure; fu.uBloom.value = fx.bloom ?? 0.07;
@@ -525,7 +626,7 @@ export class PostFX {
     fu.uFlash.value = Math.max(fx.flash || 0, this.flashExtra);
     fu.uGlassOn.value = glassOn ? 1 : 0; fu.uAir.value = spd; fu.uNF.value.set(camera.near, camera.far);
     fu.tGlass.value = glassOn ? this.glassRT.textures[0] : this.black; fu.tGlassD.value = glassOn ? this.glassRT.textures[1] : this.black;
-    fu.tDepth.value = glassOn ? opts.depth : this.black;
+    fu.tDepth.value = glassOn ? opts.depth : null;
     fu.uWet.value = this.wet; fu.uMist.value = this.wet * 0.22; fu.uIce.value = fx.ice || 0;
     // Barrel distortion and color fringes belong to a camera lens. From the pilot's seat they would only soften
     // and fringe the panel (every pixel resampled off-center), so the cockpit view has neither.
@@ -535,8 +636,8 @@ export class PostFX {
     fu.uDirt.value = 0.6 * (fx.dirt ?? 1); fu.uStreak.value = streak; fu.uHalation.value = 0.1 * (fx.halation ?? 1);
     fu.uClarity.value = 0.14 * (fx.clarity ?? 1); fu.uGrade.value = fx.grade ?? 1;
     // White balance: lean a third of the way toward neutralizing the light that is falling on the scene.
-    const sc = ENV.uSunCol.value, sk = ENV.uAmbSky.value, lum = (c) => c.r * 0.2126 + c.g * 0.7152 + c.b * 0.0722;
-    const ls = Math.max(lum(sc), 1e-5), lk = Math.max(lum(sk), 1e-5), s = 0.3 * (fx.wb ?? 1);
+    const sc = ENV.uSunCol.value, sk = ENV.uAmbSky.value;
+    const ls = Math.max(lumRGB(sc), 1e-5), lk = Math.max(lumRGB(sk), 1e-5), s = 0.3 * (fx.wb ?? 1);
     const wb = fu.uWB.value.set(1, 1, 1);
     if (s > 0) {
       wb.set(Math.pow(Math.max(0.5 * (sc.r / ls + sk.r / lk), 0.05), -s), Math.pow(Math.max(0.5 * (sc.g / ls + sk.g / lk), 0.05), -s), Math.pow(Math.max(0.5 * (sc.b / ls + sk.b / lk), 0.05), -s));
@@ -556,7 +657,7 @@ export class PostFX {
     xu.uFxaa.value = deep && T.taa && (fx.taa ?? 1) > 0 ? 0 : 1;      // edges come out of the temporal filter already smooth
     perf.begin('out');
     q.draw(r, this.outMat, target);
-    perf.end();
+    } finally { perf.end(); }
     if (this.debug && deep) {
       const view = {
         ao: [this.aoRT.texture, 1, 1, 1, 2], vel: [this.sceneRT.textures[1], 40, 40, 1],

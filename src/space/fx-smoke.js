@@ -40,7 +40,11 @@
 // far from the world's origin. No pow() of anything that can be negative, no unguarded normalize or
 // division: Apple's GPUs are a target.
 
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import * as TSL from 'three/tsl';
+import { uVal, uTex, tslMaterial } from '../render/tsl.js';
+import { ENV } from '../core/env.js';
+import { smoothstep as smooth } from '../core/noise.js';
 
 /** Live puffs allowed, emission rate against 'high', screens of overdraw allowed, frames between shadow passes, and whether solid smoke is written to the depth buffer. */
 export const SMOKE_QUALITY = {
@@ -122,107 +126,148 @@ function noiseTexture() {
 
 // ---------------------------------------------------------------- shaders
 
-const VS = /* glsl */`
-attribute vec4 aPos;       // center relative to the mesh (which sits at the camera), radius
-attribute vec4 aLook;      // height of the ground under it (same frame), turn, boil phase, opacity
-attribute vec4 aTint;      // albedo, and how much of the sun reaches it through the rest of the cloud
-attribute vec4 aKind;      // own heat, seed, softness (ice: glint), kind (0 a puff, 1 an ice flake)
-attribute vec4 aLight;     // the direction the puff takes its sunlight from (world, packed 0..1): the sun's, or the sun's across a column's axis
-uniform vec3 uSunDir, uFlamePos;
-uniform float uFlameR2;
-varying vec2 vUv;
-varying vec4 vN0, vN1, vLook, vTint, vFlame;
-varying vec3 vSun, vSunT, vUp, vView, vMisc;
-#include <fog_pars_vertex>
-vec2 hash2(float n) { return fract(sin(vec2(n, n + 7.31)) * vec2(437.585, 225.781)); }
-void main() {
-  float size = aPos.w;
-  vec4 mvPosition = modelViewMatrix * vec4(aPos.xyz, 1.0);
-  float dist = length(mvPosition.xyz);
-  bool ice = aKind.w > 0.5;
-  float nearby = ice ? 1.0 : smoothstep(0.3 * size + 1.5, size + 5.0, dist), a = aLook.w * nearby;      // gone before it can fill the screen
-  float soft = max(aKind.z, 1.0 - nearby);                                                               // (and going as mist, not as a disk)
-  float cs = cos(aLook.y), sn = sin(aLook.y);
-  vec2 c = position.xy, off = c * size;
-  if (ice) { c.y *= 0.25 + 0.75 * abs(cos(aLook.z)); off = vec2(c.x * cs - c.y * sn, c.x * sn + c.y * cs) * size; }      // a flat flake, tumbling
-  mvPosition.xy += off;
-  #ifdef DEPTH_ONLY
-  bool skip = ice || a < 0.55 || soft > 0.7;                 // only what is solid enough to hide things goes into the depth buffer
-  #else
-  bool skip = a < 0.004;
-  #endif
-  gl_Position = skip ? vec4(2.0, 2.0, 2.0, 1.0) : projectionMatrix * mvPosition;
-  vUv = position.xy;
-  // height of this corner above the ground under the puff, in radii
-  vMisc = vec3((aPos.y + viewMatrix[1].x * off.x + viewMatrix[1].y * off.y - aLook.x) / max(size, 0.01), cs, sn);
-  // two copies of the noise, half a cycle apart, each growing out from the middle and then swapped for a fresh patch
-  float ph = aLook.z, seed = aKind.y, f0 = fract(ph), f1 = fract(ph + 0.5), sc = 0.2 + 0.09 * seed;
-  vN0 = vec4(hash2(floor(ph) + seed * 251.0), sc * (1.15 - 0.3 * f0), 1.0 - abs(2.0 * f0 - 1.0));
-  vN1 = vec4(hash2(floor(ph + 0.5) + seed * 251.0 + 37.0), sc * (1.15 - 0.3 * f1), 1.0 - abs(2.0 * f1 - 1.0));
-  vLook = vec4(a, ice ? aKind.z : soft, aKind.x * 4.0, aKind.w);
-  vTint = aTint;
-  mat3 V = mat3(viewMatrix);
-  vSun = V * (aLight.xyz * 2.0 - 1.0); vSunT = V * uSunDir; vUp = viewMatrix[1].xyz; vView = mvPosition.xyz;
-  vec3 toF = V * (uFlamePos - aPos.xyz);
-  float d2 = dot(toF, toF);
-  vFlame = vec4(toF * inversesqrt(max(d2, 1.0)), uFlameR2 / (d2 + uFlameR2 + 1.0));
-  #include <fog_vertex>
-}`;
+const smokeHash2 = (n) => TSL.fract(TSL.sin(TSL.vec2(n, n.add(7.31))).mul(TSL.vec2(437.585, 225.781)));
 
-const FS = /* glsl */`
-uniform sampler2D uNoise;
-uniform vec3 uSunColor, uAmbient, uBounce, uFlameColor, uHeatColor;
-uniform vec4 uShade;       // direct sun, fill, sky, own heat
-varying vec2 vUv;
-varying vec4 vN0, vN1, vLook, vTint, vFlame;
-varying vec3 vSun, vSunT, vUp, vView, vMisc;
-#include <fog_pars_fragment>
-void main() {
-  float r2 = dot(vUv, vUv), A = vLook.x;
-  if (r2 >= 1.0 || A < 0.004) discard;
-  float ball = 1.0 - r2, sh = vTint.a;
-  vec2 q = vec2(vUv.x * vMisc.y - vUv.y * vMisc.z, vUv.x * vMisc.z + vUv.y * vMisc.y);
-  vec4 n = texture2D(uNoise, q * vN0.z + vN0.xy) * vN0.w + texture2D(uNoise, q * vN1.z + vN1.xy) * vN1.w;
-  n = 0.5 + (n - 0.5) * inversesqrt(max(vN0.w * vN0.w + vN1.w * vN1.w, 0.25));      // (a cross-fade flattens the contrast midway: put it back)
-  vec3 S = normalize(vSunT + vec3(0.0, 0.0, 1.0e-5));
-  vec3 col; float alpha;
-  if (vLook.w > 0.5) {
-    // a sheet of frost: an angular flake, bright when it turns its face to the sun
-    float d = max(abs(vUv.x) * 0.85 + abs(vUv.y) * 0.5, abs(vUv.y) * 0.95) + (n.a - 0.5) * 0.5;
-    alpha = A * (1.0 - smoothstep(0.62, 0.8, d));
-    col = vTint.rgb * (uSunColor * uShade.x * sh * (0.3 + 1.1 * vLook.y) + uAmbient * uShade.z + uFlameColor * vFlame.w);
-  } else {
-    float soft = vLook.y, bil = clamp(n.r, 0.0, 1.0);
-    // the silhouette: lobes where the billows stand proud, bays between them; crisp when fresh, feathered when old
-    float edge = ball - mix(0.6, 0.04, bil) * mix(1.0, 0.7, soft);
-    alpha = smoothstep(0.0, mix(0.07, 0.75, soft), edge);
-    alpha *= mix(1.0, smoothstep(0.2, 0.7, n.a + 0.35 * ball), soft * 0.8);
-    alpha *= smoothstep(0.0, 0.3, vMisc.x + (bil - 0.5) * 0.15) * A;      // into the ground
-    #ifdef DEPTH_ONLY
-    if (alpha < 0.5) discard;
-    gl_FragColor = vec4(0.0);
-    return;
-    #endif
-    if (alpha < 0.004) discard;
-    vec2 g = (n.gb - 0.5) * 2.0, gq = vec2(g.x * vMisc.y + g.y * vMisc.z, g.y * vMisc.y - g.x * vMisc.z);
-    vec3 N = normalize(vec3(vUv * 0.8 - gq * mix(1.0, 0.35, soft), sqrt(max(ball, 0.0)) * 0.75 + 0.3));
-    float crev = mix(mix(0.42, 1.0, smoothstep(0.1, 0.7, bil)), 1.0, soft * 0.6);
-    float wrap = clamp((dot(N, vSun) + 0.85 - 0.35 * min(length(vSun), 1.0)) / 1.5, 0.0, 1.0);      // (a column lit along its length has no dark side)
-    float sky = 0.5 + 0.5 * dot(N, normalize(vUp + vec3(0.0, 1.0e-5, 0.0)));
-    vec3 light = uSunColor * (uShade.x * mix(0.2, 1.0, wrap * wrap) * (0.25 + 0.75 * crev) * sh + uShade.y * (0.45 + 0.55 * sqrt(max(sh, 0.0))))
-      + uAmbient * uShade.z * (0.5 + 0.5 * sky) * (0.65 + 0.35 * sh) * (0.6 + 0.4 * crev) + uBounce * (1.0 - sky);
-    light += uFlameColor * vFlame.w * (0.35 + 0.65 * clamp(dot(N, vFlame.xyz) * 0.5 + 0.5, 0.0, 1.0)) * (0.4 + 0.6 * crev);
-    // toward the sun the thin rim of a puff lights up
-    float fs = max(dot(normalize(vView + vec3(0.0, 0.0, -1.0e-5)), S), 0.0); fs *= fs; fs *= fs; fs *= fs;
-    light += uSunColor * uShade.x * fs * (1.0 - smoothstep(0.0, 0.5, edge)) * sh * 1.3;
-    col = vTint.rgb * light + uHeatColor * uShade.w * vLook.z * (0.2 + 0.8 * bil * bil) * (0.4 + 0.6 * ball);
-  }
-  gl_FragColor = vec4(col, alpha);
-  #include <fog_fragment>
-  gl_FragColor.rgb *= alpha;
-  #include <tonemapping_fragment>
-  #include <colorspace_fragment>
-}`;
+function createSmokeMaterial(U, depthOnly = false) {
+  const aPos = TSL.attribute('aPos', 'vec4');
+  const aLook = TSL.attribute('aLook', 'vec4');
+  const aTint = TSL.attribute('aTint', 'vec4');
+  const aKind = TSL.attribute('aKind', 'vec4');
+  const aLight = TSL.attribute('aLight', 'vec4');
+  const pos = TSL.positionLocal;
+
+  const size = aPos.w;
+  const mvBase = TSL.modelViewMatrix.mul(TSL.vec4(aPos.xyz, 1.0));
+  const dist = TSL.length(mvBase.xyz);
+  const ice = aKind.w.greaterThan(0.5);
+  const nearby = TSL.select(ice, TSL.float(1.0), TSL.smoothstep(size.mul(0.3).add(1.5), size.add(5.0), dist));
+  const a = aLook.w.mul(nearby);
+  const soft = TSL.max(aKind.z, TSL.float(1.0).sub(nearby));
+  const cs = TSL.cos(aLook.y), sn = TSL.sin(aLook.y);
+  const cIceY = pos.y.mul(TSL.float(0.25).add(TSL.abs(TSL.cos(aLook.z)).mul(0.75)));
+  const offIce = TSL.vec2(pos.x.mul(cs).sub(cIceY.mul(sn)), pos.x.mul(sn).add(cIceY.mul(cs))).mul(size);
+  const off = TSL.select(ice, offIce, pos.xy.mul(size));
+  const mvPosition = TSL.vec4(mvBase.xy.add(off), mvBase.z, mvBase.w);
+  const skip = depthOnly
+    ? ice.or(a.lessThan(0.55)).or(soft.greaterThan(0.7))
+    : a.lessThan(0.004);
+  const vert = TSL.select(skip, TSL.vec4(2.0, 2.0, 2.0, 1.0), TSL.cameraProjectionMatrix.mul(mvPosition));
+
+  const viewCol1 = TSL.cameraViewMatrix.mul(TSL.vec4(0.0, 1.0, 0.0, 0.0)).xyz;
+  const ph = aLook.z, seed = aKind.y;
+  const f0 = TSL.fract(ph), f1 = TSL.fract(ph.add(0.5));
+  const sc = TSL.float(0.2).add(seed.mul(0.09));
+
+  const vUv = TSL.varying(pos.xy, 'vSmUv');
+  const vMisc = TSL.varying(
+    TSL.vec3(aPos.y.add(viewCol1.x.mul(off.x)).add(viewCol1.y.mul(off.y)).sub(aLook.x).div(TSL.max(size, 0.01)), cs, sn),
+    'vSmMisc'
+  );
+  const vN0 = TSL.varying(
+    TSL.vec4(smokeHash2(TSL.floor(ph).add(seed.mul(251.0))), sc.mul(TSL.float(1.15).sub(f0.mul(0.3))), TSL.float(1.0).sub(TSL.abs(f0.mul(2.0).sub(1.0)))),
+    'vSmN0'
+  );
+  const vN1 = TSL.varying(
+    TSL.vec4(smokeHash2(TSL.floor(ph.add(0.5)).add(seed.mul(251.0)).add(37.0)), sc.mul(TSL.float(1.15).sub(f1.mul(0.3))), TSL.float(1.0).sub(TSL.abs(f1.mul(2.0).sub(1.0)))),
+    'vSmN1'
+  );
+  const vLook = TSL.varying(TSL.vec4(a, TSL.select(ice, aKind.z, soft), aKind.x.mul(4.0), aKind.w), 'vSmLook');
+  const vTint = TSL.varying(aTint, 'vSmTint');
+
+  const V = TSL.mat3(TSL.cameraViewMatrix);
+  const vSun = depthOnly ? null : TSL.varying(V.mul(aLight.xyz.mul(2.0).sub(1.0)), 'vSmSun');
+  const vSunT = depthOnly ? null : TSL.varying(V.mul(U.uSunDir), 'vSmSunT');
+  const vUp = depthOnly ? null : TSL.varying(viewCol1, 'vSmUp');
+  const vView = depthOnly ? null : TSL.varying(mvPosition.xyz, 'vSmView');
+  const toF = V.mul(U.uFlamePos.sub(aPos.xyz));
+  const d2 = TSL.dot(toF, toF);
+  const vFlame = depthOnly ? null : TSL.varying(
+    TSL.vec4(toF.mul(TSL.inverseSqrt(TSL.max(d2, 1.0))), U.uFlameR2.div(d2.add(U.uFlameR2).add(1.0))),
+    'vSmFlame'
+  );
+  const vFogDepth = depthOnly ? null : TSL.varying(mvPosition.z.negate(), 'vSmFogDepth');
+
+  const frag = TSL.Fn(() => {
+    const r2 = TSL.dot(vUv, vUv), A = vLook.x;
+    TSL.If(r2.greaterThanEqual(1.0).or(A.lessThan(0.004)), () => { TSL.Discard(); });
+    const ball = TSL.float(1.0).sub(r2);
+    const q = TSL.vec2(vUv.x.mul(vMisc.y).sub(vUv.y.mul(vMisc.z)), vUv.x.mul(vMisc.z).add(vUv.y.mul(vMisc.y)));
+    const nRaw = U.uNoise.sample(q.mul(vN0.z).add(vN0.xy)).mul(vN0.w)
+      .add(U.uNoise.sample(q.mul(vN1.z).add(vN1.xy)).mul(vN1.w));
+    const n = TSL.float(0.5).add(nRaw.sub(0.5).mul(TSL.inverseSqrt(TSL.max(vN0.w.mul(vN0.w).add(vN1.w.mul(vN1.w)), 0.25))));
+
+    if (depthOnly) {
+      TSL.If(vLook.w.greaterThan(0.5), () => { TSL.Discard(); });
+      const softF = vLook.y, bil = TSL.clamp(n.r, 0.0, 1.0);
+      const edge = ball.sub(TSL.mix(0.6, 0.04, bil).mul(TSL.mix(1.0, 0.7, softF)));
+      const alpha = TSL.smoothstep(0.0, TSL.mix(0.07, 0.75, softF), edge)
+        .mul(TSL.mix(1.0, TSL.smoothstep(0.2, 0.7, n.a.add(ball.mul(0.35))), softF.mul(0.8)))
+        .mul(TSL.smoothstep(0.0, 0.3, vMisc.x.add(bil.sub(0.5).mul(0.15))))
+        .mul(A);
+      TSL.If(alpha.lessThan(0.5), () => { TSL.Discard(); });
+      return TSL.vec4(0.0);
+    }
+
+    const sh = vTint.a;
+    const S = TSL.normalize(vSunT.add(TSL.vec3(0.0, 0.0, 1.0e-5)));
+    const col = TSL.vec3(0.0).toVar();
+    const alpha = TSL.float(0.0).toVar();
+
+    TSL.If(vLook.w.greaterThan(0.5), () => {
+      // a sheet of frost: an angular flake, bright when it turns its face to the sun
+      const d = TSL.max(TSL.abs(vUv.x).mul(0.85).add(TSL.abs(vUv.y).mul(0.5)), TSL.abs(vUv.y).mul(0.95)).add(n.a.sub(0.5).mul(0.5));
+      alpha.assign(A.mul(TSL.float(1.0).sub(TSL.smoothstep(0.62, 0.8, d))));
+      col.assign(vTint.rgb.mul(
+        U.uSunColor.mul(U.uShade.x).mul(sh).mul(TSL.float(0.3).add(vLook.y.mul(1.1)))
+          .add(U.uAmbient.mul(U.uShade.z))
+          .add(U.uFlameColor.mul(vFlame.w))
+      ));
+    }).Else(() => {
+      const softF = vLook.y, bil = TSL.clamp(n.r, 0.0, 1.0);
+      const edge = ball.sub(TSL.mix(0.6, 0.04, bil).mul(TSL.mix(1.0, 0.7, softF)));
+      const a0 = TSL.smoothstep(0.0, TSL.mix(0.07, 0.75, softF), edge)
+        .mul(TSL.mix(1.0, TSL.smoothstep(0.2, 0.7, n.a.add(ball.mul(0.35))), softF.mul(0.8)))
+        .mul(TSL.smoothstep(0.0, 0.3, vMisc.x.add(bil.sub(0.5).mul(0.15))))
+        .mul(A);
+      TSL.If(a0.lessThan(0.004), () => { TSL.Discard(); });
+      alpha.assign(a0);
+      const g = n.gb.sub(0.5).mul(2.0);
+      const gq = TSL.vec2(g.x.mul(vMisc.y).add(g.y.mul(vMisc.z)), g.y.mul(vMisc.y).sub(g.x.mul(vMisc.z)));
+      const N = TSL.normalize(TSL.vec3(vUv.mul(0.8).sub(gq.mul(TSL.mix(1.0, 0.35, softF))), TSL.sqrt(TSL.max(ball, 0.0)).mul(0.75).add(0.3)));
+      const crev = TSL.mix(TSL.mix(0.42, 1.0, TSL.smoothstep(0.1, 0.7, bil)), 1.0, softF.mul(0.6));
+      const wrap = TSL.clamp(TSL.dot(N, vSun).add(0.85).sub(TSL.min(TSL.length(vSun), 1.0).mul(0.35)).div(1.5), 0.0, 1.0);
+      const sky = TSL.float(0.5).add(TSL.dot(N, TSL.normalize(vUp.add(TSL.vec3(0.0, 1.0e-5, 0.0)))).mul(0.5));
+      const light = U.uSunColor.mul(
+        U.uShade.x.mul(TSL.mix(0.2, 1.0, wrap.mul(wrap))).mul(TSL.float(0.25).add(crev.mul(0.75))).mul(sh)
+          .add(U.uShade.y.mul(TSL.float(0.45).add(TSL.sqrt(TSL.max(sh, 0.0)).mul(0.55))))
+      )
+        .add(U.uAmbient.mul(U.uShade.z).mul(TSL.float(0.5).add(sky.mul(0.5))).mul(TSL.float(0.65).add(sh.mul(0.35))).mul(TSL.float(0.6).add(crev.mul(0.4))))
+        .add(U.uBounce.mul(TSL.float(1.0).sub(sky)))
+        .add(U.uFlameColor.mul(vFlame.w).mul(TSL.float(0.35).add(TSL.clamp(TSL.dot(N, vFlame.xyz).mul(0.5).add(0.5), 0.0, 1.0).mul(0.65))).mul(TSL.float(0.4).add(crev.mul(0.6))))
+        .toVar();
+      // toward the sun the thin rim of a puff lights up
+      const fs0 = TSL.max(TSL.dot(TSL.normalize(vView.add(TSL.vec3(0.0, 0.0, -1.0e-5))), S), 0.0);
+      const fs2 = fs0.mul(fs0), fs4 = fs2.mul(fs2), fs8 = fs4.mul(fs4);
+      light.addAssign(U.uSunColor.mul(U.uShade.x).mul(fs8).mul(TSL.float(1.0).sub(TSL.smoothstep(0.0, 0.5, edge))).mul(sh).mul(1.3));
+      col.assign(vTint.rgb.mul(light).add(U.uHeatColor.mul(U.uShade.w).mul(vLook.z).mul(TSL.float(0.2).add(bil.mul(bil).mul(0.8))).mul(TSL.float(0.4).add(ball.mul(0.6)))));
+    });
+
+    // Apply scene exponential fog before premultiplying alpha (matches FogExp2 density = ENV.uFogDensity * 0.8)
+    const fogD = ENV.uFogDensity.mul(0.8);
+    const fogFactor = TSL.float(1.0).sub(TSL.exp(fogD.mul(fogD).mul(vFogDepth).mul(vFogDepth).negate()));
+    col.assign(TSL.mix(col, ENV.uFogCol, fogFactor));
+    return TSL.vec4(col.mul(alpha), alpha);
+  })();
+
+  const mat = depthOnly
+    ? tslMaterial({ vertexNode: vert, fragmentNode: frag, fog: false, transparent: true, depthWrite: true, colorWrite: false })
+    : tslMaterial({
+        vertexNode: vert, fragmentNode: frag, fog: false, transparent: true, depthWrite: false,
+        blending: THREE.CustomBlending, blendEquation: THREE.AddEquation, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,
+      });
+  mat.uniforms = U;
+  return mat;
+}
 
 // ---------------------------------------------------------------- the field
 
@@ -236,7 +281,6 @@ export const PUFF = {
 };
 
 const fsin = (x) => { x -= Math.floor(x); return x < 0.5 ? 16 * x * (0.5 - x) : -16 * (x - 0.5) * (1 - x); };      // a parabola's worth of sine, period 1
-const smooth = (a, b, x) => { const t = Math.max(0, Math.min(1, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
 const HBITS = 16, HSIZE = 1 << HBITS, CELLS = [10, 26, 68];
 
 export class SmokeField {
@@ -268,24 +312,25 @@ export class SmokeField {
     this.aPos = attr('aPos', Float32Array, false); this.aLook = attr('aLook', Float32Array, false);
     this.aTint = attr('aTint', Uint8ClampedArray, true); this.aKind = attr('aKind', Uint8ClampedArray, true); this.aLight = attr('aLight', Uint8ClampedArray, true);      // (clamped: a value a hair over 1 must not wrap round to black)
     geo.instanceCount = 0;
-    this.uniforms = THREE.UniformsUtils.merge([THREE.UniformsLib.fog, {
-      uSunDir: { value: new THREE.Vector3(0.3, 0.8, 0.5).normalize() }, uSunColor: { value: new THREE.Vector3(1.4, 1.4, 1.4) }, uAmbient: { value: new THREE.Vector3(0.3, 0.4, 0.55) },
-      uBounce: { value: new THREE.Vector3(0.05, 0.05, 0.04) }, uFlamePos: { value: new THREE.Vector3() }, uFlameR2: { value: 3600 }, uFlameColor: { value: new THREE.Vector3() },
-      uHeatColor: { value: new THREE.Vector3(5, 1.9, 0.45) }, uShade: { value: new THREE.Vector4(1, 0.13, 1, 1) },
-    }]);
-    this.uniforms.uNoise = { value: noiseTexture() };
-    this.material = new THREE.ShaderMaterial({
-      uniforms: this.uniforms, vertexShader: VS, fragmentShader: FS, fog: true, transparent: true, depthWrite: false,
-      blending: THREE.CustomBlending, blendEquation: THREE.AddEquation, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,
-    });
+    this.uniforms = {
+      uSunDir: uVal(new THREE.Vector3(0.3, 0.8, 0.5).normalize()),
+      uSunColor: uVal(new THREE.Vector3(1.4, 1.4, 1.4)),
+      uAmbient: uVal(new THREE.Vector3(0.3, 0.4, 0.55)),
+      uBounce: uVal(new THREE.Vector3(0.05, 0.05, 0.04)),
+      uFlamePos: uVal(new THREE.Vector3()),
+      uFlameR2: uVal(3600),
+      uFlameColor: uVal(new THREE.Vector3()),
+      uHeatColor: uVal(new THREE.Vector3(5, 1.9, 0.45)),
+      uShade: uVal(new THREE.Vector4(1, 0.13, 1, 1)),
+      uNoise: uTex(noiseTexture()),
+    };
+    this.material = createSmokeMaterial(this.uniforms, false);
     this.mesh = new THREE.Mesh(geo, this.material);
     this.mesh.frustumCulled = false; this.mesh.renderOrder = 5; this.mesh.name = 'smoke';
     // The same puffs again, depth only, after the color: where the smoke is solid it goes into the depth buffer, so
     // what is drawn or worked out afterwards from depth (the flame behind it, the weather's clouds, focus, motion blur)
     // takes it for the surface it looks like.
-    this.depthMaterial = new THREE.ShaderMaterial({
-      uniforms: this.uniforms, vertexShader: VS, fragmentShader: FS, defines: { DEPTH_ONLY: 1 }, fog: false, transparent: true, depthWrite: true, colorWrite: false,
-    });
+    this.depthMaterial = createSmokeMaterial(this.uniforms, true);
     this.depthMesh = new THREE.Mesh(geo, this.depthMaterial);
     this.depthMesh.frustumCulled = false; this.depthMesh.renderOrder = 6; this.depthMesh.name = 'smoke depth';
     // The camera this was last drawn with: the next frame's overdraw estimate is made against it.
@@ -366,7 +411,7 @@ export class SmokeField {
       const act = Math.min(sp / (sNew + 4), 4);
       phase[i] += dt * boil[i] * (0.02 + 0.22 * act); rot[i] += dt * spin[i] * (0.03 + 0.5 * act);
       heat[i] *= Math.max(0, 1 - dt / heatTau[i]);
-      if (fl & F_CONFINE) confine(this, i);
+      if ((fl & F_CONFINE) && confine) confine(this, i);
       i++;
     }
   }
@@ -492,7 +537,7 @@ export class SmokeField {
       // inside the view? (a cone round the frustum, widened by the puff's own radius)
       if (v) { const along = dx * v.fwd.x + dy * v.fwd.y + dz * v.fwd.z, d = Math.sqrt(q); if (along * cone + s < d) continue; }
       const c = Math.min(cK * s * s / Math.max(q, s * s * 0.5), 1.2) * smooth(0.3 * s + 1.5, s + 5, Math.sqrt(q));
-      if (c > 0.004) big += c * smooth(0.001, 0.004, c); small += c * (1 - smooth(0.001, 0.004, c));
+      if (c > 0.001) { const sm = smooth(0.001, 0.004, c); big += c * sm; small += c * (1 - sm); } else small += c;
     }
     for (let i = 0; i < n; i++) key[i] = 0xffff - (bits[i] >>> 15);      // far first (the bits of a positive float sort as it does)
     const want = big > 1e-6 ? Math.max(0.06, Math.min(1, (this.budget - small) / big)) : 1;

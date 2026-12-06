@@ -145,16 +145,25 @@ export class Moisture {
   spinUp(w) {
     const N = this.N;
     this.a.fill(0);
-    for (let n = 0; n < 10; n++) { for (let j = 0; j < N; j++) this._row(w, j, 1500); this.swap(); }
+    for (let n = 0; n < 20; n++) { for (let j = 0; j < N; j++) this._row(w, j, 750); this.swap(); }
     this.an.set(this.a); this.rowT.fill(w.time);
   }
 
   /** The window of the world moved by (di, dj) texels: carry the field with it; what comes in is the air mass's own. */
-  shift(di, dj) {
-    const N = this.N, old = this.a.slice();
-    for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
-      const si = i - di, sj = j - dj;
-      this.a[j * N + i] = si >= 0 && si < N && sj >= 0 && sj < N ? old[sj * N + si] : 0;
+  shift(di, dj, now) {
+    const N = this.N, old = this.a.slice(), oldT = this.rowT.slice();
+    let fallbackT = now;
+    if (fallbackT === undefined) {
+      fallbackT = 0;
+      for (let j = 0; j < N; j++) if (oldT[j] > fallbackT) fallbackT = oldT[j];
+    }
+    for (let j = 0; j < N; j++) {
+      const sj = j - dj;
+      this.rowT[j] = sj >= 0 && sj < N ? oldT[sj] : fallbackT;
+      for (let i = 0; i < N; i++) {
+        const si = i - di;
+        this.a[j * N + i] = si >= 0 && si < N && sj >= 0 && sj < N ? old[sj * N + si] : 0;
+      }
     }
     this.an.set(this.a);
   }

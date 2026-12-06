@@ -48,13 +48,17 @@ export function coastStep(clock, t, r, frac = 1 / 240) {
   return Math.max(0.05, Math.min(te, tm) * frac);
 }
 
-/** Coast for dt seconds (r, v in place). Returns the altitude above the nearer surface at the end. */
+/** Coast for dt seconds (r, v in place), stopping early on Earth/Moon impact. Returns seconds actually coasted. */
 export function coast(clock, t, r, v, dt) {
-  let left = dt;
+  let left = dt, done = 0;
   while (left > 1e-9) {
     const h = Math.min(left, coastStep(clock, t, r));
-    rk4(clock, t, r, v, h); t += h; left -= h;
+    rk4(clock, t, r, v, h); t += h; left -= h; done += h;
+    if (len(r) < RE) break;
+    moonPos(clock, t, rm);
+    if (Math.hypot(r[0] - rm[0], r[1] - rm[1], r[2] - rm[2]) < RM) break;
   }
+  return done;
 }
 
 const hv = [0, 0, 0], ev = [0, 0, 0], rr = [0, 0, 0], vv = [0, 0, 0], mv = [0, 0, 0];
@@ -65,16 +69,16 @@ const hv = [0, 0, 0], ev = [0, 0, 0], rr = [0, 0, 0], vv = [0, 0, 0], mv = [0, 0
  * tPe and tAp (seconds until the next periapsis and apoapsis; NaN where there is none), bound.
  */
 export function elements(r, v, mu, R, out = {}) {
-  const rl = len(r), v2 = dot(v, v), en = v2 / 2 - mu / rl;
+  const rl = len(r) || 1, v2 = dot(v, v), en = v2 / 2 - mu / rl;
   cross(r, v, hv);
   const h = len(hv), rv = dot(r, v);
   for (let i = 0; i < 3; i++) ev[i] = ((v2 - mu / rl) * r[i] - rv * v[i]) / mu;
-  const e = len(ev), a = -mu / (2 * en);
+  const e = len(ev), a = en !== 0 ? -mu / (2 * en) : Infinity;
   out.a = a; out.e = e; out.inc = Math.acos(Math.max(-1, Math.min(1, hv[2] / (h || 1)))); out.energy = en;
   out.bound = en < 0 && e < 1;
   const pe = (h * h / mu) / (1 + e);
   out.pe = pe - R; out.ap = out.bound ? a * (1 + e) - R : Infinity;
-  if (out.bound) {
+  if (out.bound && a > 0) {
     const n = Math.sqrt(mu / (a * a * a)), T = (2 * Math.PI) / n;
     // Eccentric anomaly from the position, then the mean anomaly (Kepler's equation).
     const cosE = e > 1e-9 ? (1 - rl / a) / e : 1, E0 = Math.acos(Math.max(-1, Math.min(1, cosE))), E = rv >= 0 ? E0 : 2 * Math.PI - E0;
@@ -82,9 +86,14 @@ export function elements(r, v, mu, R, out = {}) {
     out.period = T; out.tPe = (2 * Math.PI - M) / n; out.tAp = (((Math.PI - M) / n) + T) % T;
   } else {
     out.period = NaN; out.tAp = NaN;
-    // Hyperbola: time to periapsis only while still inbound.
-    const aa = -a, coshF = e > 1 ? (1 + rl / aa) / e : 1, F = Math.acosh(Math.max(1, coshF)), n = Math.sqrt(mu / (aa * aa * aa));
-    out.tPe = rv < 0 ? (e * Math.sinh(F) - F) / n : NaN;
+    // Hyperbola: time to periapsis only while still inbound (guard near-parabolic/radial where aa <= 0 or n === 0).
+    const aa = -a;
+    if (aa > 0 && isFinite(aa) && e > 1 && rv < 0) {
+      const coshF = (1 + rl / aa) / e, F = Math.acosh(Math.max(1, coshF)), n = Math.sqrt(mu / (aa * aa * aa));
+      out.tPe = n > 0 ? (e * Math.sinh(F) - F) / n : NaN;
+    } else {
+      out.tPe = NaN;
+    }
   }
   return out;
 }
@@ -120,7 +129,8 @@ export function orbitNow(clock, t, r, v, out = {}) {
 export function predict(clock, t0, r0, v0, path, maxTime = 12 * 86400) {
   const pts = path.pts, cap = Math.floor(pts.length / 5), r = [r0[0], r0[1], r0[2]], v = [v0[0], v0[1], v0[2]];
   let t = t0, n = 0, swept = 0, was = null, lastBody = -1;
-  const prev = [0, 0, 0];
+  const prev = [0, 0, 0], qBuf = [0, 0, 0];
+  const earthFloor = Math.max(0, Math.min(ATMO_TOP * 0.5, len(r0) - RE - 1000));
   path.impact = null; path.moon = null;
   const put = () => {
     moonPos(clock, t, rm);
@@ -134,13 +144,14 @@ export function predict(clock, t0, r0, v0, path, maxTime = 12 * 86400) {
   while (n < cap) {
     const body = put();
     // The angle swept around the current body: a closed orbit is drawn once around.
-    const q = body ? [pts[(n - 1) * 5], pts[(n - 1) * 5 + 1], pts[(n - 1) * 5 + 2]] : r;
+    let q;
+    if (body) { const o = (n - 1) * 5; qBuf[0] = pts[o]; qBuf[1] = pts[o + 1]; qBuf[2] = pts[o + 2]; q = qBuf; } else q = r;
     if (body !== lastBody) { swept = 0; was = null; lastBody = body; }
-    if (was) { const c = dot(q, prev) / (len(q) * len(prev)); swept += Math.acos(Math.max(-1, Math.min(1, c))); }
+    if (was) { const dqp = len(q) * len(prev); if (dqp > 0) swept += Math.acos(Math.max(-1, Math.min(1, dot(q, prev) / dqp))); }
     prev[0] = q[0]; prev[1] = q[1]; prev[2] = q[2]; was = true;
     if (swept > 2 * Math.PI * 1.01) break;
     const alt = body ? len(q) - RM : len(r) - RE;
-    if (alt < (body ? 0 : Math.min(ATMO_TOP * 0.5, len(r0) - RE - 1000)) && n > 1) { path.impact = { t, body: body ? 'moon' : 'earth' }; break; }
+    if (alt < (body ? 0 : earthFloor) && n > 1) { path.impact = { t, body: body ? 'moon' : 'earth' }; break; }
     if (t - t0 > maxTime) break;
     const h = coastStep(clock, t, r, 1 / 160);
     rk4(clock, t, r, v, h); t += h;

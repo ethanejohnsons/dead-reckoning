@@ -132,11 +132,17 @@ async function planBridges(job) {
   // (how many buildings the tile has is told by the building levels when they come from Overture)
   const ovOff = !(await archive('buildings').available());
   const info = { tall: ovOff ? base.tall : undefined, total: ovOff ? base.total : undefined, bridges: base.br.ways.length, water: base.water ? base.water.idx.length / 3 : 0, waterMesh: wm, bytes: bytes + extraBytes, fetched: (base.bytes ? 1 : 0) + extra, extra, extraBytes, ms: { fetch: base.fetch, parse: base.parse, build: ms } };
-  if (!plan || plan.need.length || !plan.mine) { self.postMessage({ type: 'built', id: job.id, key: job.key, level: job.level, bridge: true, chunks: [], coll: null, shade: null, lamps: new Float32Array(0), count: 0, ...info }); return; }
+  const wmTransfer = wm ? [wm.pos.buffer, wm.idx.buffer] : [];
+  if (!plan || plan.need.length || !plan.mine) {
+    const lamps = new Float32Array(0);
+    self.postMessage({ type: 'built', id: job.id, key: job.key, level: job.level, bridge: true, chunks: [], coll: null, shade: null, lamps, count: 0, ...info }, [...wmTransfer, lamps.buffer]);
+    return;
+  }
   plan.urban = base.total >= 120;
   plans.set(job.id, plan);
   if (plans.size > KEEP_PLANS) plans.delete(plans.keys().next().value);
-  self.postMessage({ type: 'bplan', id: job.id, key: job.key, level: job.level, pts: plan.pts.slice(), ...info });
+  const pts = plan.pts.slice();
+  self.postMessage({ type: 'bplan', id: job.id, key: job.key, level: job.level, pts, ...info }, [...wmTransfer, pts.buffer]);
 }
 
 function finishBridges(job) {

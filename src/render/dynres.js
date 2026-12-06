@@ -17,8 +17,8 @@
 //     waits longer (up to a minute), and sooner again once a try has held.
 // A frame held up by the game's own script is not helped by fewer pixels and is left out of it.
 
+import { clamp } from '../core/noise.js';
 const STEP = 0.05;
-const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 
 export class DynRes {
   constructor() {
@@ -28,6 +28,7 @@ export class DynRes {
     this.scale = 1;
     this.share = 0.82;          // of a frame, for the graphics card
     this.load = 0.9; this.miss = 0; this.slow = 1; this.over = 0; this.under = 0; this.hold = 0;
+    this.minHold = 0.75;        // seconds after a resize before another change (raised on WebGPU to avoid RT thrashing)
     this.calm = 0; this.probeWait = 4; this.probed = -1e9; this.failed = false; this.clock = 0;
     /** For the debug panel: 'gpu' or 'frames', by what it is steering. */
     this.by = 'frames';
@@ -39,7 +40,7 @@ export class DynRes {
     const s = clamp(Math.round(scale / STEP) * STEP, this.min, this.max);
     if (Math.abs(s - this.scale) < 1e-6) return false;
     this.scale = s; this.changes++;
-    this.hold = 0.75;           // seconds for the new size to settle in, and its timings with it
+    this.hold = this.minHold;   // seconds for the new size to settle in, and its timings with it
     this.load = 0.9; this.miss = 0; this.over = 0; this.under = 0; this.calm = 0;
     return true;
   }

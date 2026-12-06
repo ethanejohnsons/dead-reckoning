@@ -55,8 +55,18 @@ async function gunzip(b) {
 /** A directory page -> [{ id, run, len, off }] (run 0: a pointer to a deeper page). */
 function readDir(b) {
   let p = 0;
-  const v = () => { let r = 0, s = 0, c; do { c = b[p++]; r += (c & 127) * 2 ** s; s += 7; } while (c & 128); return r; };
-  const n = v(), e = new Array(n);
+  const len = b.length;
+  const v = () => {
+    let r = 0, s = 0, c;
+    do {
+      if (p >= len) throw new Error('truncated PMTiles directory');
+      c = b[p++]; r += (c & 127) * 2 ** s; s += 7;
+    } while ((c & 128) && s < 64);
+    return r;
+  };
+  const n = v();
+  if (n > 200000 || n > len) throw new Error('corrupt PMTiles directory length: ' + n);
+  const e = new Array(n);
   let id = 0;
   for (let i = 0; i < n; i++) { id += v(); e[i] = { id, run: 0, len: 0, off: 0 }; }
   for (let i = 0; i < n; i++) e[i].run = v();

@@ -8,8 +8,9 @@
 // Lighting: by day the faces take the cabin's light; as it gets dark the dials light from within and
 // post lights pool on the plate, held under the level that would bloom.
 
-import * as THREE from 'three';
-import { D2R, canvas, prim, merge, rod, speckle, lerp, FONT } from './kit.js';
+import * as THREE from 'three/webgpu';
+import * as TSL from 'three/tsl';
+import { D2R, canvas, prim, merge, rod, speckle, lerp, normalFromHeight, FONT } from './kit.js';
 import { cabinMat, flatAO, bakeAO, shared } from './cabinkit.js';
 import { REGION } from '../world/geo.js';
 
@@ -187,9 +188,15 @@ function digitRow(n, w, h, gap, material) {
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
   g.setAttribute('normal', new THREE.Float32BufferAttribute(new Array(n * 12).fill(0).map((_, k) => (k % 3 === 2 ? 1 : 0)), 3)); g.setIndex(idx);
-  const m = new THREE.Mesh(g, material);
+  const m = new THREE.Mesh(g, material), prev = new Float32Array(n).fill(-1);
   /** Show digit value d (0..10, fractions roll) in place i. */
-  m.userData.set = (i, d) => { const a = g.attributes.uv, top = 1 - d / 11, bot = top - 1 / 11; a.setY(i * 4, bot); a.setY(i * 4 + 1, bot); a.setY(i * 4 + 2, top); a.setY(i * 4 + 3, top); a.needsUpdate = true; };
+  m.userData.set = (i, d) => {
+    if (Math.abs(d - prev[i]) < 1e-4) return;
+    prev[i] = d;
+    const a = g.attributes.uv, top = 1 - d / 11, bot = top - 1 / 11;
+    a.setY(i * 4, bot); a.setY(i * 4 + 1, bot); a.setY(i * 4 + 2, top); a.setY(i * 4 + 3, top);
+    a.needsUpdate = true;
+  };
   return m;
 }
 /** Odometer digits of a value: place k (0 = units) turns over only as the place below it passes 9. */
@@ -330,22 +337,25 @@ function plateTextures(A, L) {
   gf.globalCompositeOperation = 'multiply'; gf.drawImage(pc, 0, 0);
   gf.globalCompositeOperation = 'lighten'; gf.drawImage(ec, 0, 0, W / 2, H / 2);
   const mk = (cv, srgb = true) => { const t = new THREE.CanvasTexture(cv); t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace; t.anisotropy = 16; return t; };
-  // height to normal (clamped edges)
-  const hw = W / 2, hh = H / 2, src = gh.getImageData(0, 0, hw, hh).data, [nc, gn] = canvas(hw, hh), ni = gn.createImageData(hw, hh);
-  for (let y = 0; y < hh; y++) for (let x = 0; x < hw; x++) {
-    const o = (y * hw + x) * 4, dx = (src[(y * hw + Math.min(x + 1, hw - 1)) * 4] - src[(y * hw + Math.max(x - 1, 0)) * 4]) / 255, dy = (src[(Math.min(y + 1, hh - 1) * hw + x) * 4] - src[(Math.max(y - 1, 0) * hw + x) * 4]) / 255;
-    const nx = -dx * 2.5, ny = dy * 2.5, l = 1 / Math.hypot(nx, ny, 1);
-    ni.data[o] = (nx * l * 0.5 + 0.5) * 255; ni.data[o + 1] = (ny * l * 0.5 + 0.5) * 255; ni.data[o + 2] = (l * 0.5 + 0.5) * 255; ni.data[o + 3] = 255;
-  }
-  gn.putImageData(ni, 0, 0);
-  return { map: mk(c), emissive: mk(fc), normal: mk(nc, false) };
+  return { map: mk(c), emissive: mk(fc), normal: mk(normalFromHeight(hc, 2.5, { wrapX: false }), false) };
 }
 
 /** Sample a texture one mip level sharper than the GPU would choose: small numerals keep their edges. */
 function sharpen(mat, bias = -0.7) {
-  mat.onBeforeCompile = (sh) => { sh.fragmentShader = sh.fragmentShader.replace('#include <map_fragment>', `#ifdef USE_MAP\n vec4 sampledDiffuseColor = texture2D( map, vMapUv, ${bias.toFixed(2)} );\n diffuseColor *= sampledDiffuseColor;\n#endif`).replace('#include <emissivemap_fragment>', `#ifdef USE_EMISSIVEMAP\n totalEmissiveRadiance *= texture2D( emissiveMap, vEmissiveMapUv, ${bias.toFixed(2)} ).rgb;\n#endif`); };
-  mat.customProgramCacheKey = () => 'sharp' + bias;
-  return mat;
+  const nm = mat.isNodeMaterial ? mat : new THREE.MeshStandardNodeMaterial({
+    color: mat.color, map: mat.map, emissive: mat.emissive, emissiveMap: mat.emissiveMap,
+    emissiveIntensity: mat.emissiveIntensity, roughness: mat.roughness, metalness: mat.metalness,
+    envMapIntensity: mat.envMapIntensity, transparent: mat.transparent, opacity: mat.opacity, side: mat.side,
+  });
+  if (nm.map) {
+    nm.colorNode = TSL.materialReference('color', 'color').mul(TSL.texture(nm.map).bias(bias));
+  }
+  if (nm.emissiveMap) {
+    nm.emissiveNode = TSL.materialReference('emissive', 'color')
+      .mul(TSL.materialReference('emissiveIntensity', 'float'))
+      .mul(TSL.texture(nm.emissiveMap).bias(bias).rgb);
+  }
+  return nm;
 }
 
 /**
@@ -374,8 +384,7 @@ export function buildPanel(A, { cabin, pit }) {
   const G = L.gauges, fixed = [];
   const bezel = (x, y, r) => {
     const prof = [[r * 0.985, 0.0005], [r * 1.0, 0.0045], [r * 1.05, 0.0058], [r * 1.12, 0.005], [r * 1.16, 0.0005]].map(([a, b]) => new THREE.Vector2(a, b));
-    const g = prim(new THREE.LatheGeometry(prof, 40), { rot: [Math.PI / 2, 0, 0], pos: [x, y, pz], rgb: [0.022, 0.022, 0.024] });
-    g.scale(1, 1, 1); return g;
+    return prim(new THREE.LatheGeometry(prof, 40), { rot: [Math.PI / 2, 0, 0], pos: [x, y, pz], rgb: [0.022, 0.022, 0.024] });
   };
   for (const k of Object.keys(G)) fixed.push(bezel(...G[k]));
   { const back = prim(new THREE.ShapeGeometry(shape), { pos: [0, 0, pz - 0.05], rot: [0, Math.PI, 0], rgb: PLATE }); fixed.push(back); }
@@ -386,7 +395,6 @@ export function buildPanel(A, { cabin, pit }) {
   { const x0 = L.flap[0] + 0.065, n = Math.max(3, Math.floor((L.w / 2 - 0.04 - x0) / 0.022)); for (let j = 0; j < 2; j++) for (let k = 0; k < n; k++) fixed.push(prim(new THREE.CylinderGeometry(0.0058, 0.0062, 0.008, 12), { pos: [x0 + k * 0.022, -0.1 - j * 0.032, pz + 0.004], rot: [Math.PI / 2, 0, 0], rgb: [0.03, 0.03, 0.032] })); }
   const plunger = (rgb, r = 0.019) => merge([rod([0, 0, -0.04], [0, 0, 0.1], 0.006, [0.6, 0.6, 0.6], 6), prim(new THREE.CylinderGeometry(r, r, 0.026, 20), { rot: [Math.PI / 2, 0, 0], pos: [0, 0, 0.115], rgb }), prim(new THREE.SphereGeometry(r, 16, 8, 0, Math.PI * 2, 0, 1.2), { rot: [Math.PI / 2, 0, 0], pos: [0, 0, 0.122], scale: [1, 1, 0.5], rgb })]);
   { const mix = plunger([0.55, 0.04, 0.03], 0.017); mix.translate(L.mixture[0], L.mixture[1], pz - 0.05); fixed.push(mix); }
-  parts.plunger = plunger;
   // nuts around the engine controls and the yoke bushings
   for (const p of [L.throttle, L.mixture]) fixed.push(prim(new THREE.CylinderGeometry(0.013, 0.013, 0.008, 6), { pos: [p[0], p[1], pz + 0.004], rot: [Math.PI / 2, 0, 0], rgb: [0.45, 0.45, 0.46] }));
   for (const x of [L.xP, -L.xP]) fixed.push(prim(new THREE.CylinderGeometry(0.022, 0.024, 0.014, 24), { pos: [x, L.yokeY, pz + 0.007], rot: [Math.PI / 2, 0, 0], rgb: [0.05, 0.05, 0.055] }));
@@ -406,13 +414,13 @@ export function buildPanel(A, { cabin, pit }) {
     for (let i = 0; i < p.count; i++) uv.setXY(i, (cx0 + 0.5 + (FACE * p.getX(i)) / r) / 4, 1 - (cy0 + 0.5 - (FACE * p.getY(i)) / r) / 2);
     d.translate(x, y, fz0); faces.push(d);
   }
-  const matFace = sharpen(new THREE.MeshStandardMaterial({ map: atlas, emissiveMap: atlas, emissive: warm.clone(), emissiveIntensity: 0.05, roughness: 0.78, envMapIntensity: 0.08 }));
+  const matFace = sharpen(new THREE.MeshStandardNodeMaterial({ map: atlas, emissiveMap: atlas, emissive: warm.clone(), emissiveIntensity: 0.05, roughness: 0.78, envMapIntensity: 0.08 }));
   const faceMesh = new THREE.Mesh(merge(faces), matFace); faceMesh.receiveShadow = true; pit.add(faceMesh);
 
   // ---- pointers, cards, drums
   const matNeedle = new THREE.MeshStandardMaterial({ color: new THREE.Color(0.95, 0.95, 0.9), emissive: warm.clone(), emissiveIntensity: 0.04, roughness: 0.55, envMapIntensity: 0.1 });
   const matOrange = new THREE.MeshStandardMaterial({ color: new THREE.Color(1.0, 0.42, 0.03), emissive: new THREE.Color(1.0, 0.42, 0.03), emissiveIntensity: 0.06, roughness: 0.55, envMapIntensity: 0.1 });
-  const matCard = (map) => sharpen(new THREE.MeshStandardMaterial({ map, emissiveMap: map, emissive: warm.clone(), emissiveIntensity: 0.05, roughness: 0.75, envMapIntensity: 0.08 }), -0.5);
+  const matCard = (map) => sharpen(new THREE.MeshStandardNodeMaterial({ map, emissiveMap: map, emissive: warm.clone(), emissiveIntensity: 0.05, roughness: 0.75, envMapIntensity: 0.08 }), -0.5);
   const at3 = (name, dz) => { const p = G[name]; return [p[0], p[1], fz0 + dz]; };
   const put = (m, name, dz) => { m.position.set(...at3(name, dz)); pit.add(m); return m; };
   const R = L.R, ins = { v };
@@ -436,7 +444,7 @@ export function buildPanel(A, { cabin, pit }) {
   ins.second = put(new THREE.Mesh(needleGeo(cr * 0.9, cr * 0.03, 0.3, 0.4), matOrange), 'clock', 0.0036);
   // altitude drum: ten-thousands, thousands, hundreds
   const drumTex = shared('digits:drum', () => digitStrip('#f4f2e8', '#0a0a0b', FONT));
-  const matDrum = sharpen(new THREE.MeshStandardMaterial({ map: drumTex, emissiveMap: drumTex, emissive: warm.clone(), emissiveIntensity: 0.05, roughness: 0.75, envMapIntensity: 0.08 }), -0.4);
+  const matDrum = sharpen(new THREE.MeshStandardNodeMaterial({ map: drumTex, emissiveMap: drumTex, emissive: warm.clone(), emissiveIntensity: 0.05, roughness: 0.75, envMapIntensity: 0.08 }), -0.4);
   ins.drum = digitRow(3, R * 0.22, R * 0.3, R * 0.015, matDrum); ins.drum.position.set(G.alt[0] - R * 0.125, G.alt[1] - R * 0.215, fz0 + 0.001); pit.add(ins.drum);
   // elapsed time: minutes and seconds, lit from behind
   const lcdTex = shared('digits:lcd', () => digitStrip('#ffb030', '#060a08', 'ui-monospace, Menlo, Consolas, monospace'));
@@ -472,6 +480,8 @@ export function buildPanel(A, { cabin, pit }) {
 /** Drive the instruments from the flight state. `n` is darkness, 0..1. */
 export function animatePanel(parts, ac, dt, time, n) {
   const I = parts.ins, L = parts.layout, v = I.v, R = L.R;
+  if (!(time - (I.seen ?? -1) < 0.5)) { I.lastHdg = undefined; I.vsFpm = ac.vel.y * FT * 60; I.turnS = 0; }
+  I.seen = time;
   I.asi.rotation.z = -asiAngle(ac.ias * KT, v);
   const altFt = Math.max(0, ac.pos.y * FT);
   I.alt100.rotation.z = -((altFt % 1000) / 1000) * 2 * Math.PI;

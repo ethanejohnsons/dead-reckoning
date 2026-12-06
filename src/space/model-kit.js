@@ -237,10 +237,10 @@ export const GLOW_RGB = { kerolox: [1.0, 0.42, 0.1], hydrolox: [1.0, 0.5, 0.28],
 export function disposeTree(root) {
   const seen = new Set();
   root.traverse((o) => {
-    if (o.geometry && !seen.has(o.geometry)) { seen.add(o.geometry); o.geometry.dispose(); }
+    if (o.geometry && !o.isSprite && !seen.has(o.geometry)) { seen.add(o.geometry); o.geometry.dispose(); }
     for (const m of o.material ? (Array.isArray(o.material) ? o.material : [o.material]) : []) {
       if (seen.has(m)) continue; seen.add(m);
-      for (const k of Object.keys(m)) { const t = m[k]; if (t && t.isTexture && !seen.has(t) && !(HW && (t === HW.normal || t === HW.map || t === HW.glow))) { seen.add(t); t.dispose(); } }
+      for (const k of Object.keys(m)) { const t = m[k]; if (t && t.isTexture && !t.userData?.shared && !seen.has(t) && !(HW && (t === HW.normal || t === HW.map || t === HW.glow))) { seen.add(t); t.dispose(); } }
       m.dispose();
     }
   });

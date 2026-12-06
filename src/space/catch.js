@@ -18,10 +18,10 @@
 // 'ready' when the pilot is hovering in the arms.
 
 import { RE, MU_E, G0, D2R, ATMO_TOP, OMEGA_E, geoToEci, enu, groundVel, dot, len, cross } from './frames.js';
+import { clamp } from '../core/noise.js';
 import { airDensity } from './rocket.js';
 
 const T = [0, 0, 0], B = new Array(9), d = [0, 0, 0], gv = [0, 0, 0], vr = [0, 0, 0], want = [0, 0, 0], tmp = [0, 0, 0], pr = [0, 0, 0], pv = [0, 0, 0], pt = [0, 0, 0], side = [0, 0, 0];
-const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
 const TILT = Math.tan(28 * D2R);
 
 /** How far a vehicle's turning point is from a target { lat, lon, alt }: { dist (m, over the ground), height (m, above it) }. */
@@ -76,7 +76,10 @@ export class ReturnPilot {
   slew(rk, clock, to, rate, dt) {
     const l = len(to) || 1, c = clamp(dot(rk.nose, to) / l, -1, 1), ang = Math.acos(c), f = ang < 1e-4 ? 1 : Math.min(1, (rate * D2R * dt) / ang);
     for (let i = 0; i < 3; i++) tmp[i] = rk.nose[i] * (1 - f) + (to[i] / l) * f;
-    if (len(tmp) < 1e-3) { cross(rk.nose, [B[6], B[7], B[8]], tmp); }                  // straight back the other way: go round by the side
+    if (len(tmp) < 1e-3) {
+      cross(rk.nose, [B[6], B[7], B[8]], tmp);                                          // straight back the other way: go round by the side
+      if (len(tmp) < 1e-3) cross(rk.nose, [B[0], B[1], B[2]], tmp);
+    }
     rk.frame(clock); rk.noseTo(tmp);
   }
 
@@ -126,7 +129,7 @@ export class ReturnPilot {
       const a = len(want);
       this.slew(rk, clock, want, this.belly ? 34 : 24, dt);
       // (thrust only along where the nose already points: while it is still swinging round, less of it)
-      rk.throttle = clamp((a / aFull) * clamp(dot(rk.nose, want) / a, 0, 1), 0.03, 1);
+      rk.throttle = a > 0 ? clamp((a / aFull) * clamp(dot(rk.nose, want) / a, 0, 1), 0.03, 1) : 0.03;
       if (Math.abs(h) < 0.6 && hd < 1.2 && Math.hypot(ve, vn, vu) < 1.6) said = 'ready';
       return said;
     }

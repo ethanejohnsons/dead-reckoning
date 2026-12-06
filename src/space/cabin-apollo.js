@@ -734,11 +734,10 @@ export function buildApollo() {
     // the optical sight, on its mount beside the left rendezvous window
     { const M = onWall(53.5, 1.8, 0.0); put('paint', M, box(0.04, 0.04, 0.05, [0, 0, 0.04], [0.05, 0.05, 0.055]), box(0.03, 0.08, 0.016, [0, 0, 0.008], [0.3, 0.31, 0.32]), zUp(prim(new THREE.CylinderGeometry(0.016, 0.016, 0.06, 14), { rgb: [0.04, 0.04, 0.045] })).rotateX(-1.05).translate(0, 0.035, 0.07)); }
     // oxygen and communications panels by the outer couches' shoulders
-    for (const [az, s] of [[8, 1], [172, -1]]) {
+    for (const az of [8, 172]) {
       const M = onWall(az, 0.72, 0.002);
       put('paint', M, box(0.3, 0.16, 0.03, [0, 0, 0.015], [0.3, 0.31, 0.32]));
       for (let k = 0; k < 3; k++) { put('metal', M, zUp(prim(new THREE.CylinderGeometry(0.024, 0.026, 0.035, 16), { rgb: [[0.12, 0.2, 0.5], [0.55, 0.1, 0.08], [0.55, 0.56, 0.57]][k] })).translate(-0.095 + k * 0.095, 0.01, 0.047)); put('metal', M, zUp(prim(new THREE.CylinderGeometry(0.03, 0.03, 0.008, 16), { rgb: [0.5, 0.51, 0.52] })).translate(-0.095 + k * 0.095, 0.01, 0.034)); }
-      void s;
     }
     // handholds
     for (const [az, h] of [[20, 1.18], [160, 1.18], [80, 1.84], [100, 1.84]]) { const M = onWall(az, h, 0); put('metal', M, rod([-0.07, 0, 0.045], [0.07, 0, 0.045], 0.009, [0.6, 0.61, 0.62]), rod([-0.07, 0, 0], [-0.07, 0, 0.045], 0.008, [0.6, 0.61, 0.62]), rod([0.07, 0, 0], [0.07, 0, 0.045], 0.008, [0.6, 0.61, 0.62])); }
@@ -892,7 +891,8 @@ export function buildApollo() {
       for (const w of windows) bounce += Math.max(0, sunC.x * w.n[0] + sunC.y * w.n[1] + sunC.z * w.n[2]) * w.area;
       const k = lit * (space ? 1 : 1 - night);
       U.uSunCol.value.set(1.0, 0.95, 0.85).multiplyScalar(3.2 * k);
-      U.uDay.value.addScaledVector(new THREE.Vector3(1.0, 0.93, 0.82), bounce * 2.2 * k);
+      const bk = bounce * 2.2 * k;
+      U.uDay.value.x += 1.0 * bk; U.uDay.value.y += 0.93 * bk; U.uDay.value.z += 0.82 * bk;
     } else U.uSunCol.value.set(0, 0, 0);
     const dark = Math.max(0, 1 - (day + bounce * 3 * lit));
     U.uEL.value = (0.05 + 0.5 * dark) * gain;
@@ -928,12 +928,12 @@ export function buildApollo() {
     // staging, for the lights
     if (s.stage !== st.stage) { if (st.stage >= 0) st.tStage = s.time; st.stage = s.stage; }
     const off = (s.thrust || 0) < 0.03, L5 = s.stage <= 1 ? off : false, alarm = (s.gLoad || 0) > 6.5 || (s.body === 'earth' && !s.landed && s.alt < 3000 && s.vs < -60);
-    const lampState = {
-      eng1: s.stage <= 1 ? off : s.stage === 2 ? off : false, eng2: L5, eng3: L5, eng4: L5, eng5: L5,
-      liftoff: s.met >= 0 && s.met < 15 && s.stage === 0, s2sep: s.stage === 1 && s.time - st.tStage < 30, master: alarm, master2: alarm, cw: alarm ? 30 : -1,
-      g05: s.stage >= 3 && s.body === 'earth' && s.alt < 122000 && s.vs < 0 && (s.gLoad || 0) > 0.05, sps: s.stage >= 3 && !off,
-    };
-    lamps.want(JSON.stringify(lampState), lampState);
+    const eng1 = s.stage <= 2 ? off : false, liftoff = s.met >= 0 && s.met < 15 && s.stage === 0;
+    const s2sep = s.stage === 1 && s.time - st.tStage < 30, g05 = s.stage >= 3 && s.body === 'earth' && s.alt < 122000 && s.vs < 0 && (s.gLoad || 0) > 0.05, sps = s.stage >= 3 && !off;
+    const lampKey = (eng1 ? 1 : 0) | (L5 ? 2 : 0) | (liftoff ? 4 : 0) | (s2sep ? 8 : 0) | (alarm ? 16 : 0) | (g05 ? 32 : 0) | (sps ? 64 : 0);
+    if (lampKey !== lamps.key) {
+      lamps.want(lampKey, { eng1, eng2: L5, eng3: L5, eng4: L5, eng5: L5, liftoff, s2sep, master: alarm, master2: alarm, cw: alarm ? 30 : -1, g05, sps });
+    }
 
     // timers and the velocity counter (the counter no faster than five times a second)
     const met = Math.max(0, s.met || 0), slot5 = Math.floor(s.time * 5);
@@ -954,8 +954,8 @@ export function buildApollo() {
         const tff = Number.isFinite(tn) ? '+' + pad2(Math.min(59, tn / 60)) + ' ' + pad2(tn >= 3600 ? 59 : tn % 60) : '+59 59';
         R = [reg((s.ap / NMI) * 10), reg((s.pe / NMI) * 10), tff];
       }
-      const state = { prog, verb: '16', noun: boost || s.met < 0 ? '62' : '44', r: R, acty: st.acty && (burning || s.warp > 1), lights: {} };
-      dsky.want(JSON.stringify(state), state);
+      const noun = boost || s.met < 0 ? '62' : '44', acty = st.acty && (burning || s.warp > 1);
+      dsky.want(`${prog}|${noun}|${R[0]}|${R[1]}|${R[2]}|${acty ? 1 : 0}`, { prog, verb: '16', noun, r: R, acty, lights: {} });
     }
     // the scroll gets a point whenever the velocity has moved 300 ft/s or the load a quarter of a g
     const vk = (s.speedOrb * FT) / 1000, tl = trace[trace.length - 1];

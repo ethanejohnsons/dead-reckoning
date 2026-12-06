@@ -12,12 +12,14 @@
 // moon, sky, stars), so their proportions hold. sky.exposure (1 to 3.8) is the part of the adaptation
 // left to the post-processing, as before.
 
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import * as TSL from 'three/tsl';
 import { ENV } from '../core/env.js';
 import { REGION } from './geo.js';
 import { clamp, smoothstep } from '../core/noise.js';
+import { uVal, uTex, tslMaterial } from '../render/tsl.js';
 import {
-  ATMO_GLSL, ATMO_UNIFORMS, air, horizonDip, opticalDepth, lightTransmittance, setProbe, setSkyMix, skyRadiance, skyMeans,
+  skyRadianceTSL, air, horizonDip, opticalDepth, lightTransmittance, setProbe, setSkyMix, skyRadiance, skyMeans,
   fitSkyIrradiance, skyIrradiance,
 } from './atmosphere.js';
 import { SkyLUT, AP_NEAR } from './skylut.js';
@@ -60,64 +62,85 @@ const baseExposure = (m) => clamp(Math.pow(1 / Math.max(m, 1e-12), 0.55), 1, 3.8
 /** The eye's gain for a sky of mean luminance m (relative to midday): what the exposure cannot give. */
 const adaptGain = (m) => Math.pow(10, displayLevel(Math.log10(Math.max(m, 1e-12)))) / (Math.max(m, 1e-12) * baseExposure(m));
 
-const VERT = /* glsl */`
-varying vec3 vDir;
-void main() {
-  vDir = position;
-  gl_Position = projectionMatrix * vec4(mat3(viewMatrix) * position * 1000.0, 1.0);
-}`;
+const blob = (q, x, y, r) => {
+  const d = q.sub(TSL.vec2(x, y)).div(r);
+  return TSL.float(1.0).sub(TSL.smoothstep(0.1, 1.3, TSL.dot(d, d)));
+};
 
-const FRAG = /* glsl */`
-uniform vec3 uSunDisk, uGround, uSunPos;
-uniform vec3 uMoonPos, uMoonRight, uMoonUp, uMoonLit, uMoonEarth, uMilky, uTau;
-uniform vec2 uMoonR;      // cosine and sine of the moon's radius
-uniform mat3 uToEq;       // world to equatorial
-uniform sampler2D tMilky;
-uniform float uEnvPass;
-varying vec3 vDir;
-${ATMO_GLSL}
-float blob(vec2 q, float x, float y, float r) { vec2 d = (q - vec2(x, y)) / r; return 1.0 - smoothstep(0.1, 1.3, dot(d, d)); }
 // The near side's seas, north up: enough for a disk a dozen pixels across.
-float moonAlbedo(vec2 q) {
-  q += 0.05 * vec2(sin(q.y * 9.0 + 1.3) + sin(q.y * 17.0), sin(q.x * 8.0 + 0.7) + sin(q.x * 19.0 + 2.0));      // ragged shores
-  float m = blob(q, -0.25, 0.50, 0.33) + blob(q, 0.27, 0.45, 0.20) + blob(q, 0.45, 0.14, 0.23) + blob(q, 0.78, 0.28, 0.12)
-    + blob(q, 0.73, -0.08, 0.15) + blob(q, 0.52, -0.28, 0.10) + blob(q, -0.62, 0.22, 0.36) + blob(q, -0.58, -0.40, 0.11)
-    + blob(q, -0.22, -0.38, 0.22) + blob(q, 0.04, 0.20, 0.09) + 0.6 * blob(q, 0.0, 0.84, 0.13) + 0.6 * blob(q, -0.32, 0.86, 0.12);
-  float rays = blob(q, -0.10, -0.68, 0.07) + 0.5 * blob(q, -0.33, 0.16, 0.05) + 0.4 * blob(q, -0.62, 0.40, 0.04);
-  return 1.14 - 0.5 * smoothstep(0.25, 0.95, m) + 0.3 * rays;
+const moonAlbedoTSL = TSL.Fn(([qIn]) => {
+  const q = qIn.add(TSL.vec2(
+    TSL.sin(qIn.y.mul(9.0).add(1.3)).add(TSL.sin(qIn.y.mul(17.0))),
+    TSL.sin(qIn.x.mul(8.0).add(0.7)).add(TSL.sin(qIn.x.mul(19.0).add(2.0))),
+  ).mul(0.05));
+  const m = blob(q, -0.25, 0.50, 0.33).add(blob(q, 0.27, 0.45, 0.20)).add(blob(q, 0.45, 0.14, 0.23))
+    .add(blob(q, 0.78, 0.28, 0.12)).add(blob(q, 0.73, -0.08, 0.15)).add(blob(q, 0.52, -0.28, 0.10))
+    .add(blob(q, -0.62, 0.22, 0.36)).add(blob(q, -0.58, -0.40, 0.11)).add(blob(q, -0.22, -0.38, 0.22))
+    .add(blob(q, 0.04, 0.20, 0.09)).add(blob(q, 0.0, 0.84, 0.13).mul(0.6)).add(blob(q, -0.32, 0.86, 0.12).mul(0.6));
+  const rays = blob(q, -0.10, -0.68, 0.07).add(blob(q, -0.33, 0.16, 0.05).mul(0.5)).add(blob(q, -0.62, 0.40, 0.04).mul(0.4));
+  return TSL.float(1.14).sub(TSL.smoothstep(0.25, 0.95, m).mul(0.5)).add(rays.mul(0.3));
+});
+
+function makeSkyMaterial(u) {
+  const vDir = TSL.varying(TSL.positionLocal, 'vSkyDir');
+  const p = TSL.cameraProjectionMatrix.mul(TSL.vec4(TSL.mat3(TSL.cameraViewMatrix).mul(TSL.positionLocal).mul(1000.0), 1.0));
+  const vertexNode = TSL.vec4(p.x, p.y, p.w, p.w);
+
+  const fragmentNode = TSL.Fn(() => {
+    const d = TSL.normalize(vDir);
+    const col = skyRadianceTSL(d).toVar();
+    // What lies beyond the air is dimmed and reddened by the air in front of it.
+    const yh = d.y.add(ENV.uAtmSky.x);
+    const yc = TSL.max(yh, 0.0);
+    const ext = TSL.exp(u.uTau.negate().div(yc.add(TSL.exp(yc.mul(-11.0)).mul(0.025)))).mul(TSL.smoothstep(-0.002, 0.004, yh));
+    TSL.If(u.uMilky.y.greaterThan(0.0).and(yh.greaterThan(0.0)), () => {
+      const e = u.uToEq.mul(d);
+      const muv = TSL.vec2(
+        TSL.float(0.5).sub(TSL.atan(e.y, e.x.add(1.0e-6)).mul(0.15915494)),
+        TSL.float(0.5).add(TSL.asin(TSL.clamp(e.z, -1.0, 1.0)).mul(0.31830989)),
+      );
+      const m = u.tMilky.sample(muv).level(0).rgb;
+      col.addAssign(m.mul(m).mul(u.uMilky).mul(ext));
+    });
+    const s = TSL.dot(d, u.uSunPos);
+    const sPos = TSL.max(s, 0.0);
+    // Sun disk, kept very bright so the lens and bloom respond to it. Its aureole is in the sky table already.
+    const disk = TSL.smoothstep(0.99996, 0.999985, s);
+    col.addAssign(
+      u.uSunDisk.mul(disk.mul(60.0).add(TSL.pow(sPos, 2500.0).mul(3.0)).add(TSL.pow(sPos, 180.0).mul(0.12)))
+        .mul(TSL.float(1.0).sub(u.uEnvPass.mul(0.9))),
+    );
+    const mc = TSL.dot(d, u.uMoonPos);
+    TSL.If(mc.greaterThan(u.uMoonR.x), () => {
+      const off = d.sub(u.uMoonPos.mul(mc));
+      const q = TSL.vec2(TSL.dot(off, u.uMoonRight), TSL.dot(off, u.uMoonUp)).div(u.uMoonR.y);
+      const r2 = TSL.dot(q, q);
+      const z = TSL.sqrt(TSL.max(TSL.float(1.0).sub(r2), 0.0));
+      const n = u.uMoonRight.mul(q.x).add(u.uMoonUp.mul(q.y)).sub(u.uMoonPos.mul(z));
+      const mu0 = TSL.dot(n, u.uSunPos);
+      const mu0p = TSL.max(mu0, 0.0);
+      // Lunar soil is no matt ball: it is as bright at the limb as at the center (Lommel-Seeliger), so the full moon is a flat disk.
+      const lit = TSL.smoothstep(-0.02, 0.08, mu0).mul(2.0).mul(mu0p).div(mu0p.add(z).add(0.02));
+      const edge = TSL.float(1.0).sub(TSL.smoothstep(0.80, 1.0, r2.mul(r2)));
+      col.addAssign(moonAlbedoTSL(q).mul(u.uMoonLit.mul(TSL.min(lit, 1.3)).add(u.uMoonEarth)).mul(ext).mul(edge));
+    });
+    const mcPos = TSL.max(mc, 0.0);
+    col.addAssign(
+      u.uMoonLit.mul(TSL.pow(mcPos, 3000.0).mul(0.10).add(TSL.pow(mcPos, 300.0).mul(0.006)))
+        .mul(ext).mul(TSL.float(1.0).sub(u.uEnvPass.mul(0.8))),
+    );
+    // For reflections, the lower hemisphere is ground, not sky.
+    col.assign(TSL.mix(col, u.uGround, u.uEnvPass.mul(TSL.smoothstep(-0.12, 0.02, d.y).oneMinus())));
+    return TSL.vec4(col, 1.0);
+  })();
+
+  const mat = tslMaterial({
+    vertexNode, fragmentNode,
+    side: THREE.BackSide, depthTest: true, depthWrite: false, depthFunc: THREE.LessEqualDepth,
+  });
+  mat.uniforms = u;
+  return mat;
 }
-void main() {
-  vec3 d = normalize(vDir);
-  vec3 col = skyRadiance(d);
-  // What lies beyond the air is dimmed and reddened by the air in front of it.
-  float yh = d.y + uAtmSky.x, yc = max(yh, 0.0);
-  vec3 ext = exp(-uTau / (yc + 0.025 * exp(-11.0 * yc))) * smoothstep(-0.002, 0.004, yh);
-  if (uMilky.g > 0.0 && yh > 0.0) {
-    vec3 e = uToEq * d;
-    vec3 m = texture2D(tMilky, vec2(0.5 - atan(e.y, e.x + 1.0e-6) * 0.15915494, 0.5 + asin(clamp(e.z, -1.0, 1.0)) * 0.31830989)).rgb;
-    col += m * m * uMilky * ext;
-  }
-  float s = dot(d, uSunPos);
-  // Sun disk, kept very bright so the lens and bloom respond to it. Its aureole is in the sky table already.
-  float disk = smoothstep(0.99996, 0.999985, s);
-  col += uSunDisk * (disk * 60.0 + pow(max(s, 0.0), 2500.0) * 3.0 + pow(max(s, 0.0), 180.0) * 0.12) * (1.0 - uEnvPass * 0.9);
-  float mc = dot(d, uMoonPos);
-  if (mc > uMoonR.x) {
-    vec3 off = d - uMoonPos * mc;
-    vec2 q = vec2(dot(off, uMoonRight), dot(off, uMoonUp)) / uMoonR.y;
-    float r2 = dot(q, q), z = sqrt(max(1.0 - r2, 0.0));
-    vec3 n = q.x * uMoonRight + q.y * uMoonUp - z * uMoonPos;
-    float mu0 = dot(n, uSunPos);
-    // Lunar soil is no matt ball: it is as bright at the limb as at the center (Lommel-Seeliger), so the full moon is a flat disk.
-    float lit = smoothstep(-0.02, 0.08, mu0) * 2.0 * max(mu0, 0.0) / (max(mu0, 0.0) + z + 0.02);
-    float edge = 1.0 - smoothstep(0.80, 1.0, r2 * r2);
-    col += moonAlbedo(q) * (uMoonLit * min(lit, 1.3) + uMoonEarth) * ext * edge;
-  }
-  col += uMoonLit * (pow(max(mc, 0.0), 3000.0) * 0.10 + pow(max(mc, 0.0), 300.0) * 0.006) * ext * (1.0 - uEnvPass * 0.8);
-  // For reflections, the lower hemisphere is ground, not sky.
-  col = mix(col, uGround, uEnvPass * smoothstep(0.02, -0.12, d.y));
-  gl_FragColor = vec4(col, 1.0);
-}`;
 
 const tmp = new THREE.Color(), tmp2 = new THREE.Color(), acc = new THREE.Color(), v3 = new THREE.Vector3();
 const lum = (c) => c.r * 0.25 + c.g * 0.6 + c.b * 0.15;
@@ -130,24 +153,22 @@ export class Sky {
     this.stars = new Stars(scene);
     ENV.tAtmSky.value = this.lut.sky.texture; ENV.tAtmAP.value = this.lut.ap.texture;
 
-    const C = () => ({ value: new THREE.Color(0, 0, 0) }), V = () => ({ value: new THREE.Vector3(0, 1, 0) });
-    this.uSunDisk = C(); this.uGround = { value: new THREE.Color(0.05, 0.06, 0.04) }; this.uSunPos = V();
+    const C = () => uVal(new THREE.Color(0, 0, 0)), V = () => uVal(new THREE.Vector3(0, 1, 0));
+    this.uSunDisk = C(); this.uGround = uVal(new THREE.Color(0.05, 0.06, 0.04)); this.uSunPos = V();
     this.uMoonPos = V(); this.uMoonRight = V(); this.uMoonUp = V(); this.uMoonLit = C(); this.uMoonEarth = C(); this.uMilky = C();
-    this.uTau = { value: new THREE.Vector3() };
-    this.uMoonR = { value: new THREE.Vector2(Math.cos(MOON_RADIUS), Math.sin(MOON_RADIUS)) };
-    this.uToEq = { value: new THREE.Matrix3() };
-    this.tMilky = { value: this.stars.milky };
+    this.uTau = uVal(new THREE.Vector3());
+    this.uMoonR = uVal(new THREE.Vector2(Math.cos(MOON_RADIUS), Math.sin(MOON_RADIUS)));
+    this.uToEq = uVal(new THREE.Matrix3());
+    this.tMilky = uTex(this.stars.milky);
     this.stars.onMilky = (t) => { this.tMilky.value = t; };
-    this.uEnvPass = { value: 0 };
+    this.uEnvPass = uVal(0);
     const uniforms = {
       uSunDisk: this.uSunDisk, uGround: this.uGround, uEnvPass: this.uEnvPass, uSunPos: this.uSunPos,
       uMoonPos: this.uMoonPos, uMoonRight: this.uMoonRight, uMoonUp: this.uMoonUp, uMoonLit: this.uMoonLit, uMoonEarth: this.uMoonEarth,
       uMoonR: this.uMoonR, uMilky: this.uMilky, uTau: this.uTau, uToEq: this.uToEq, tMilky: this.tMilky,
     };
-    for (const k of ATMO_UNIFORMS) uniforms[k] = ENV[k];
-    this.mesh = new THREE.Mesh(new THREE.IcosahedronGeometry(1, 5),
-      new THREE.ShaderMaterial({ uniforms, vertexShader: VERT, fragmentShader: FRAG, side: THREE.BackSide, depthTest: false, depthWrite: false }));
-    this.mesh.frustumCulled = false; this.mesh.renderOrder = -1000;
+    this.mesh = new THREE.Mesh(new THREE.IcosahedronGeometry(1, 5), makeSkyMaterial(uniforms));
+    this.mesh.frustumCulled = false; this.mesh.renderOrder = 1000;
     scene.add(this.mesh);
 
     this.sun = new THREE.DirectionalLight(0xffffff, 1);
@@ -178,6 +199,9 @@ export class Sky {
     this.sunPhys = new THREE.Color(); this.moonPhys = new THREE.Color(); this.sunEng = new THREE.Color(); this.moonEng = new THREE.Color();
     this.bakedGain = 1; this.frame = 0; this.last = null; this.airKey = '';
     this.lightIsMoon = false;
+    this._snapNext = false;
+    this._lutAlt = -1; this._lutMurk = -1; this._lutShade = -1;
+    this._shValid = false; this._shMurk = -1; this._shShade = -1; this._shGain = 1;
   }
 
   setQuality(q) {
@@ -223,15 +247,14 @@ export class Sky {
     this.moonPhys.r *= mt[0]; this.moonPhys.g *= mt[1]; this.moonPhys.b *= mt[2];
     const sunSky = e > -19, moonSky = this.moonElev > -4 && e < 2 && cel.moonLux > 1e-4;
 
-    // ---- a cut (a new flight, a new time of day, a new place): everything is redrawn now, the probe is read back
-    // at once (the one place the frame waits for the GPU, some milliseconds) and the eye is taken as adapted.
-    // A scrub (the clock being dragged): everything is redrawn each frame and the eye keeps up, without the wait.
-    // (Weather comes and goes at its own pace: the tables follow within two frames and the eye in a second or two.)
-    const L = this.last, dh = L ? Math.abs(hour - L.hour) : 99;
+    // ---- a cut (a new flight, a new time of day, a new place): everything is redrawn now and the probe readback
+    // resolves asynchronously on the next frame, snapping adaptation cleanly without stalling the GPU.
+    const L = this.last, rawDh = L ? Math.abs(hour - L.hour) : 99, dh = L ? Math.min(rawDh, 24 - rawDh) : 99;
     const jump = !L || dt === 0 || dh > 0.25 || Math.abs(altKm - L.alt) > 0.4
       || L.phase !== this.moonPhase || L.day !== this.day || L.lat !== REGION.lat0;
     const scrub = !jump && dh > 0.004;
-    this.last = { hour, alt: altKm, phase: this.moonPhase, day: this.day, lat: REGION.lat0 };
+    if (L) { L.hour = hour; L.alt = altKm; L.phase = this.moonPhase; L.day = this.day; L.lat = REGION.lat0; }
+    else this.last = { hour, alt: altKm, phase: this.moonPhase, day: this.day, lat: REGION.lat0 };
 
     const setTables = (g) => {
       u.uAer.value.set(air.ext, air.H, air.albedo, air.g);
@@ -254,9 +277,7 @@ export class Sky {
       const sinS = Math.max(cel.sun[1], 0), sinM = Math.max(cel.moon[1], 0);
       const down = (means.down[0] + this.sunPhys.r * sinS + this.moonPhys.r * sinM) * 0.25 + (means.down[1] + this.sunPhys.g * sinS + this.moonPhys.g * sinM) * 0.6
         + (means.down[2] + this.sunPhys.b * sinS + this.moonPhys.b * sinM) * 0.15;
-      // The light there is to see by: the sky's brightness and the light on the ground, taken together (after
-      // sunset the sky is still bright and the land is not; an eye, or a pilot, cares about both).
-      // Cloud overhead takes its share, as the old exposure had it.
+      // The light there is to see by: the sky's brightness and the light on the ground, taken together.
       const m = Math.sqrt(((means.mean[0] * 0.25 + means.mean[1] * 0.6 + means.mean[2] * 0.15) / M_REF) * (down / DOWN_REF)) * (1 - 0.45 * murk) * (1 - 0.55 * shade);
       const target = Math.log10(Math.max(m, 1e-12));
       this.logM = snap ? target : this.logM + (target - this.logM) * Math.min(1, dt * 0.8);
@@ -268,31 +289,49 @@ export class Sky {
       setSkyMix(this.gain, murk, slot, ENV.uSkyOvc.value);
     };
 
+    let gotProbe = false;
     if (airKey !== this.airKey || jump) { this.airKey = airKey; u.uAer.value.set(air.ext, air.H, air.albedo, air.g); lut.renderAir(); }
     if (jump) {
-      // Once round as a rule. Twice from day into night: a moonless sky drawn at the day's gain underflows a half float.
-      for (let i = 0; i < 2; i++) {
-        setTables(this.gain); lut.renderSky();
-        lut.renderProbe({ gain: this.gain }, true);
-        setProbe(lut.data, lut.meta.gain);
-        const before = this.gain;
-        meter(true);
-        if (Math.abs(Math.log(this.gain / before)) < 4) break;
-      }
+      setTables(this.gain); lut.renderSky();
+      lut.renderProbe({ gain: this.gain }, true);
+      setProbe(lut.data, lut.meta.gain);
+      meter(true);
       setTables(this.gain); lut.renderSky(); lut.renderAP();
       this.bakedGain = this.gain;
+      this._lutAlt = altKm; this._lutMurk = murk; this._lutShade = shade;
+      this._snapNext = true; gotProbe = true;
     } else if (scrub) {
-      if (lut.poll(2)) setProbe(lut.data, lut.meta.gain);
+      if (lut.poll()) { setProbe(lut.data, lut.meta.gain); gotProbe = true; }
       meter(true);
       setTables(this.gain); lut.renderSky(); lut.renderProbe({ gain: this.gain }, false); lut.renderAP();
       this.bakedGain = this.gain;
+      this._lutAlt = altKm; this._lutMurk = murk; this._lutShade = shade;
     } else {
-      if (lut.poll()) setProbe(lut.data, lut.meta.gain);
-      meter(false);
-      // The sun moves a quarter of a degree a minute: the tables are redrawn in turn, one a frame. Both carry
-      // the gain of the moment the sky view was drawn; uSkyP.y brings them to the gain of the frame that reads them.
-      if (this.frame++ % 2 === 0) { setTables(this.gain); lut.renderSky(); lut.renderProbe({ gain: this.gain }, false); this.bakedGain = this.gain; }
-      else { setTables(this.bakedGain); lut.renderAP(); }
+      const got = lut.poll();
+      if (got) { setProbe(lut.data, lut.meta.gain); gotProbe = true; }
+      if (got && this._snapNext) {
+        this._snapNext = false;
+        meter(true);
+        this.exposure = baseExposure(this.m);
+        setTables(this.gain); lut.renderSky(); lut.renderProbe({ gain: this.gain }, false); lut.renderAP();
+        this.bakedGain = this.gain;
+        this._lutAlt = altKm; this._lutMurk = murk; this._lutShade = shade;
+      } else {
+        meter(false);
+        // The sun moves a quarter of a degree a minute: refresh sky & AP LUTs at ~10 Hz (staggered), or
+        // immediately on noticeable altitude/weather shifts, cutting steady-state atmospheric raymarch submits 3x.
+        const f = this.frame++;
+        const shifted = Math.abs(altKm - this._lutAlt) > 0.08 || Math.abs(murk - this._lutMurk) > 0.05 || Math.abs(shade - this._lutShade) > 0.06;
+        if (shifted || f % 6 === 0) {
+          setTables(this.gain); lut.renderSky();
+          if (f % 12 === 0) lut.renderProbe({ gain: this.gain }, false);
+          this.bakedGain = this.gain;
+          this._lutAlt = altKm; this._lutMurk = murk; this._lutShade = shade;
+        }
+        if (shifted || f % 6 === 3) {
+          setTables(this.bakedGain); lut.renderAP();
+        }
+      }
     }
     const g = this.gain;
     ENV.uSkyP.value.set(air.g, g / this.bakedGain, murk, night);
@@ -313,24 +352,29 @@ export class Sky {
     ENV.uSkySun.value.copy(dir);
     ENV.uNight.value = night;
 
-    // ---- ambient light from the sky dome itself: first the sky alone, then with the ground's bounce below.
-    fitSkyIrradiance(tmp.setRGB(0, 0, 0), AMB_SCALE, AMB_GRAY);
-    skyIrradiance(0, 1, 0, acc);
-    // Ground bounce: a little of the sunlight and skylight coming back up off the land.
-    tmp.copy(acc).multiplyScalar(0.3).add(tmp2.copy(sc).multiplyScalar(0.066 * Math.max(dir.y, 0) * (1 - 0.8 * shade)));
-    fitSkyIrradiance(tmp.multiplyScalar(1 / AMB_SCALE), AMB_SCALE, AMB_GRAY);
-    skyIrradiance(0, 1, 0, ENV.uAmbSky.value);
-    skyIrradiance(0, -1, 0, ENV.uAmbGround.value);
-    ENV.uZenith.value.copy(skyRadiance(0, 1, 0, tmp));
-    // Horizon color for haze: average around the compass, leaving out the bright patch under the sun.
-    acc.setRGB(0, 0, 0);
-    let brightest = -1; tmp2.setRGB(0, 0, 0);
-    for (let k = 0; k < 6; k++) {
-      const a = k * 1.0472 + 0.3; skyRadiance(Math.cos(a), 0.05, Math.sin(a), tmp); acc.add(tmp);
-      const l = tmp.r + tmp.g + tmp.b; if (l > brightest) { brightest = l; tmp2.copy(tmp); }
+    // ---- ambient light from the sky dome itself: recompute SH + horizon color when probe or mix changes (or every 4th frame).
+    const needSH = gotProbe || jump || scrub || !this._shValid || (this.frame & 3) === 0
+      || Math.abs(murk - this._shMurk) > 0.015 || Math.abs(shade - this._shShade) > 0.015 || Math.abs(g / (this._shGain || 1) - 1) > 0.015;
+    if (needSH) {
+      this._shValid = true; this._shMurk = murk; this._shShade = shade; this._shGain = g;
+      fitSkyIrradiance(tmp.setRGB(0, 0, 0), AMB_SCALE, AMB_GRAY);
+      skyIrradiance(0, 1, 0, acc);
+      // Ground bounce: a little of the sunlight and skylight coming back up off the land.
+      tmp.copy(acc).multiplyScalar(0.3).add(tmp2.copy(sc).multiplyScalar(0.066 * Math.max(dir.y, 0) * (1 - 0.8 * shade)));
+      fitSkyIrradiance(tmp.multiplyScalar(1 / AMB_SCALE), AMB_SCALE, AMB_GRAY, true);
+      skyIrradiance(0, 1, 0, ENV.uAmbSky.value);
+      skyIrradiance(0, -1, 0, ENV.uAmbGround.value);
+      ENV.uZenith.value.copy(skyRadiance(0, 1, 0, tmp));
+      // Horizon color for haze: average around the compass, leaving out the bright patch under the sun.
+      acc.setRGB(0, 0, 0);
+      let brightest = -1; tmp2.setRGB(0, 0, 0);
+      for (let k = 0; k < 6; k++) {
+        const a = k * 1.0472 + 0.3; skyRadiance(Math.cos(a), 0.05, Math.sin(a), tmp); acc.add(tmp);
+        const l = tmp.r + tmp.g + tmp.b; if (l > brightest) { brightest = l; tmp2.copy(tmp); }
+      }
+      ENV.uFogCol.value.copy(acc).sub(tmp2).multiplyScalar(0.2);
+      ENV.uHorizon.value.copy(ENV.uFogCol.value);
     }
-    ENV.uFogCol.value.copy(acc).sub(tmp2).multiplyScalar(0.2);
-    ENV.uHorizon.value.copy(ENV.uFogCol.value);
     this.uGround.value.setRGB(0.07, 0.08, 0.05).multiply(tmp.copy(sc).multiplyScalar(0.7 * Math.max(dir.y, 0.1) * (1 - 0.8 * shade)).add(ENV.uAmbSky.value));
 
     // ---- disks, stars and the Milky Way
@@ -373,7 +417,7 @@ export class Sky {
     this.envT -= dt;
     const key = `${Math.round(e * 1.5)}|${Math.round(this.moonElev)}|${Math.round(hour * 4)}|${Math.round(murk * 12)}|${Math.round(shade * 6)}|${airKey}|${Math.round(Math.log(g) * 6)}|${moonLight}`;
     if (!this.envRT || (key !== this.envKey && (this.envT <= 0 || jump))) {
-      this.envKey = key; this.envT = 1.2;
+      this.envKey = key; this.envT = 2.5;
       this.uEnvPass.value = 1;
       const rt = this.pmrem.fromScene(this.envScene, 0, 0.1, 5000);
       this.uEnvPass.value = 0;

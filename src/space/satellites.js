@@ -18,6 +18,7 @@ const LIST = [
   { id: 'goes', name: 'GOES East', kind: 'comsat', alt: 35786e3, inc: 0, lon: -75.2 },
 ];
 const RING = 180;
+const _up = new THREE.Vector3(), _fw = new THREE.Vector3(), _back = new THREE.Vector3(), _right = new THREE.Vector3(), _basis = new THREE.Matrix4();
 
 export class Satellites {
   constructor(cosmos, mods) {
@@ -35,7 +36,10 @@ export class Satellites {
 
   /** Lay the orbits out for a flight starting now from a site. */
   reset(clock, site) {
-    for (const s of this.sats) { if (s.model) s.model.root.parent?.remove(s.model.root); if (s.ring) { this.rings.remove(s.ring); s.ring.geometry.dispose(); } }
+    for (const s of this.sats) {
+      if (s.model) { s.model.root.parent?.remove(s.model.root); s.model.dispose?.(); }
+      if (s.ring) { this.rings.remove(s.ring); s.ring.geometry.dispose(); s.ring.material.dispose(); }
+    }
     this.sats.length = 0; this.target = null; this.ti = -1;
     const th0 = earthAngle(clock, 0);
     for (const d of LIST) {
@@ -86,9 +90,9 @@ export class Satellites {
         if (!s.model) { try { s.model = this.mods.satmodels.buildSatellite(s.kind); } catch (e) { console.warn(e); s.model = { root: new THREE.Group(), failed: true }; } }
         const root = s.model.root;
         // +Y away from the Earth, -Z the way it is going.
-        const up = new THREE.Vector3(s.r[0], s.r[2], -s.r[1]).normalize(), fw = new THREE.Vector3(s.v[0], s.v[2], -s.v[1]).normalize();
-        const right = new THREE.Vector3().crossVectors(up, fw.clone().negate()).normalize();
-        root.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(right, up, fw.clone().negate()));
+        _up.set(s.r[0], s.r[2], -s.r[1]).normalize(); _fw.set(s.v[0], s.v[2], -s.v[1]).normalize();
+        _back.copy(_fw).negate(); _right.crossVectors(_up, _back).normalize();
+        root.quaternion.setFromRotationMatrix(_basis.makeBasis(_right, _up, _back));
         cs.place(root, s.r); root.updateMatrixWorld(true);
         near.push(root);
         if (!s.model.failed) continue;
@@ -114,5 +118,15 @@ export class Satellites {
       }
     }
     // The target's distance is from the craft, not the camera: the mission sets that after (see Mission.hud).
+  }
+
+  dispose() {
+    for (const s of this.sats) {
+      if (s.model) { s.model.root.parent?.remove(s.model.root); s.model.dispose?.(); }
+      if (s.ring) { this.rings.remove(s.ring); s.ring.geometry.dispose(); s.ring.material.dispose(); }
+    }
+    this.sats.length = 0; this.target = null; this.ti = -1;
+    this.cosmos.far.remove(this.points); this.cosmos.far.remove(this.rings);
+    this.geo.dispose(); this.points.material.dispose();
   }
 }

@@ -35,28 +35,13 @@
 //   prop      optional propeller: { blades, disk: names of the parts that turn and of the blur drawn in their place
 //             once it is running, hub: [x, y] of the shaft }
 
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import * as TSL from 'three/tsl';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
-import { PILOT_EYE, PILOT_VIEW } from './model.js';
-import { loadPit, animatePit, table } from './pit.js';
-
-const files = new Map();                 // url -> promise of the file's bytes (kept: a model is parsed afresh each time it is chosen)
-const fetchFile = (url) => {
-  if (!files.has(url)) files.set(url, fetch(url).then((r) => { if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`); return r.arrayBuffer(); }).catch((e) => { files.delete(url); throw e; }));
-  return files.get(url);
-};
-
-let glowTex = null;
-function glow() {
-  if (glowTex) return glowTex;
-  const c = document.createElement('canvas'); c.width = c.height = 64;
-  const g = c.getContext('2d'), gr = g.createRadialGradient(32, 32, 0, 32, 32, 32);
-  gr.addColorStop(0, 'rgba(255,255,255,1)'); gr.addColorStop(0.12, 'rgba(255,255,255,0.85)'); gr.addColorStop(0.4, 'rgba(255,255,255,0.16)'); gr.addColorStop(1, 'rgba(255,255,255,0)');
-  g.fillStyle = gr; g.fillRect(0, 0, 64, 64);
-  glowTex = new THREE.CanvasTexture(c); glowTex.userData.shared = true;
-  return glowTex;
-}
+import { uVal, tslMaterial } from '../render/tsl.js';
+import { glowTexture } from './kit.js';
+import { loadPit, animatePit, table, fetchFile, plain, hingeMatrix, disposeSubtree } from './pit.js';
 
 // What moves the rig, from the flight model's state. A variant's `drive` adds to these or replaces them.
 const DRIVE = {
@@ -66,21 +51,34 @@ const DRIVE = {
 
 // The flame of an afterburner: a cone of light behind the nozzle, hot and blue-white at the root, orange and
 // thinning toward the tip, with the shock diamonds standing in it.
-const BURNER_VERT = /* glsl */`
-varying vec2 vUv; varying vec3 vN, vV;
-void main() { vUv = uv; vec4 mv = modelViewMatrix * vec4(position, 1.0); vN = normalize(normalMatrix * normal); vV = normalize(-mv.xyz); gl_Position = projectionMatrix * mv; }`;
-const BURNER_FRAG = /* glsl */`
-uniform float uLevel, uTime;
-varying vec2 vUv; varying vec3 vN, vV;
-void main() {
-  float t = 1.0 - vUv.y;                                            // 0 at the nozzle, 1 at the tip
-  float rim = pow(abs(dot(normalize(vN), normalize(vV))), 1.4);     // brightest where the cone is seen through its middle
-  float diamonds = 0.65 + 0.35 * pow(0.5 + 0.5 * sin(t * 26.0 - 1.2), 3.0) * (1.0 - t);
-  float flick = 0.9 + 0.1 * sin(uTime * 71.0 + t * 9.0) * sin(uTime * 43.0);
-  float a = pow(max(1.0 - t, 0.0), 1.6) * rim * diamonds * flick * uLevel;
-  vec3 c = mix(vec3(0.75, 0.82, 1.0), vec3(1.0, 0.42, 0.12), smoothstep(0.0, 0.5, t));
-  gl_FragColor = vec4(c * a * 9.0, a);
-}`;
+function createBurnerMaterial() {
+  const uLevel = uVal(0), uTime = uVal(0);
+  const vUv = TSL.varying(TSL.uv(), 'vBurnerUv');
+  const vN = TSL.varying(TSL.transformNormalToView(TSL.normalLocal).normalize(), 'vBurnerN');
+  const vV = TSL.varying(TSL.positionView.negate().normalize(), 'vBurnerV');
+  const frag = TSL.Fn(() => {
+    const t = TSL.float(1.0).sub(vUv.y);                                            // 0 at the nozzle, 1 at the tip
+    const rim = TSL.abs(TSL.dot(TSL.normalize(vN), TSL.normalize(vV))).pow(1.4);     // brightest where the cone is seen through its middle
+    const diamonds = TSL.float(0.65).add(
+      TSL.float(0.35).mul(TSL.sin(t.mul(26.0).sub(1.2)).mul(0.5).add(0.5).pow(3.0)).mul(TSL.float(1.0).sub(t))
+    );
+    const flick = TSL.float(0.9).add(
+      TSL.float(0.1).mul(TSL.sin(uTime.mul(71.0).add(t.mul(9.0)))).mul(TSL.sin(uTime.mul(43.0)))
+    );
+    const a = TSL.max(TSL.float(1.0).sub(t), 0.0).pow(1.6).mul(rim).mul(diamonds).mul(flick).mul(uLevel);
+    const c = TSL.mix(TSL.vec3(0.75, 0.82, 1.0), TSL.vec3(1.0, 0.42, 0.12), TSL.smoothstep(0.0, 0.5, t));
+    return TSL.vec4(c.mul(a).mul(9.0), a);
+  })();
+  const mat = tslMaterial({
+    fragmentNode: frag,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+  });
+  mat.uniforms = { uLevel, uTime };
+  return mat;
+}
 
 /**
  * The glazing as the post-processing wants it, to draw rain and frost on it in the cockpit view (see GLASS_VERT in
@@ -153,40 +151,47 @@ export async function loadAircraft(variant) {
   };
 
   // ---- parts: those a hinge moves stay as they are; the rest are merged, one mesh a material
-  const moving = [], still = new Map(), panes = [], list = [...(src.children.length === 1 && !src.children[0].isMesh ? src.children[0].children : src.children)];
+  const moving = [], still = new Map(), panes = [], replacedMats = new Set(), keptMats = new Set();
+  const list = [...(src.children.length === 1 && !src.children[0].isMesh ? src.children[0].children : src.children)];
   for (const o of list) {
     const names = namesOf(o);
-    if ((M.hide || []).some((re) => names.some((n) => re.test(n)))) continue;
+    if ((M.hide || []).some((re) => names.some((n) => re.test(n)))) { disposeSubtree(o); continue; }
     const hinges = rig.filter((r) => r.on.some((n) => names.includes(n)));
     const is = (list) => (list || []).some((re) => names.some((n) => re.test(n)));
-    if (is(M.clear)) o.traverse((c) => { if (c.isMesh) { c.material = c.material.clone(); c.material.transparent = true; c.material.depthWrite = false; c.material.userData.decal = true; } });
+    if (is(M.clear)) o.traverse((c) => { if (c.isMesh) { replacedMats.add(c.material); c.material = c.material.clone(); c.material.transparent = true; c.material.depthWrite = false; c.material.userData.decal = true; } });
     if (M.prop && (is(M.prop.blades) || is(M.prop.disk))) {
       // the propeller: turned about its shaft each frame; the blades give way to the blur once the engine runs
       const disk = is(M.prop.disk);
-      o.traverse((c) => { if (c.isMesh) { tidy(c.material); c.castShadow = !disk; c.receiveShadow = !disk; if (disk) c.renderOrder = 4; } });
-      o.matrixAutoUpdate = false; holder.add(o); (parts.prop || (parts.prop = { blades: [], disk: [], angle: 0, hub: M.prop.hub }))[disk ? 'disk' : 'blades'].push(o);
+      const pr = parts.prop || (parts.prop = { blades: [], disk: [], diskMats: [], angle: 0, hub: M.prop.hub });
+      o.traverse((c) => { if (c.isMesh) { tidy(c.material); keptMats.add(c.material); c.castShadow = !disk; c.receiveShadow = !disk; if (disk) { c.renderOrder = 4; pr.diskMats.push(c.material); } } });
+      o.matrixAutoUpdate = false; holder.add(o); pr[disk ? 'disk' : 'blades'].push(o);
       continue;
     }
-    o.traverse((c) => { if (c.isMesh) { tidy(c.material); const clear = c.material.transparent; c.castShadow = !clear; c.receiveShadow = !clear; if (clear) c.renderOrder = 3; } });
+    o.traverse((c) => { if (c.isMesh) { tidy(c.material); const cl = c.material.transparent; c.castShadow = !cl; c.receiveShadow = !cl; if (cl) c.renderOrder = 3; } });
     if (M.pit && is(M.pit.glass)) o.traverse((c) => { if (c.isMesh) panes.push(c.geometry); });
-    if (M.pit && is(M.outside)) away.add(o);
+    if (M.pit && is(M.outside)) { o.traverse((c) => { if (c.isMesh) keptMats.add(c.material); }); away.add(o); }
     else if (M.pit && is(M.glaze)) {
       // window panes painted on the outside model: from the seat they are glass (see `inside` in animate)
-      o.traverse((c) => { if (c.isMesh) { const m = c.material = c.material.clone(); glaze.push({ m, rough: m.roughness, metal: m.metalness, env: m.envMapIntensity, side: m.side }); c.castShadow = false; c.renderOrder = 3; } });
+      o.traverse((c) => { if (c.isMesh) { replacedMats.add(c.material); const m = c.material = c.material.clone(); keptMats.add(m); glaze.push({ m, rough: m.roughness, metal: m.metalness, env: m.envMapIntensity, side: m.side }); c.castShadow = false; c.renderOrder = 3; } });
       holder.add(o);
     } else if (hinges.length) {
+      o.traverse((c) => { if (c.isMesh) keptMats.add(c.material); });
       o.matrixAutoUpdate = false; o.matrix.identity();
-      moving.push({ o, hinges, stow: (M.stow || []).some((re) => names.some((n) => re.test(n))), key: '' });
+      moving.push({ o, hinges, stow: (M.stow || []).some((re) => names.some((n) => re.test(n))), last: new Float64Array(hinges.length).fill(NaN) });
       holder.add(o);
-    } else o.traverse((c) => { if (c.isMesh) { if (!still.has(c.material)) still.set(c.material, []); still.get(c.material).push(c.geometry); } });
+    } else o.traverse((c) => { if (c.isMesh) { keptMats.add(c.material); plain(c.geometry); if (!still.has(c.material)) still.set(c.material, []); still.get(c.material).push(c.geometry); } });
   }
+  for (const m of replacedMats) if (!keptMats.has(m)) m.dispose();
   if (panes.length) { parts.glass = rainGlass(panes, v.eye); parts.glass.position.add(holder.position); root.add(parts.glass); }
   for (const [mat, geos] of still) {
     const g = geos.length > 1 ? mergeGeometries(geos, false) : geos[0];
-    if (geos.length > 1) for (const x of geos) x.dispose();
-    const m = new THREE.Mesh(g, mat), clear = mat.transparent;
-    m.castShadow = !clear; m.receiveShadow = !clear; if (clear) m.renderOrder = 3;
-    holder.add(m);
+    const clear = mat.transparent;
+    for (const x of g ? [g] : geos) {
+      const m = new THREE.Mesh(x, mat);
+      m.castShadow = !clear; m.receiveShadow = !clear; if (clear) m.renderOrder = 3;
+      holder.add(m);
+    }
+    if (g && geos.length > 1) for (const x of geos) x.dispose();
   }
   parts.paint = paint; parts.clear = clear; parts.glaze = glaze; parts.moving = moving;
   parts.drive = { ...DRIVE, ...(M.drive || {}) }; parts.driven = {};
@@ -206,7 +211,7 @@ export async function loadAircraft(variant) {
     if (!p) return;
     const lens = new THREE.Mesh(new THREE.SphereGeometry(r, 10, 8), new THREE.MeshBasicMaterial({ color }));
     lens.position.set(...P(p)); root.add(lens);
-    const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: glow(), color, blending: THREE.AdditiveBlending, depthWrite: false, transparent: true }));
+    const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTexture(), color, blending: THREE.AdditiveBlending, depthWrite: false, transparent: true }));
     s.position.copy(lens.position); s.renderOrder = 6; root.add(s);
     lights[name] = { lens, glow: s };
   };
@@ -222,7 +227,7 @@ export async function loadAircraft(variant) {
   if (M.burner) {
     const B = M.burner, geo = new THREE.CylinderGeometry(B.r, B.r * 0.22, B.len, 24, 1, true);
     geo.translate(0, -B.len / 2, 0); geo.rotateX(-Math.PI / 2);                   // the nozzle end at the origin, the flame toward +Z
-    const mat = new THREE.ShaderMaterial({ vertexShader: BURNER_VERT, fragmentShader: BURNER_FRAG, uniforms: { uLevel: { value: 0 }, uTime: { value: 0 } }, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide });
+    const mat = createBurnerMaterial();
     parts.burners = B.at.map((p) => { const m = new THREE.Mesh(geo, mat); m.position.set(...P(p)); m.renderOrder = 5; m.visible = false; m.frustumCulled = false; root.add(m); return m; });
     parts.burnerMat = mat;
   }
@@ -233,16 +238,17 @@ export async function loadAircraft(variant) {
   parts.exhaust = (M.exhaust || []).map((e) => [...P(e), e[3], e[4]]);
   parts.nozzles = parts.exhaust.map((e) => new THREE.Vector3(e[0], e[1], e[2]));     // where the contrails begin
   parts.gearHeight = sp.gearHeight;
-  PILOT_EYE.set(...P(v.eye)); parts.eye = PILOT_EYE.clone();
-  PILOT_VIEW.down = v.view?.down ?? 0.08; PILOT_VIEW.lean = v.view?.lean || null;
+  // Return eye/view metadata and a deferred pit loader so selectAircraft() commits them only if this load wins.
+  const ep = P(v.eye);
+  parts.eye = new THREE.Vector3(ep[0], ep[1], ep[2]);
+  parts.viewDown = v.view?.down ?? 0.08; parts.viewLean = v.view?.lean || null;
   parts.animate = animate;
-  // The cockpit comes after: the aircraft is flown from the outside view, or from a bare seat, until it is in (or if it never is).
-  if (M.pit) parts.pitLoading = loadPit(v, parts, holder.position).catch((e) => { console.warn(`The cockpit of the ${v.name} could not be loaded:`, e); });
+  if (M.pit) parts.startPit = () => { if (!parts.pitLoading && !parts.disposed) parts.pitLoading = loadPit(v, parts, holder.position).catch((e) => { console.warn(`The cockpit of the ${v.name} could not be loaded:`, e); }); };
   animate(parts, { gear: 1, flap: 0, airbrake: 0, elev: 0, rud: 0, ail: 0, reheat: 0, agl: 0, crashed: null, fuel: 1, thrustLevel: 0 }, 0, 0, 0, 0);
   return { root, parts, variant: v };
 }
 
-const mA = new THREE.Matrix4(), mB = new THREE.Matrix4(), mC = new THREE.Matrix4(), axis = new THREE.Vector3();
+const mA = new THREE.Matrix4(), mB = new THREE.Matrix4(), mC = new THREE.Matrix4();
 
 /** Each frame: hinged parts, afterburner, lights, rain on the paint (the generated aircraft's animateAircraft hands over to this). */
 function animate(parts, ac, dt, time, night, wet = 0) {
@@ -250,18 +256,12 @@ function animate(parts, ac, dt, time, night, wet = 0) {
   const D = parts.driven;
   for (const k in parts.drive) D[k] = Math.round(Math.max(-1, Math.min(1, parts.drive[k](ac) || 0)) * 400) / 400;
   for (const p of parts.moving) {
-    let key = '';
-    for (const h of p.hinges) key += D[h.by] + ',';
-    if (key === p.key) continue;
-    p.key = key;
+    let dirty = false;
+    const hs = p.hinges, last = p.last;
+    for (let i = 0; i < hs.length; i++) { const v = D[hs[i].by] ?? 0; if (v !== last[i]) { last[i] = v; dirty = true; } }
+    if (!dirty) continue;
     const m = p.o.matrix.identity();
-    for (const h of p.hinges) {
-      const val = table(h.tab, D[h.by] ?? 0);
-      axis.set(h.axis[0], h.axis[1], h.axis[2]);
-      if (h.kind === 't') mA.makeTranslation(axis.x * val, axis.y * val, axis.z * val);
-      else mA.makeTranslation(h.c[0], h.c[1], h.c[2]).multiply(mB.makeRotationAxis(axis, val * Math.PI / 180)).multiply(mC.makeTranslation(-h.c[0], -h.c[1], -h.c[2]));
-      m.multiply(mA);
-    }
+    for (let i = 0; i < hs.length; i++) m.multiply(hingeMatrix(hs[i], table(hs[i].tab, last[i])));
     p.o.matrixWorldNeedsUpdate = true;
     if (p.stow) p.o.visible = D.gear > 0.02;
   }
@@ -272,7 +272,9 @@ function animate(parts, ac, dt, time, night, wet = 0) {
     pr.angle -= dt * (running ? 24 + 140 * thr : Math.min(ac.tas || 0, 45) * 0.5);
     mA.makeTranslation(pr.hub[0], pr.hub[1], 0).multiply(mB.makeRotationZ(pr.angle)).multiply(mC.makeTranslation(-pr.hub[0], -pr.hub[1], 0));
     for (const o of pr.blades) { o.visible = !running; o.matrix.copy(mA); o.matrixWorldNeedsUpdate = true; }
-    for (const o of pr.disk) { o.visible = running; o.matrix.copy(mA); o.matrixWorldNeedsUpdate = true; o.traverse((c) => { if (c.isMesh) c.material.opacity = 1.05 - 0.45 * thr; }); }
+    const op = Math.min(1, 1.05 - 0.45 * thr);
+    for (const o of pr.disk) { o.visible = running; o.matrix.copy(mA); o.matrixWorldNeedsUpdate = true; }
+    for (const m of pr.diskMats) m.opacity = op;
   }
 
   if (parts.burners) {

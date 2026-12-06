@@ -129,6 +129,13 @@ function cellCover(rho, rhoA, hc, ph, skirt, tall) {
   return Math.max(k, ka);
 }
 
+function addLayer(acc, cov, base, top, conv, pr) {
+  if (cov <= 0.003) return;
+  cov = Math.min(cov, 1);
+  acc.keep *= 1 - cov; acc.ws += cov; acc.wb += base * cov; acc.wt += top * cov; acc.wc += conv * cov;
+  if (pr > acc.precip) acc.precip = pr;
+}
+
 export class Weather {
   constructor() {
     this.noise = makeCloudNoise();
@@ -148,7 +155,7 @@ export class Weather {
     this.trans = null;                                   // the transition under way: { from, to, seconds, t, progress, remaining }
     this.evolve = false; this.evolveEvery = 2400; this.evolveOver = 900;   // slow drift between related situations: on/off, seconds settled, seconds changing
     this.at = { x: 0, z: 0, hx: 0, hz: -1, rx: 0, rz: 0 };   // where the aircraft was last sampled, and which way it was going
-    this.hemi = 0;                                       // +1 north of the equator, -1 south (read from REGION when a situation is staged)
+    this.hemi = REGION.lat0 < 0 ? -1 : 1;                // +1 north of the equator, -1 south (read from REGION when a situation is staged)
     this.cellAreas = [];
     this.drift = { x: 0, y: 0, z: 0 };   // accumulated cloud-noise advection (m)
     this.org = { x: 0, z: 0 };           // how far the window of the world has been moved under the weather (see shift)
@@ -169,6 +176,7 @@ export class Weather {
     // was last baked. What is more than that is cloud still forming: the renderer draws it thin and wispy.
     this.M = new Float32Array(N * N); this.rowT = new Float64Array(N); this.mature = true;
     this.col = { cov: 0, base: 0, top: 0, conv: 0, precip: 0, cirrus: 0, front: 0, cell: 0, fog: 0, cold: 0, warm: 0, cu: 0, cuBase: 1200, line: 0, lineD: 0, band: 0, rainEnd: 0 };
+    this._acc = { keep: 1, wb: 0, wt: 0, wc: 0, ws: 0, precip: 0 };
     this.setup('fair', null, 12);
   }
 
@@ -213,7 +221,7 @@ export class Weather {
       const si = i - di, sj = j - dj;
       this.M[j * N + i] = si >= 0 && si < N && sj >= 0 && sj < N ? M[sj * N + si] : 1;
     }
-    this.mo.shift(di, dj);
+    this.mo.shift(di, dj, this.time);
     this.org.x += dx; this.org.z += dz;
     this.drift.x -= dx; this.drift.z -= dz;             // the noise is read at position + drift
   }
@@ -278,7 +286,7 @@ export class Weather {
     const eta = dist / 72;                                       // seconds to fly the route
     const low = (x, z, amp, sig, vx, vz, fronts = true) => {
       const l = { x, z, amp, sig, vx, vz, fronts, trough: fronts ? 3 : 0, thC: -115 * D2R, thW: -12 * D2R, curlC: -0.3, curlW: -0.25, s: 1, hs: 1,
-        life: 21600 + R() * 10800, p0: 0.45 };                    // (staged near its deepest, already filling: see lowDepth)
+        life: 21600 + R() * 10800, p0: 0.45, seed: amp };         // (staged near its deepest, already filling: see lowDepth)
       l.age = l.p0 * l.life;
       this.lows.push(l); return l;
     };
@@ -333,8 +341,7 @@ export class Weather {
       const n = mon ? 9 : sct ? 5 : 7;
       for (let i = 0; i < n; i++) {
         const t = 0.12 + (0.86 * (i + R() * 0.8)) / n, side = (i % 2 ? 1 : -1) * (9e3 + R() * 34e3);
-        const ux = (r.bx - r.ax) / dist, uz = (r.bz - r.az) / dist;
-        area(r.ax + (r.bx - r.ax) * t - uz * side, r.az + (r.bz - r.az) * t + ux * side, 12e3, 1);
+        area(r.ax + (r.bx - r.ax) * t - uz0 * side, r.az + (r.bz - r.az) * t + ux0 * side, 12e3, 1);
       }
       area(mx, mz, Math.max(120e3, dist), mon ? 8 : sct ? 3 : 6);
       if (sct) {
@@ -359,8 +366,7 @@ export class Weather {
       // Lay the cold front square across the route so it is met about 55% of the way
       // along, and move the low so the front advances into its warm sector.
       const sig = 115e3, d0 = 1.15 * sig, speed = 11;
-      const ux = (r.bx - r.ax) / dist, uz = (r.bz - r.az) / dist;
-      let ox = -uz, oz = ux;                                       // outward along the front, pointing south-ish
+      let ox = -uz0, oz = ux0;                                     // outward along the front, pointing south-ish
       if (oz < 0) { ox = -ox; oz = -oz; }
       const vx = oz * speed, vz = -ox * speed;                     // toward the warm-sector side
       const px = r.ax + (r.bx - r.ax) * 0.55, pz = r.az + (r.bz - r.az) * 0.55, tc = eta * 0.55;
@@ -557,7 +563,7 @@ export class Weather {
     if (!this.invDT) { this.invH = b.invH; this.invD = b.invD; } else if (!b.invDT) { b.invH = this.invH; b.invD = this.invD; }
     if (!this.hazeCap) this.hazeTop = b.hazeTop; else if (!b.hazeCap) b.hazeTop = this.hazeTop;
     for (const k of AIR) tr.air[k] = b[k] - this[k];
-    tr.hazeInv = 1 / d.haze - 1 / this.haze;
+    tr.hazeInv = 1 / Math.max(d.haze, 100) - 1 / Math.max(this.haze, 100);
 
     this.kind = kind; this.rng = R; this.trans = tr;
   }
@@ -567,7 +573,7 @@ export class Weather {
     const tr = this.trans, p0 = tr.p, p = tr.p = Math.min(1, (tr.t += dt) / tr.seconds), de = ease(p) - ease(p0);
     tr.progress = p; tr.remaining = Math.max(0, tr.seconds - tr.t);
     for (const k of AIR) this[k] += tr.air[k] * de;
-    this.haze = 1 / Math.max(1 / this.haze + tr.hazeInv * de, 2.5e-6);
+    this.haze = 1 / Math.max(1 / Math.max(this.haze, 100) + tr.hazeInv * de, 2.5e-6);
     for (const o of tr.objs) {
       const w = o.tw, f = ease(clamp((p - w.a) / (w.b - w.a), 0, 1));
       for (const k in w.to) o[k] = lerp(w.from[k], w.to[k], f);
@@ -768,8 +774,9 @@ export class Weather {
     // Clouds drift with the mid-level flow.
     this.drift.x += this.flowX * 1.5 * dt; this.drift.z += this.flowZ * 1.5 * dt;
     this._ground(dt);
-    // The maps are rebaked a few rows a frame; quicker while a short transition is under way, so each refresh is a small step.
-    this.bakeSome(this.trans ? clamp(Math.round((15360 * dt) / this.trans.seconds), 6, 18) : 6);
+    // The maps are rebaked a couple of rows a frame in steady weather (refreshes the 400 km grid every ~1 s, 200x faster than front advection);
+    // quicker while a short transition is under way, so each refresh is a small step.
+    this.bakeSome(this.trans ? clamp(Math.round((15360 * dt) / this.trans.seconds), 6, 18) : 2);
   }
 
   // ---------------------------------------------------------------- pressure and wind
@@ -866,13 +873,9 @@ export class Weather {
 
   /** Cloud layer over a point: coverage, base/top (m ASL), convective fraction, precipitation. */
   column(x, z, out = this.col) {
-    let keep = 1, wb = 0, wt = 0, wc = 0, ws = 0, precip = 0, cirrus = this.cirrus * 0.6, front = 0, cellS = 0, fogS = 0, cold = 0, warm = 0, lineS = 0, lineD = 0, bandS = 0;
-    const add = (cov, base, top, conv, pr) => {
-      if (cov <= 0.003) return;
-      cov = Math.min(cov, 1);
-      keep *= 1 - cov; ws += cov; wb += base * cov; wt += top * cov; wc += conv * cov;
-      if (pr > precip) precip = pr;
-    };
+    const acc = this._acc;
+    acc.keep = 1; acc.wb = 0; acc.wt = 0; acc.wc = 0; acc.ws = 0; acc.precip = 0;
+    let cirrus = this.cirrus * 0.6, front = 0, cellS = 0, fogS = 0, cold = 0, warm = 0, lineS = 0, lineD = 0, bandS = 0;
     const terr = this.grid(this.terr, x, z), moist = this.grid(this.moist, x, z);
     const hr = this.hour, diurnal = 0.3 + 0.7 * clamp(Math.sin((Math.PI * (hr - 8)) / 12), 0, 1);
     const n = fbm(this.cu, (x + this.drift.x * 0.5) / 46e3, (z + this.drift.z * 0.5) / 46e3, 2);
@@ -892,17 +895,17 @@ export class Weather {
     for (const l of this.lows) {
       const g = this.fronts(l, x, z);
       const core = l.s * Math.exp(-(g.d * g.d) / (2 * 0.09 * l.sig * l.sig)) * (l.fronts ? 1 : 0.5) * Math.min(1, -l.amp / 18);
-      add(core, 420, 6200, 0.2, core * 0.6);
+      addLayer(acc, core, 420, 6200, 0.2, core * 0.6);
       if (!l.fronts) continue;
       if (g.eW > 0.002) {
         const s = g.sW, w = g.eW * smoothstep(-22e3, 0, s) * (1 - smoothstep(70e3, 175e3, s));
-        add(w, 260 + Math.max(s, 0) * 0.021, 6400, 0.05, g.eW * smoothstep(-16e3, 0, s) * (1 - smoothstep(30e3, 95e3, s)) * (0.5 + 0.15 * n2));
+        addLayer(acc, w, 260 + Math.max(s, 0) * 0.021, 6400, 0.05, g.eW * smoothstep(-16e3, 0, s) * (1 - smoothstep(30e3, 95e3, s)) * (0.5 + 0.15 * n2));
         cirrus = Math.max(cirrus, g.eW * smoothstep(-22e3, 0, s) * (1 - smoothstep(170e3, 310e3, s)));
       }
       if (g.eC > 0.002) {
-        const lump = 0.72 + 0.28 * this.cu(g.d / 9000, l.amp);
+        const lump = 0.72 + 0.28 * this.cu(g.d / 9000, l.seed ?? l.amp);
         const w = g.eC * Math.exp(-Math.pow((g.sC - 4000) / 11e3, 2)) * lump;
-        add(w * 1.15, 620, 8200 + 2600 * lump, 1, w * 0.95);
+        addLayer(acc, w * 1.15, 620, 8200 + 2600 * lump, 1, w * 0.95);
         front = Math.max(front, w);
         cirrus = Math.max(cirrus, g.eC * Math.exp(-Math.pow((g.sC - 32e3) / 42e3, 2)) * 0.75);
       }
@@ -910,7 +913,7 @@ export class Weather {
       if (g.cold > 0.01) {
         cold = Math.max(cold, g.cold);
         const sh = g.cold * smoothstep(0.05, 0.7, n2);
-        add(sh * 0.5, 1150, 3300, 0.75, g.cold * smoothstep(0.42, 0.8, n2) * 0.4);
+        addLayer(acc, sh * 0.5, 1150, 3300, 0.75, g.cold * smoothstep(0.42, 0.8, n2) * 0.4);
       }
     }
 
@@ -922,7 +925,7 @@ export class Weather {
       const mature = smoothstep(0.2, 0.35, ph) * (1 - smoothstep(0.82, 1, ph));
       const cov = s * (1 - smoothstep(0.7 * c.r, 1.45 * c.r, d));
       const cb = this.cellBase(c);                                    // hand-placed cells sit clear of the local ground
-      add(cov, cb, cb + 2980 + 7600 * smoothstep(0, 0.42, ph), 1, mature * (1 - smoothstep(0.3 * c.r, 0.95 * c.r, d)));
+      addLayer(acc, cov, cb, cb + 2980 + 7600 * smoothstep(0, 0.42, ph), 1, mature * (1 - smoothstep(0.3 * c.r, 0.95 * c.r, d)));
       cellS = Math.max(cellS, cov);
       const ax = dx - c.vx * 90, az = dz - c.vz * 90;                // anvil streams downwind
       cirrus = Math.max(cirrus, mature * (1 - smoothstep(c.r, 3.3 * c.r, Math.hypot(ax, az))) * 0.85);
@@ -936,8 +939,8 @@ export class Weather {
       const d = this._ld, lump = 0.72 + 0.28 * this.cu(((z - q.z) * q.nx - (x - q.x) * q.nz) / 9000, q.seed);
       const wall = e * smoothstep(6500, 3000, d) * smoothstep(-22e3, -12e3, d), shelf = smoothstep(-2500, 3500, d);
       const lb = q.base - 300 * smoothstep(-1500, 1500, d);
-      add(wall, lb, lerp(9800 + 2800 * lump, lb + 900, shelf), lerp(1, 0.25, smoothstep(0, 3000, d)), e * smoothstep(400, -2200, d) * smoothstep(-17e3, -9e3, d) * (0.82 + 0.18 * lump));
-      add(e * 0.96 * smoothstep(-150e3, -85e3, d) * smoothstep(-9e3, -18e3, d), 2400, 8600, 0.08, e * 0.4 * smoothstep(-95e3, -40e3, d) * smoothstep(-12e3, -19e3, d));
+      addLayer(acc, wall, lb, lerp(9800 + 2800 * lump, lb + 900, shelf), lerp(1, 0.25, smoothstep(0, 3000, d)), e * smoothstep(400, -2200, d) * smoothstep(-17e3, -9e3, d) * (0.82 + 0.18 * lump));
+      addLayer(acc, e * 0.96 * smoothstep(-150e3, -85e3, d) * smoothstep(-9e3, -18e3, d), 2400, 8600, 0.08, e * 0.4 * smoothstep(-95e3, -40e3, d) * smoothstep(-12e3, -19e3, d));
       cirrus = Math.max(cirrus, e * 0.9 * smoothstep(80e3, 15e3, d) * smoothstep(-185e3, -120e3, d));
       if (e > lineS) { lineS = e; lineD = d; }
     }
@@ -951,7 +954,7 @@ export class Weather {
       const dl = Math.abs(ph - row) * b.spacing, e = b.s * (1 - smoothstep(0.7 * b.r, b.r, rr));
       const lump = smoothstep(-0.45, 0.45, this.cu((al - this.drift.x * b.ux - this.drift.z * b.uz) / 7500, row * 7.3 + b.seed));
       const cov = e * (1 - smoothstep(0.45 * b.width, b.width, dl));
-      add(cov, b.base, b.base + (b.top - b.base) * (0.55 + 0.45 * lump), 0.85, e * b.precip * (1 - smoothstep(0.2 * b.width, 0.62 * b.width, dl)) * (0.5 + 0.5 * lump));
+      addLayer(acc, cov, b.base, b.base + (b.top - b.base) * (0.55 + 0.45 * lump), 0.85, e * b.precip * (1 - smoothstep(0.2 * b.width, 0.62 * b.width, dl)) * (0.5 + 0.5 * lump));
       bandS = Math.max(bandS, cov);
     }
 
@@ -966,7 +969,7 @@ export class Weather {
       const chill = smoothstep(2, -10, this.grid(this.tsea, x, z) + this.tAnom);   // over-water air this cold makes towering lake-effect showers
       // (over the lowlands a line of cumulus at the usual base; on the mountains a cap down over the summits)
       const lift = smoothstep(0.3, 0.9, wet), hill = smoothstep(300, 1200, terr), top = Math.max(terr, 0) + 1300 + (1100 + 1700 * chill) * lift;
-      add(sat * (0.75 + 0.25 * moist), Math.max(650, lerp(cuBase, terr * 0.55, hill)), top, clamp(lerp(0.55, 0.3, hill) + 0.45 * chill * lift, 0, 1), smoothstep(0.95, 1.3, hum) * (0.35 + 0.35 * chill));
+      addLayer(acc, sat * (0.75 + 0.25 * moist), Math.max(650, lerp(cuBase, terr * 0.55, hill)), top, clamp(lerp(0.55, 0.3, hill) + 0.45 * chill * lift, 0, 1), smoothstep(0.95, 1.3, hum) * (0.35 + 0.35 * chill));
     }
 
     // The lee of a range in a strong flow: the sinking air leaves a clear slot along the foot of the mountains, lens
@@ -977,17 +980,17 @@ export class Weather {
       const d = dx * A.nx + dz * A.nz + 3500 * this.cu(ac / 45e3, A.seed), e = A.s * (1 - smoothstep(260e3, 340e3, Math.abs(ac)));
       cu *= 1 - e * smoothstep(-A.slot - 12e3, -A.slot + 4000, d) * (1 - smoothstep(60e3, 140e3, d));
       const sheet = e * smoothstep(0, 4500, d) * (1 - smoothstep(170e3, 260e3, d));
-      add(sheet * 0.97, A.base + 300 * n2, A.base + 700 + 300 * n2, 0, 0);
+      addLayer(acc, sheet * 0.97, A.base + 300 * n2, A.base + 700 + 300 * n2, 0, 0);
       cirrus = Math.max(cirrus, sheet * 0.5);
       for (let k = 0; k < 3; k++) {
         // one row of lenses per wave crest: two in the slot, one out past the end of the arch
         const dr = d + A.slot - (k === 0 ? 13e3 : k === 1 ? 27e3 : A.slot + 285e3), row = Math.round(ac / 36e3), j = this.cu(row * 3.7 + k * 11, A.seed);
         const q = Math.hypot(dr / 5200, (ac - (row + 0.3 * j) * 36e3) / (9500 + 2500 * j));
-        if (q < 1) add(e * (1 - smoothstep(0.72, 1, q)), A.lens + 450 * k + 300 * j, A.lens + 450 * k + 300 * j + 650, 0, 0);
+        if (q < 1) addLayer(acc, e * (1 - smoothstep(0.72, 1, q)), A.lens + 450 * k + 300 * j, A.lens + 450 * k + 300 * j + 650, 0, 0);
       }
     }
 
-    add(cu, cuBase, cuTop, 0.55 + 0.4 * this.humidity * smoothstep(1500, 3000, cuTop - cuBase), cu > 0.3 ? (cu - 0.3) * 1.2 * smoothstep(0.2, 0.7, n2) * smoothstep(0.8, 0.9, this.humidity) : 0);
+    addLayer(acc, cu, cuBase, cuTop, 0.55 + 0.4 * this.humidity * smoothstep(1500, 3000, cuTop - cuBase), cu > 0.3 ? (cu - 0.3) * 1.2 * smoothstep(0.2, 0.7, n2) * smoothstep(0.8, 0.9, this.humidity) : 0);
 
     const L = this.layer;
     if (L && L.k > 0.001) {
@@ -996,7 +999,7 @@ export class Weather {
       // k < 1: the deck is forming or breaking up. It is in patches (the first to form are the last to go), which spread
       // and join as it thickens; while it is broken it sits higher, shallower and lumpier, and nothing falls from it.
       const k = L.k, th = 1.3 - 1.6 * k, patch = k >= 1 ? 1 : smoothstep(th - 0.15, th + 0.15, 0.5 + 0.38 * n + 0.2 * n2), lift = 420 * (1 - k);
-      add(L.cov * lerp(br, 0.9 + 0.1 * br, L.steady) * patch, L.base + 250 * n + lift, L.top + 400 * n + lift - (L.top - L.base) * 0.5 * (1 - k), lerp(0.4, L.conv, k),
+      addLayer(acc, L.cov * lerp(br, 0.9 + 0.1 * br, L.steady) * patch, L.base + 250 * n + lift, L.top + 400 * n + lift - (L.top - L.base) * 0.5 * (1 - k), lerp(0.4, L.conv, k),
         L.precip * lerp(showers, 0.7 + 0.3 * showers, L.steady) * smoothstep(0.5, 0.95, k));
     }
 
@@ -1007,19 +1010,19 @@ export class Weather {
       const s = burn * (1 - smoothstep(0.65 * f.r, f.r * (1.05 + 0.2 * n2), d));
       if (s > 0.01 && terr < f.top) {
         // Fog hugs the surface: it wins the blend outright where present.
-        const k = s * s; keep *= 1 - s; ws = ws * (1 - k) + s; wb = wb * (1 - k); wt = wt * (1 - k) + (f.top + 40 * n2) * s; wc *= 1 - k;
+        const k = s * s; acc.keep *= 1 - s; acc.ws = acc.ws * (1 - k) + s; acc.wb *= 1 - k; acc.wt = acc.wt * (1 - k) + (f.top + 40 * n2) * s; acc.wc *= 1 - k;
         fogS = Math.max(fogS, s);
       }
     }
 
-    const cov = clamp((1 - keep) * this.ctl.cover, 0, 1);
+    const cov = clamp((1 - acc.keep) * this.ctl.cover, 0, 1);
     out.cov = cov;
-    if (ws > 0.001) { out.base = wb / ws; out.top = Math.max(wt / ws, out.base + 120); out.conv = clamp(wc / ws, 0, 1); }
+    if (acc.ws > 0.001) { out.base = acc.wb / acc.ws; out.top = Math.max(acc.wt / acc.ws, out.base + 120); out.conv = clamp(acc.wc / acc.ws, 0, 1); }
     else { out.base = 1200; out.top = 2000; out.conv = 0.5; }
     // The debug panel's cloud height: every cloud raised or lowered (not the fog, which lies on the ground).
     const lift = this.ctl.lift * (1 - fogS);
     if (lift) { out.base = Math.max(out.base + lift, 30); out.top = Math.max(out.top + lift, out.base + 120); out.cuBase = Math.max(out.cuBase + lift, 30); }
-    out.precip = clamp(precip * this.ctl.precip, 0, 1) * smoothstep(0.05, 0.4, cov);
+    out.precip = clamp(acc.precip * this.ctl.precip, 0, 1) * smoothstep(0.05, 0.4, cov);
     out.cirrus = clamp(cirrus, 0, 1);
     out.front = front; out.cell = cellS; out.fog = fogS; out.cold = cold; out.warm = warm;
     out.line = lineS; out.lineD = lineD; out.band = bandS;
@@ -1065,7 +1068,7 @@ export class Weather {
     }
   }
 
-  bakeRows(n) {
+  bakeRows(n, refreshWind = true) {
     const N = WX_N, H = WORLD_HALF, c = this.col;
     for (let r = 0; r < n && this.row < N; r++, this.row++) {
       const j = this.row, z = ((j + 0.5) / N) * 2 * H - H;
@@ -1085,12 +1088,13 @@ export class Weather {
     }
     if (this.row >= N) {
       this.A.set(this.A2); this.B.set(this.B2); this.mo.swap();
-      this.row = 0; this.dirty = true; this.refreshWindGrid();
+      this.row = 0; this.dirty = true;
+      if (refreshWind) this.refreshWindGrid();
     }
   }
   bakeSome(rows) { this.bakeRows(rows); }
   /** Bake the whole map now; the renderer shows it at once instead of blending toward it (snap). */
-  bakeAll() { this.refreshWindGrid(); if (this.mature) this.mo.spinUp(this); this.row = 0; this.bakeRows(WX_N); this.snap = true; }
+  bakeAll() { this.refreshWindGrid(); if (this.mature) this.mo.spinUp(this); this.row = 0; this.bakeRows(WX_N, false); this.snap = true; }
 
   // ---------------------------------------------------------------- point sample for the flight model
 
@@ -1184,14 +1188,13 @@ export class Weather {
    */
   grain() {
     const g = this._grain || (this._grain = { x: 1, z: 0, rng: null });
-    if (g.rng !== this.rng) {
+    if (!this.trans && g.rng !== this.rng) {
       const fl = Math.hypot(this.flowX, this.flowZ);
       g.x = fl > 0.2 ? this.flowX / fl : 1; g.z = fl > 0.2 ? this.flowZ / fl : 0; g.rng = this.rng;
     }
     return g;
   }
 
-  /** How much of a fog bank there is at this hour (1: all of it; radiation fog that does not persist burns off through the morning). */
   /** How much of a fog bank is there (0..1): f.s is a bank forming (in the night, or in a transition) or going, and fog that
    *  is not the lasting kind burns off in the morning sun. */
   fogAmount(f) { const h = this.hour; return (f.s ?? 1) * (f.persist || h < 8.5 || h >= 14 ? 1 : 1 - smoothstep(8.5, 11.5, h)); }

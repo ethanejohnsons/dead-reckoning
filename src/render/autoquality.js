@@ -14,16 +14,28 @@
 const ORDER = ['low', 'med', 'high'];
 export const TIER_NAMES = { low: 'Low', med: 'Medium', high: 'High', ultra: 'Ultra' };
 
-/** A first guess at the tier from what the browser says the graphics card is. */
-export function tierForHardware(gl) {
+/** A first guess at the tier from what the browser says the graphics card is (accepts WebGPURenderer or WebGL2 context). */
+export function tierForHardware(src) {
   let name = '';
-  try { const e = gl.getExtension('WEBGL_debug_renderer_info'); name = String(e ? gl.getParameter(e.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER)); } catch { /* not told */ }
-  if (/swiftshader|llvmpipe|software|basic render/i.test(name)) return 'low';                          // no graphics card at all
-  if (/adreno|mali|powervr|apple a\d+/i.test(name)) return 'low';                                         // phones, tablets and the laptops built on their chips
-  if (/apple m\d+ (pro|max|ultra)/i.test(name)) return 'high';
+  try {
+    if (src?.backend?.isWebGPUBackend) {
+      const info = src.backend.device?.adapterInfo || src.backend.adapter?.info;
+      name = [info?.vendor, info?.architecture, info?.device, info?.description].filter(Boolean).join(' ');
+    } else {
+      const gl = src?.backend?.gl || (src?.getContext ? src.getContext() : src);
+      if (gl?.getParameter) {
+        const e = gl.getExtension?.('WEBGL_debug_renderer_info');
+        name = String(e ? gl.getParameter(e.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER));
+      }
+    }
+  } catch { /* not told */ }
+  if (/swiftshader|llvmpipe|lavapipe|software|basic render|\bwarp\b/i.test(name)) return 'low';          // no graphics card at all
+  if (/adreno|mali|powervr|apple a\d+|\bqualcomm\b|\barm\b/i.test(name)) return 'low';                    // phones, tablets and the laptops built on their chips
+  if (/apple m\d+ (pro|max|ultra)|apple.*metal-[34]/i.test(name)) return 'high';
   if (/apple/i.test(name)) return 'med';                                                                  // the plain M-series, and Safari, which says only "Apple GPU"
-  if (/rtx|gtx (1[0-9]|9)\d\d|radeon rx|radeon pro|arc\b|quadro/i.test(name)) return 'high';
-  if (/iris(\(r\))? ?xe|radeon(?! rx)|geforce/i.test(name)) return 'med';
+  // WebGPU adapterInfo often omits product names and only reports vendor + architecture (e.g. "nvidia ada-lovelace", "amd rdna-3", "intel xe-hpg").
+  if (/rtx|gtx (1[0-9]|9)\d\d|radeon rx|radeon pro|arc\b|quadro|ada[- ]?lovelace|blackwell|ampere|turing|hopper|volta|rdna[- ]?[234]|xe2?[- ]?hpg|battlemage|alchemist/i.test(name)) return 'high';
+  if (/iris(\(r\))? ?xe|radeon(?! rx)|geforce|pascal|maxwell|rdna([- ]?1)?\b|gcn[- ]?[45]|xe2?[- ]?lpg|gen[- ]?12/i.test(name)) return 'med';
   if (/intel/i.test(name)) return 'low';                                                                 // older integrated graphics
   return 'med';
 }
@@ -32,7 +44,8 @@ export class AutoQuality {
   constructor() {
     this.tier = 'med';
     this.miss = 0; this.low = 0; this.high = 0; this.hold = 8;
-    this.failed = ORDER.length;         // the lowest tier that has proved too much (an index into ORDER)
+    this.failed = ORDER.length;         // lowest tier that recently proved too much (expires after a long calm spell)
+    this.failedAt = 0; this.clock = 0;
     /** Changes of tier so far. */
     this.changes = 0;
   }
@@ -54,6 +67,8 @@ export class AutoQuality {
   update(frameMs, res) {
     if (!(frameMs > 0) || frameMs > 250) return null;            // paused, hidden, or the first frame
     const dt = frameMs / 1000, budget = 1000 / res.target;
+    this.clock += dt;
+    if (this.failed < ORDER.length && this.clock - this.failedAt > 90) this.failed = ORDER.length;
     if (this.hold > 0) { this.hold -= dt; return null; }
     this.miss += ((frameMs > budget * 1.3 ? 1 : 0) - this.miss) * 0.03;
     const floor = !res.enabled || res.scale <= res.min + 0.051;                                        // resolution has given all it can
@@ -62,7 +77,7 @@ export class AutoQuality {
     this.low = floor && this.miss > 0.3 ? this.low + dt : 0;
     this.high = room ? this.high + dt : 0;
     const i = ORDER.indexOf(this.tier);
-    if (this.low > 4 && i > 0) { this.failed = Math.min(this.failed, i); return this.set(ORDER[i - 1]); }
+    if (this.low > 4 && i > 0) { this.failed = Math.min(this.failed, i); this.failedAt = this.clock; return this.set(ORDER[i - 1]); }
     // (without a timer on the graphics card, frames on time say little about how much is to spare: wait longer)
     if (this.high > (timed ? 25 : 50) && i < ORDER.length - 1 && i + 1 < this.failed) return this.set(ORDER[i + 1]);
     return null;

@@ -4,5 +4,6 @@ dist
 .claude
 tools
 *.md
+*.mp4
 .env
 compose.yaml

@@ -116,7 +116,7 @@ export class Aircraft {
   get pitch() { fwd.set(0, 0, -1).applyQuaternion(this.quat); return Math.asin(clamp(fwd.y, -1, 1)); }
   get bank() {
     right.set(1, 0, 0).applyQuaternion(this.quat); up.set(0, 1, 0).applyQuaternion(this.quat);
-    return Math.atan2(-right.y, up.y);
+    return Math.hypot(right.y, up.y) < 1e-4 ? 0 : Math.atan2(-right.y, up.y);
   }
   /** Ground track (deg true) and ground speed (m/s). */
   get track() { return (Math.atan2(this.vel.x, -this.vel.z) / D2R + 360) % 360; }
@@ -130,6 +130,8 @@ export class Aircraft {
    */
   step(dt, input, env) {
     if (this.crashed) return;
+    dt = clamp(dt, 0, 0.025);                                       // keep explicit-Euler contact springs unconditionally stable
+    if (!(dt > 0)) return;
     this.t += dt;
     const S = this.spec, q = this.quat, QREF = 0.5 * RHO0 * S.vRef * S.vRef;      // dynamic pressure the control gains are quoted at
     const rho = airDensity(this.pos.y);
@@ -214,6 +216,7 @@ export class Aircraft {
     // --- Control law and aerodynamic moments (expressed as angular accelerations)
     const om = this.omega;
     const wow = this.wheelsDown > 0;
+    const levelK = smoothstep(0.1, 0.35, Math.cos(this.pitch));     // fade bank-based turn coupling near ±90° vertical pitch
     let de;
     if (wow) {
       // Direct elevator on the ground, eased off as the nose comes up so the tail cannot be dragged.
@@ -223,11 +226,11 @@ export class Aircraft {
       // Turn compensation: add the pitch rate a level, coordinated turn needs at this
       // bank angle, so rolling into a turn doesn't immediately drop the nose.
       const bank = Math.min(Math.abs(this.bank), 0.9);
-      const qTurn = (G / Math.max(V, 20)) * Math.sin(bank) * Math.tan(bank) * (1 - smoothstep(0.6, 0.9, bank) * 0.5);
+      const qTurn = levelK * (G / Math.max(V, 20)) * Math.sin(bank) * Math.tan(bank) * (1 - smoothstep(0.6, 0.9, bank) * 0.5);
       // Rolling into a steeper bank needs more lift; feed the extra angle of attack in as the bank
       // changes (and take it out again rolling level) so the flight path does not sag or balloon.
       const steep = Math.abs(this.bank) < 0.9 ? -om.z * Math.sign(this.bank) : 0;
-      const qLoad = (Math.min(1.2, (S.mass * G) / (Math.max(qbar, 80) * S.S)) / S.CLa) * (Math.tan(bank) / Math.cos(bank)) * steep;
+      const qLoad = levelK * (Math.min(1.2, (S.mass * G) / (Math.max(qbar, 80) * S.S)) / S.CLa) * (Math.tan(bank) / Math.cos(bank)) * steep;
       const qCmd = input.pitch * (input.pitch > 0 ? qMax : qMax * 0.7) + (qTurn + qLoad) * (1 - sig);
       const err = qCmd - om.x;
       const raw = S.pitchGain * err + this.trimI;
@@ -248,11 +251,13 @@ export class Aircraft {
     // Yaw rate of a balanced turn at this bank. Yaw damping works about it rather than about zero,
     // so a banked aircraft turns without skidding and needs no rudder to stay coordinated.
     const bk = this.bank;
-    const rTurn = wow ? 0 : (G / Math.max(V, 20)) * Math.sin(clamp(bk, -0.9, 0.9)) * (1 - sig) * (1 - smoothstep(1.2, 1.7, Math.abs(bk)));
+    const rTurn = wow ? 0 : levelK * (G / Math.max(V, 20)) * Math.sin(clamp(bk, -0.9, 0.9)) * (1 - sig) * (1 - smoothstep(1.2, 1.7, Math.abs(bk)));
     const rErr = -om.y - rTurn;
-    let aPitch = qt * S.pitchPower * this.elev * auth - qn * (S.pitchStiff * (alpha - 2 * D2R) + 2.2 * sig) - S.pitchDamp * sqn * om.x;
+    // Use sin(alpha - 2 deg) so tailwinds / tail-slides (u < 0) stay continuous across ±pi.
+    const pitchRestore = u > 0 ? Math.sin(alpha - 2 * D2R) : Math.sin(alpha - 2 * D2R) * 0.35;
+    let aPitch = qt * S.pitchPower * this.elev * auth - qn * (S.pitchStiff * pitchRestore + 2.2 * sig) - S.pitchDamp * sqn * om.x;
     // (the last term is a trace of spiral stability: left alone, a banked aircraft very slowly rolls level)
-    let aRollR = qn * (S.rollPower * this.ail * auth - 2.2 * beta) - S.rollDamp * sqn * -om.z + 0.35 * sqn * rErr - (wow ? 0 : 0.045 * sqn * Math.sin(bk));
+    let aRollR = qn * (S.rollPower * this.ail * auth - 2.2 * beta) - S.rollDamp * sqn * -om.z + 0.35 * sqn * rErr - (wow ? 0 : 0.045 * levelK * sqn * Math.sin(bk));
     let aYawR = qt * S.yawPower * this.rud + qn * (6.5 * beta - 0.22 * this.ail) - 2.6 * sqn * rErr;
     // Wing drop in the stall, and turbulence shaking the airframe.
     aRollR += qn * sig * 2.4 * noise1(t * 0.9, 5);
@@ -264,10 +269,10 @@ export class Aircraft {
     TQ.set(aPitch * S.Ipitch, -aYawR * S.Iyaw, -aRollR * S.Iroll);
 
     // --- Landing gear and ground contact
-    let down = 0;
+    let down = 0, gearNf = 0;
     this.agl = this.pos.y - S.gearHeight - env.ground(this.pos.x, this.pos.z);
     if (this.agl > this.maxAgl) this.maxAgl = this.agl;
-    if (this.agl < 25) {
+    if (this.agl < Math.max(25, (S.span || 12) + 15)) {
       fwd.set(0, 0, -1).applyQuaternion(q); right.set(1, 0, 0).applyQuaternion(q);
       const steer = input.yaw * 0.34 * clamp(1.1 - this.groundSpeed / S.steerFade, 0.08, 1);
       for (const w of S.wheels) {
@@ -290,7 +295,7 @@ export class Aircraft {
           this.touchdown = { sink, closing, speed: this.groundSpeed, t: this.t, hard: closing > 3 };
           if (closing > S.sinkMax) { this.crashed = sink > 0.7 * closing ? 'Hit the ground too hard' : 'Flew into terrain'; return; }
         }
-        down++;
+        down++; gearNf += Nf;
         // Wheel heading on the ground plane (nose wheel steers).
         let hx = fwd.x, hz = fwd.z;
         if (!w.main) { const cs = Math.cos(steer), sn = Math.sin(w.z > 0 ? -steer : steer); /* (a tail wheel steers the other way) */ const nx = hx * cs - hz * sn; hz = hx * sn + hz * cs; hx = nx; }
@@ -350,7 +355,7 @@ export class Aircraft {
     this.onGround = down > 0;
 
     // --- Integrate
-    this.gLoad = Faero.y / (S.mass * G);
+    this.gLoad = (Faero.y + gearNf) / (S.mass * G);
     this.vel.addScaledVector(F, dt / S.mass);
     this.pos.addScaledVector(this.vel, dt);
     om.x += (TQ.x / S.Ipitch) * dt; om.y += (TQ.y / S.Iyaw) * dt; om.z += (TQ.z / S.Iroll) * dt;
@@ -358,6 +363,9 @@ export class Aircraft {
     if (wl > 1e-7) {
       dq.setFromAxisAngle(v1.copy(om).multiplyScalar(1 / wl), wl * dt);
       q.multiply(dq).normalize();
+    }
+    if (!Number.isFinite(this.pos.x + this.pos.y + this.pos.z + this.vel.x + this.vel.y + this.vel.z + q.x + q.y + q.z + q.w)) {
+      this.vel.set(0, 0, 0); om.set(0, 0, 0); q.identity(); this.crashed = 'Simulation error'; return;
     }
     // Hold a parked aircraft still against numerical creep.
     if (down === 3 && this.brake > 0.5 && this.groundSpeed < 0.25 && this.thrustLevel < 0.2) {

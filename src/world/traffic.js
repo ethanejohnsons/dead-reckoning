@@ -9,7 +9,12 @@
 // a bridge, which is built apart) a vehicle starts again at the other end, which from the air reads as the flow
 // of the road. There are fewer on the roads at night, and they show their lights.
 
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import * as TSL from 'three/tsl';
+import { ENV } from '../core/env.js';
+import { applyAtmosphereTSL } from './atmosphere.js';
+import { regionHeightTSL, terrainLightTSL, localShadowTSL, cloudShadowTSL, localLightTSL } from './groundlight.js';
+import { uVal, tslMaterial, finiteVec3, billboardClip } from '../render/tsl.js';
 
 // By class of road (0 freeway, trunk, primary, secondary, tertiary, 5 minor): meters of lane to a vehicle at
 // the busiest hour, speed (m/s), and what share of the vehicles are trucks.
@@ -43,174 +48,255 @@ function vehicleGeometry() {
   return g;
 }
 
-// The size of a vehicle by its kind (length, width, height, m): the GLSL of every pass below starts from it.
-const SIZE_GLSL = /* glsl */`
-vec3 vehicleSize(float kind) { return kind < 0.5 ? vec3(4.5, 1.8, 1.42) : kind < 1.5 ? vec3(4.9, 1.95, 1.75) : kind < 2.5 ? vec3(6.2, 2.1, 2.5) : vec3(15.5, 2.5, 3.9); }`;
+// The size of a vehicle by its kind (length, width, height, m): every pass below starts from it.
+const vehicleSizeTSL = TSL.Fn(([kind]) => {
+  return TSL.select(
+    kind.lessThan(0.5), TSL.vec3(4.5, 1.8, 1.42),
+    TSL.select(
+      kind.lessThan(1.5), TSL.vec3(4.9, 1.95, 1.75),
+      TSL.select(kind.lessThan(2.5), TSL.vec3(6.2, 2.1, 2.5), TSL.vec3(15.5, 2.5, 3.9))
+    )
+  );
+});
 
-const VERT = /* glsl */`
-attribute float aPart;
-attribute vec4 aP;            // where it stands, relative to the mesh; kind (0 car, 1 tall car or pickup, 2 van, 3 truck) + fade / 2
-attribute vec4 aD;            // the way it faces (unit vector); paint, packed
-centroid varying vec3 vWorld, vN, vPaint;
-centroid varying vec3 vL;     // position in the vehicle: across, up, along (-0.5 .. 0.5, 0 .. 1, -0.5 .. 0.5)
-flat varying vec2 vKind;      // kind, part
-${SIZE_GLSL}
-void main() {
-  float kind = floor(aP.w), show = fract(aP.w) * 2.0;
-  // length, width, height; where the cabin starts and ends along the body, and how far it is drawn in from the sides
-  vec3 size = vehicleSize(kind);
-  vec3 p = position;
-  if (aPart > 0.5) {
-    vec2 cab = kind < 0.5 ? vec2(-0.3, 0.14) : kind < 1.5 ? vec2(-0.42, 0.16) : kind < 2.5 ? vec2(-0.5, 0.36) : vec2(-0.5, 0.33);
-    p.z = mix(cab.x, cab.y, p.z + 0.5);
-    p.x *= kind < 1.5 ? 0.88 : 1.0;
-    if (kind > 2.5 && position.y > 0.9) p.y = 1.0;
-  } else if (kind > 2.5 && p.z > 0.33) p.y = min(p.y, 0.5) + (p.y > 0.5 ? 0.22 : 0.0);        // a truck's tractor stands lower than its trailer
-  vL = vec3(position.x, p.y, p.z);
-  vec3 f = normalize(aD.xyz), r = normalize(vec3(f.z, 0.0, -f.x)), u = cross(f, r);
-  vec3 local = vec3(p.x * size.y, p.y * size.z, p.z * size.x) * show;
-  vec3 wp = (modelMatrix * vec4(aP.xyz, 1.0)).xyz + r * local.x + u * local.y + f * local.z;
-  vWorld = wp; vN = r * normal.x + u * normal.y + f * normal.z;
-  float c = aD.w;
-  vPaint = vec3(mod(c, 256.0), mod(floor(c / 256.0), 256.0), floor(c / 65536.0)) / 255.0;
-  vKind = vec2(kind, aPart);
-  gl_Position = projectionMatrix * viewMatrix * vec4(wp, 1.0);
-}`;
+function makeCarMaterial(uLamps) {
+  const vWorld = TSL.varying(TSL.vec3(0.0), 'vCarWorld').setInterpolation('perspective', 'centroid');
+  const vN = TSL.varying(TSL.vec3(0.0, 1.0, 0.0), 'vCarN').setInterpolation('perspective', 'centroid');
+  const vPaint = TSL.varying(TSL.vec3(0.0), 'vCarPaint').setInterpolation('perspective', 'centroid');
+  const vL = TSL.varying(TSL.vec3(0.0), 'vCarL').setInterpolation('perspective', 'centroid');
+  const vKind = TSL.varying(TSL.vec2(0.0), 'vCarKind').setInterpolation('flat');
 
-const frag = (LIGHT_GLSL, ATMO_GLSL) => /* glsl */`
-uniform float uLamps;         // 0 by day .. 1 at night: headlights and taillights
-centroid varying vec3 vWorld, vN, vPaint;
-centroid varying vec3 vL;
-flat varying vec2 vKind;
-${LIGHT_GLSL}
-${ATMO_GLSL}
-void main() {
-  vec3 N = normalize(vN);
-  float kind = vKind.x, cabin = vKind.y;
-  vec3 alb = vPaint;
-  float gloss = 0.35;
-  // glass around the cabin of anything that is not a van or a truck's box; a windshield on those
-  bool side = abs(vN.y) < 0.5;
-  if (cabin > 0.5 && side && (kind < 1.5 || vL.z > 0.3)) { alb = vec3(0.03, 0.04, 0.05); gloss = 1.0; }
-  if (kind > 2.5 && cabin > 0.5 && vL.z < 0.3) alb = vec3(0.62, 0.62, 0.6);                    // a truck's trailer is white, whatever its tractor
-  if (cabin < 0.5 && vL.y < 0.26) alb = vec3(0.02);                                             // the shadow under the sills, the tires
-  vec2 gLit = terrainLight(vWorld, regionHeight(vWorld.xz));
-  float shadow = gLit.x * localShadow(vWorld) * (1.0 - 0.9 * cloudShadow(vWorld));
-  float ndl = max(dot(N, uSunDir), 0.0);
-  vec3 V = normalize(cameraPosition - vWorld), H = normalize(V + uSunDir);
-  float spec = pow(max(dot(N, H), 0.0), 60.0) * gloss * 1.6;
-  vec3 col = alb * (uSunCol * ndl * shadow + uAmbSky * (0.55 + 0.45 * N.y) + uAmbGround * (0.5 - 0.5 * N.y)) + uSunCol * spec * shadow * step(0.0, uSunDir.y);
-  col += alb * localLight(vWorld, N);
-  // lamps: the whole end of the body glows a little, so that a road at night is a string of white and red points
-  if (uLamps > 0.0 && cabin < 0.5 && side && abs(vL.z) > 0.49 && vL.y > 0.3) col += (vL.z > 0.0 ? vec3(1.0, 0.92, 0.75) * 3.2 : vec3(1.0, 0.05, 0.02) * 0.9) * uLamps;
-  vec4 outc = vec4(applyAtmosphere(col, cameraPosition, vWorld), 1.0);
-  if (any(isnan(outc)) || any(isinf(outc)) || !(outc.r + outc.g + outc.b < 1e4)) discard;
-  gl_FragColor = outc;
-}`;
+  const mat = tslMaterial();
+  mat.vertexNode = TSL.Fn(() => {
+    const aPart = TSL.attribute('aPart', 'float');
+    const aP = TSL.attribute('aP', 'vec4');
+    const aD = TSL.attribute('aD', 'vec4');
+    const pos = TSL.positionLocal;
+    const nrm = TSL.normalLocal;
+
+    const kind = TSL.floor(aP.w);
+    const show = TSL.fract(aP.w).mul(2.0);
+    const size = vehicleSizeTSL(kind);
+    const p = pos.toVar();
+    TSL.If(aPart.greaterThan(0.5), () => {
+      const cab = TSL.select(
+        kind.lessThan(0.5), TSL.vec2(-0.3, 0.14),
+        TSL.select(
+          kind.lessThan(1.5), TSL.vec2(-0.42, 0.16),
+          TSL.select(kind.lessThan(2.5), TSL.vec2(-0.5, 0.36), TSL.vec2(-0.5, 0.33))
+        )
+      );
+      p.z.assign(TSL.mix(cab.x, cab.y, p.z.add(0.5)));
+      p.x.mulAssign(TSL.select(kind.lessThan(1.5), TSL.float(0.88), TSL.float(1.0)));
+      TSL.If(kind.greaterThan(2.5).and(pos.y.greaterThan(0.9)), () => {
+        p.y.assign(1.0);
+      });
+    }).ElseIf(kind.greaterThan(2.5).and(p.z.greaterThan(0.33)), () => {
+      // a truck's tractor stands lower than its trailer
+      p.y.assign(TSL.min(p.y, 0.5).add(TSL.select(p.y.greaterThan(0.5), TSL.float(0.22), TSL.float(0.0))));
+    });
+
+    vL.assign(TSL.vec3(pos.x, p.y, p.z));
+    const f = TSL.normalize(aD.xyz);
+    const r = TSL.normalize(TSL.vec3(f.z, 0.0, f.x.negate()));
+    const u = TSL.cross(f, r);
+    const local = TSL.vec3(p.x.mul(size.y), p.y.mul(size.z), p.z.mul(size.x)).mul(show);
+    const wp = TSL.modelWorldMatrix.mul(TSL.vec4(aP.xyz, 1.0)).xyz
+      .add(r.mul(local.x)).add(u.mul(local.y)).add(f.mul(local.z));
+    vWorld.assign(wp);
+    vN.assign(r.mul(nrm.x).add(u.mul(nrm.y)).add(f.mul(nrm.z)));
+    const c = aD.w;
+    vPaint.assign(TSL.vec3(TSL.mod(c, 256.0), TSL.mod(TSL.floor(c.div(256.0)), 256.0), TSL.floor(c.div(65536.0))).div(255.0));
+    vKind.assign(TSL.vec2(kind, aPart));
+    return TSL.cameraProjectionMatrix.mul(TSL.cameraViewMatrix).mul(TSL.vec4(wp, 1.0));
+  })();
+
+  mat.fragmentNode = TSL.Fn(() => {
+    const N = TSL.normalize(vN);
+    const kind = vKind.x;
+    const cabin = vKind.y;
+    const alb = vPaint.toVar();
+    const gloss = TSL.float(0.35).toVar();
+    // glass around the cabin of anything that is not a van or a truck's box; a windshield on those
+    const side = TSL.abs(vN.y).lessThan(0.5);
+    TSL.If(cabin.greaterThan(0.5).and(side).and(kind.lessThan(1.5).or(vL.z.greaterThan(0.3))), () => {
+      alb.assign(TSL.vec3(0.03, 0.04, 0.05));
+      gloss.assign(1.0);
+    });
+    TSL.If(kind.greaterThan(2.5).and(cabin.greaterThan(0.5)).and(vL.z.lessThan(0.3)), () => {
+      alb.assign(TSL.vec3(0.62, 0.62, 0.6));                    // a truck's trailer is white, whatever its tractor
+    });
+    TSL.If(cabin.lessThan(0.5).and(vL.y.lessThan(0.26)), () => {
+      alb.assign(TSL.vec3(0.02));                               // the shadow under the sills, the tires
+    });
+    const gLit = terrainLightTSL(vWorld, regionHeightTSL(vWorld.xz));
+    const shadow = gLit.x.mul(localShadowTSL(vWorld)).mul(TSL.float(1.0).sub(cloudShadowTSL(vWorld).mul(0.9)));
+    const ndl = TSL.max(TSL.dot(N, ENV.uSunDir), 0.0);
+    const V = TSL.normalize(TSL.cameraPosition.sub(vWorld));
+    const H = TSL.normalize(V.add(ENV.uSunDir));
+    const spec = TSL.pow(TSL.max(TSL.dot(N, H), 0.0), 60.0).mul(gloss).mul(1.6);
+    const col = alb.mul(
+      ENV.uSunCol.mul(ndl).mul(shadow)
+        .add(ENV.uAmbSky.mul(N.y.mul(0.45).add(0.55)))
+        .add(ENV.uAmbGround.mul(TSL.float(0.5).sub(N.y.mul(0.5))))
+    ).add(ENV.uSunCol.mul(spec).mul(shadow).mul(TSL.step(0.0, ENV.uSunDir.y))).toVar();
+    col.addAssign(alb.mul(localLightTSL(vWorld, N)));
+    // lamps: the whole end of the body glows a little, so that a road at night is a string of white and red points
+    TSL.If(uLamps.greaterThan(0.0).and(cabin.lessThan(0.5)).and(side).and(TSL.abs(vL.z).greaterThan(0.49)).and(vL.y.greaterThan(0.3)), () => {
+      const lampCol = TSL.select(vL.z.greaterThan(0.0), TSL.vec3(1.0, 0.92, 0.75).mul(3.2), TSL.vec3(1.0, 0.05, 0.02).mul(0.9));
+      col.addAssign(lampCol.mul(uLamps));
+    });
+    const outc = applyAtmosphereTSL(col, TSL.cameraPosition, vWorld);
+    return TSL.vec4(finiteVec3(outc), 1.0);
+  })();
+  mat.uniforms = { uLamps };
+  return mat;
+}
 
 // The shadow a vehicle throws: a soft-edged dark patch on the road under it, pushed away from the sun by its
 // height (the sun's shadow maps do not take in the traffic). Under cloud and at night what is left is the
 // darkness under the sills. Blended over the road like the road itself, never written to depth.
-const SHADOW_VERT = /* glsl */`
-attribute vec4 aP, aD;
-uniform vec3 uSunDir;
-centroid varying vec3 vWorld;
-centroid varying vec2 vQ;
-flat varying vec3 vHalf;      // half the patch across and along (m); how much of the vehicle is shown
-${SIZE_GLSL}
-void main() {
-  float kind = floor(aP.w), show = fract(aP.w) * 2.0;
-  vec3 size = vehicleSize(kind);
-  vec2 fl = aD.xz / max(length(aD.xz), 1e-4);
-  vec3 f = vec3(fl.x, 0.0, fl.y), r = vec3(f.z, 0.0, -f.x);
-  float up = step(0.03, uSunDir.y);
-  vec2 away = -uSunDir.xz / max(uSunDir.y, 0.35) * size.z * 0.4 * up;
-  vec2 half2 = vec2(size.y, size.x) * 0.5 + 0.35 + 0.25 * size.z * up;
-  vec3 wp = (modelMatrix * vec4(aP.xyz, 1.0)).xyz + vec3(away.x, 0.05, away.y) + r * (position.x * 2.0 * half2.x) + f * (position.z * 2.0 * half2.y);
-  vWorld = wp; vQ = position.xz * 2.0; vHalf = vec3(half2, show);
-  gl_Position = projectionMatrix * viewMatrix * vec4(wp, 1.0);
-  if (show < 0.02) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-}`;
-const shadowFrag = (LIGHT_GLSL) => /* glsl */`
-uniform float uLamps;
-centroid varying vec3 vWorld;
-centroid varying vec2 vQ;
-flat varying vec3 vHalf;
-${LIGHT_GLSL}
-void main() {
-  vec2 d = (1.0 - abs(vQ)) * vHalf.xy;                         // meters in from the patch's edge
-  float a = smoothstep(0.0, 0.8, min(d.x, d.y));
-  float sun = step(0.03, uSunDir.y) * terrainLight(vWorld, regionHeight(vWorld.xz)).x * (1.0 - 0.9 * cloudShadow(vWorld));
-  gl_FragColor = vec4(vec3(0.0), a * mix(0.2, 0.58, sun) * vHalf.z * (1.0 - 0.6 * uLamps));
-}`;
+function makeShadowMaterial(uLamps) {
+  const vWorld = TSL.varying(TSL.vec3(0.0), 'vShWorld').setInterpolation('perspective', 'centroid');
+  const vQ = TSL.varying(TSL.vec2(0.0), 'vShQ').setInterpolation('perspective', 'centroid');
+  const vHalf = TSL.varying(TSL.vec3(0.0), 'vShHalf').setInterpolation('flat');
+
+  const mat = tslMaterial({
+    side: THREE.DoubleSide,
+    transparent: true,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -3,
+    polygonOffsetUnits: -12,
+  });
+
+  mat.vertexNode = TSL.Fn(() => {
+    const aP = TSL.attribute('aP', 'vec4');
+    const aD = TSL.attribute('aD', 'vec4');
+    const pos = TSL.positionLocal;
+
+    const kind = TSL.floor(aP.w);
+    const show = TSL.fract(aP.w).mul(2.0);
+    const size = vehicleSizeTSL(kind);
+    const fl = aD.xz.div(TSL.max(TSL.length(aD.xz), 1e-4));
+    const f = TSL.vec3(fl.x, 0.0, fl.y);
+    const r = TSL.vec3(f.z, 0.0, f.x.negate());
+    const up = TSL.step(0.03, ENV.uSunDir.y);
+    const away = ENV.uSunDir.xz.negate().div(TSL.max(ENV.uSunDir.y, 0.35)).mul(size.z.mul(0.4).mul(up));
+    const half2 = TSL.vec2(size.y, size.x).mul(0.5).add(0.35).add(size.z.mul(0.25).mul(up));
+    const wp = TSL.modelWorldMatrix.mul(TSL.vec4(aP.xyz, 1.0)).xyz
+      .add(TSL.vec3(away.x, 0.05, away.y))
+      .add(r.mul(pos.x.mul(2.0).mul(half2.x)))
+      .add(f.mul(pos.z.mul(2.0).mul(half2.y)));
+    vWorld.assign(wp);
+    vQ.assign(pos.xz.mul(2.0));
+    vHalf.assign(TSL.vec3(half2, show));
+    const clip = TSL.cameraProjectionMatrix.mul(TSL.cameraViewMatrix).mul(TSL.vec4(wp, 1.0));
+    return TSL.select(show.lessThan(0.02), TSL.vec4(2.0, 2.0, 2.0, 1.0), clip);
+  })();
+
+  mat.fragmentNode = TSL.Fn(() => {
+    const d = TSL.vec2(1.0).sub(TSL.abs(vQ)).mul(vHalf.xy);       // meters in from the patch's edge
+    const a = TSL.smoothstep(0.0, 0.8, TSL.min(d.x, d.y));
+    const sun = TSL.step(0.03, ENV.uSunDir.y)
+      .mul(terrainLightTSL(vWorld, regionHeightTSL(vWorld.xz)).x)
+      .mul(TSL.float(1.0).sub(cloudShadowTSL(vWorld).mul(0.9)));
+    const alpha = a.mul(TSL.mix(0.2, 0.58, sun)).mul(vHalf.z).mul(TSL.float(1.0).sub(uLamps.mul(0.6)));
+    return TSL.vec4(0.0, 0.0, 0.0, alpha);
+  })();
+  mat.uniforms = { uLamps };
+  return mat;
+}
 
 // Headlamps and tail lamps after dark, as the lamps on the towers are drawn: a soft round spot at each end of a
 // vehicle that never shrinks below a pixel or two (it dims instead), so a road reads as a string of white and red
 // points from as far off as its vehicles are drawn. Each is seen only from the end it is on. Added to the picture.
-const GLOW_VERT = /* glsl */`
-attribute vec4 aP, aD;
-attribute float aEnd;         // 1 the front, -1 the back
-uniform float uLamps, uViewH;
-varying vec3 vCol;
-varying vec2 vQ;
-${SIZE_GLSL}
-void main() {
-  float kind = floor(aP.w), show = fract(aP.w) * 2.0;
-  vec3 size = vehicleSize(kind), f = normalize(aD.xyz + vec3(0.0, 0.0, 1e-5));
-  vec3 c = (modelMatrix * vec4(aP.xyz, 1.0)).xyz + f * (aEnd * size.x * 0.5) + vec3(0.0, 0.65, 0.0);
-  vec3 toCam = cameraPosition - c;
-  float dist = max(length(toCam), 0.5), facing = dot(toCam / dist, f) * aEnd;
-  float vis = smoothstep(-0.05, 0.3, facing) * uLamps * show;
-  vec4 clip = projectionMatrix * viewMatrix * vec4(c, 1.0);
-  float pxm = 2.0 * max(clip.w, 0.1) / (uViewH * projectionMatrix[1][1]);      // meters to a pixel at the lamp
-  float lamp = aEnd > 0.0 ? 0.5 : 0.38, rad = max(lamp, 1.6 * pxm);
-  vCol = (aEnd > 0.0 ? vec3(1.0, 0.93, 0.78) * 5.0 : vec3(1.0, 0.07, 0.03) * 1.4) * vis * pow(min(1.0, lamp / rad), 1.2);
-  vQ = position.xy;
-  clip.xy += position.xy * rad * vec2(projectionMatrix[0][0], projectionMatrix[1][1]);
-  gl_Position = vis < 0.003 ? vec4(2.0, 2.0, 2.0, 1.0) : clip;
-}`;
-const GLOW_FRAG = /* glsl */`
-varying vec3 vCol;
-varying vec2 vQ;
-void main() {
-  float r2 = dot(vQ, vQ);
-  if (r2 > 1.0) discard;
-  float a = exp(-r2 * 3.5) - 0.03;
-  gl_FragColor = vec4(vCol * max(a, 0.0), 0.0);
-}`;
+function makeGlowMaterial(uLamps) {
+  const vCol = TSL.varying(TSL.vec3(0.0), 'vGlowCol');
+  const vQ = TSL.varying(TSL.vec2(0.0), 'vGlowQ');
+
+  const mat = tslMaterial({
+    side: THREE.DoubleSide,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.CustomBlending,
+    blendEquation: THREE.AddEquation,
+    blendSrc: THREE.OneFactor,
+    blendDst: THREE.OneFactor,
+    blendSrcAlpha: THREE.ZeroFactor,
+    blendDstAlpha: THREE.OneFactor,
+  });
+
+  mat.vertexNode = TSL.Fn(() => {
+    const aP = TSL.attribute('aP', 'vec4');
+    const aD = TSL.attribute('aD', 'vec4');
+    const aEnd = TSL.attribute('aEnd', 'float');
+    const pos = TSL.positionLocal;
+
+    const kind = TSL.floor(aP.w);
+    const show = TSL.fract(aP.w).mul(2.0);
+    const size = vehicleSizeTSL(kind);
+    const f = TSL.normalize(aD.xyz.add(TSL.vec3(0.0, 0.0, 1e-5)));
+    const c = TSL.modelWorldMatrix.mul(TSL.vec4(aP.xyz, 1.0)).xyz
+      .add(f.mul(aEnd.mul(size.x).mul(0.5)))
+      .add(TSL.vec3(0.0, 0.65, 0.0));
+    const toCam = TSL.cameraPosition.sub(c);
+    const dist = TSL.max(TSL.length(toCam), 0.5);
+    const facing = TSL.dot(toCam.div(dist), f).mul(aEnd);
+    const vis = TSL.smoothstep(-0.05, 0.3, facing).mul(uLamps).mul(show);
+    const clip = TSL.cameraProjectionMatrix.mul(TSL.cameraViewMatrix).mul(TSL.vec4(c, 1.0));
+    const p11 = TSL.cameraProjectionMatrix.element(1).element(1);
+    const viewH = TSL.screenSize.y;
+    const pxm = TSL.max(clip.w, 0.1).mul(2.0).div(viewH.mul(p11));      // meters to a pixel at the lamp
+    const lamp = TSL.select(aEnd.greaterThan(0.0), TSL.float(0.5), TSL.float(0.38));
+    const rad = TSL.max(lamp, pxm.mul(1.6));
+    const baseCol = TSL.select(aEnd.greaterThan(0.0), TSL.vec3(1.0, 0.93, 0.78).mul(5.0), TSL.vec3(1.0, 0.07, 0.03).mul(1.4));
+    vCol.assign(baseCol.mul(vis).mul(TSL.pow(TSL.min(1.0, lamp.div(rad)), 1.2)));
+    vQ.assign(pos.xy);
+    // Quad corner in [-0.5, 0.5]^2 expanded to diameter `sizePx` physical pixels
+    const sizePx = rad.mul(2.0).div(pxm);
+    const quadClip = billboardClip(clip, sizePx, pos.xy.mul(0.5));
+    return TSL.select(vis.lessThan(0.003), TSL.vec4(2.0, 2.0, 2.0, 1.0), quadClip);
+  })();
+
+  mat.fragmentNode = TSL.Fn(() => {
+    const r2 = TSL.dot(vQ, vQ);
+    TSL.If(r2.greaterThan(1.0), () => { TSL.Discard(); });
+    const a = TSL.exp(r2.mul(-3.5)).sub(0.03);
+    return TSL.vec4(vCol.mul(TSL.max(a, 0.0)), 0.0);
+  })();
+  mat.uniforms = { uLamps };
+  return mat;
+}
 
 export class Traffic {
-  /** group: where the mesh goes; glsl: { light, atmo } the lighting code of the city shaders; uniforms: what that code reads. */
-  constructor(group, glsl, uniforms) {
-    this.uLamps = { value: 0 };
+  /** group: where the mesh goes; legacy glsl / uniforms args are accepted and ignored (TSL reads ENV directly). */
+  constructor(group, _glsl, _uniforms) {
+    this.uLamps = uVal(0);
+    this.uViewH = uVal(1080);
     this.data = new Float32Array(MAX * 8);
     const g = vehicleGeometry(), ib = this.buffer = new THREE.InstancedInterleavedBuffer(this.data, 8);
     ib.setUsage(THREE.DynamicDrawUsage);
     g.setAttribute('aP', new THREE.InterleavedBufferAttribute(ib, 4, 0)); g.setAttribute('aD', new THREE.InterleavedBufferAttribute(ib, 4, 4));
     g.instanceCount = 0;
-    this.mesh = new THREE.Mesh(g, new THREE.ShaderMaterial({ uniforms: { ...uniforms, uLamps: this.uLamps }, vertexShader: VERT, fragmentShader: frag(glsl.light, glsl.atmo) }));
+    this.carMat = makeCarMaterial(this.uLamps);
+    this.mesh = new THREE.Mesh(g, this.carMat);
     this.mesh.frustumCulled = false; this.mesh.visible = false; this.mesh.userData.traffic = true;
     group.add(this.mesh);
     // The same vehicles twice more, from the same numbers: their shadows on the road, and their lamps at night.
     const inst = (geo) => { geo.setAttribute('aP', new THREE.InterleavedBufferAttribute(ib, 4, 0)); geo.setAttribute('aD', new THREE.InterleavedBufferAttribute(ib, 4, 4)); geo.instanceCount = 0; return geo; };
     const sg = new THREE.InstancedBufferGeometry();
     sg.setAttribute('position', new THREE.Float32BufferAttribute([-0.5, 0, -0.5, 0.5, 0, -0.5, 0.5, 0, 0.5, -0.5, 0, 0.5], 3)); sg.setIndex([0, 2, 1, 0, 3, 2]);
-    this.shadow = new THREE.Mesh(inst(sg), new THREE.ShaderMaterial({
-      uniforms: { ...uniforms, uLamps: this.uLamps }, vertexShader: SHADOW_VERT, fragmentShader: shadowFrag(glsl.light), side: THREE.DoubleSide,
-      transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -12,
-    }));
+    this.shadowMat = makeShadowMaterial(this.uLamps);
+    this.shadow = new THREE.Mesh(inst(sg), this.shadowMat);
     this.shadow.frustumCulled = false; this.shadow.visible = false; this.shadow.renderOrder = -7;            // (over the roads, which are -8)
     group.add(this.shadow);
     const gg = new THREE.InstancedBufferGeometry();
     gg.setAttribute('position', new THREE.Float32BufferAttribute([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0, -1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0], 3));
     gg.setAttribute('aEnd', new THREE.Float32BufferAttribute([1, 1, 1, 1, -1, -1, -1, -1], 1)); gg.setIndex([0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7]);
-    this.uViewH = { value: 1080 };
-    this.glow = new THREE.Mesh(inst(gg), new THREE.ShaderMaterial({
-      uniforms: { uLamps: this.uLamps, uViewH: this.uViewH }, vertexShader: GLOW_VERT, fragmentShader: GLOW_FRAG, side: THREE.DoubleSide, transparent: true, depthWrite: false,
-      blending: THREE.CustomBlending, blendEquation: THREE.AddEquation, blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor, blendSrcAlpha: THREE.ZeroFactor, blendDstAlpha: THREE.OneFactor,
-    }));
+    this.glowMat = makeGlowMaterial(this.uLamps);
+    this.glow = new THREE.Mesh(inst(gg), this.glowMat);
     this.glow.frustumCulled = false; this.glow.visible = false; this.glow.renderOrder = 5;
-    this.glow.onBeforeRender = (r) => { const rt = r.getRenderTarget(); this.uViewH.value = rt ? rt.height : r.domElement.height; };
     group.add(this.glow);
     this.sets = new Set();                // the pieces of road that have vehicles, a set to a quarter of a tile
     this.enabled = true; this.count = 0;
@@ -264,10 +350,11 @@ export class Traffic {
   update(time, cam, far, hour, night) {
     const d = this.data, level = trafficLevel(hour), ox = Math.round(cam.x / 512) * 512, oz = Math.round(cam.z / 512) * 512, near = far * 0.66;
     let n = 0;
-    if (this.enabled) for (const set of this.sets) {
+    if (this.enabled) outer: for (const set of this.sets) {
       if (!set.on) continue;
       for (const c of set.cars) {
-        if (c.rank > level || n >= MAX) continue;
+        if (n >= MAX) break outer;
+        if (c.rank > level) continue;
         const p = c.path, len = p.len;
         let s = (c.s0 + c.v * time) % len;
         if (c.dir < 0) s = len - s;
@@ -290,10 +377,14 @@ export class Traffic {
     }
     this.count = n;
     this.uLamps.value = Math.min(1, Math.max(0, (night - 0.15) / 0.35));
-    for (const m of [this.mesh, this.shadow, this.glow]) {
-      m.visible = n > 0 && (m !== this.glow || this.uLamps.value > 0);
+    const moved = ox !== this._ox || oz !== this._oz;
+    if (n && moved) { this._ox = ox; this._oz = oz; }
+    const meshes = this._meshes || (this._meshes = [this.mesh, this.shadow, this.glow]);
+    for (let k = 0; k < 3; k++) {
+      const m = meshes[k];
+      m.visible = n > 0 && (k !== 2 || this.uLamps.value > 0);
       m.geometry.instanceCount = n;
-      if (n) { m.position.set(ox, 0, oz); m.updateMatrixWorld(true); }
+      if (n && moved) { m.position.set(ox, 0, oz); m.updateMatrixWorld(true); }
     }
     if (!n) return;
     this.buffer.clearUpdateRanges?.(); this.buffer.addUpdateRange?.(0, n * 8); this.buffer.needsUpdate = true;

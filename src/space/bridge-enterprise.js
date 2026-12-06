@@ -47,7 +47,7 @@
 // update takes s = { time, exposure, speed (m/s), warp, spool, impulse, world, height (m), dest, distance (m),
 // helm, orbit }; anything missing counts as zero or empty.
 
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
 import { TAU, D2R, FONT, BLANK, box, cyl, lerp, clamp01, sstep, rng, canvas, tex, normalFromHeight, disposeTree } from './model-kit.js';
 import { cabinLight, cabMat, constLit, boxUv, Parts, meshFrom, plateGeo, Live, flushLive, softPad } from './cabin-kit.js';
 
@@ -632,9 +632,6 @@ function putSeat(K, M, kind) {
   for (const k of Object.keys(P.lists)) { const g = P.geometry(k, M); if (g) K.G.add(k, g); }
   const c = K.wpt(M, [0, 0, 0]), yaw = Math.atan2(-M.elements[2], M.elements[0]), w = kind === 'stool' ? 0.36 : 0.62;
   K.shadows.push({ x: c[0], z: c[2], w: w + 0.2, d: w + 0.25, yaw, r: 0.26, a: kind === 'stool' ? 0.4 : 0.62 });
-  if (kind === 'stool') return;
-  K.ao(new THREE.Matrix4().multiplyMatrices(M, new THREE.Matrix4().makeTranslation(0, 0.3, 0)), [0.3, 0.14, 0.32]);
-  if (kind !== 'capt' && kind !== 'end') K.ao(new THREE.Matrix4().multiplyMatrices(M, new THREE.Matrix4().makeRotationX(0.25).setPosition(0, 0.8, 0.42)), [0.27, 0.34, 0.05]);
 }
 
 /** Ops or conn: a plate on the floor carrying a wedge with lit sides, the slab of a console on it (its glass the live display `live`)
@@ -652,8 +649,6 @@ function helmUnit(K, x, z, live) {
   put('dark', plateGeo(-0.545, -0.285, 0.545, 0.285, 1, 1, () => BLANK, [], 0.0015, DARK).applyMatrix4(MS));
   put(live, plateGeo(-0.53, -0.27, 0.53, 0.27, 1, 1, (px, py) => [(px + 0.53) / 1.06, (py + 0.27) / 0.54], [], 0.003).applyMatrix4(MS));
   putSeat(K, place(x, z + 0.05), 'helm');
-  const T = (m) => new THREE.Matrix4().multiplyMatrices(M, m);
-  K.ao(T(new THREE.Matrix4().makeTranslation(0, 0.4, -0.9)), [0.3, 0.36, 0.3]); K.ao(T(new THREE.Matrix4().makeRotationX(tilt).setPosition(0, 0.8, -0.86)), [0.58, 0.05, 0.32]);
   K.shadows.push({ x, z: z - 0.42, w: 1.5, d: 2.15, r: 0.3, a: 0.55 });
   K.wins.push({ c: K.wpt(M, [0, 0.9, -0.8]), n: [0, 0.91, 0.41], area: 0.5 });
 }
@@ -665,7 +660,7 @@ function pod(K, x, z, yaw, s) {
   K.put('lcars', M, plateGeo(-0.2, -0.14, 0.2, 0.14, 1, 1, (px, py) => uv((px + 0.2) / 0.4, (py + 0.14) / 0.28), [], 0.003).applyMatrix4(MS));
   K.put('lamp', M, K.lamp(quad([-0.15, 0.1, -0.172], [0.15, 0.1, -0.172], [0.15, 0.46, -0.172], [-0.15, 0.46, -0.172], ONE, { seen: [0, 0.3, -3] }), 2));
   const c = K.wpt(M, [0, 0.3, -0.5]); K.glows.push({ x: c[0], z: c[2], r: 0.8, a: 0.3 }); K.floods.push({ p: c, i: 0.25, r: 0.5 });
-  K.ao(new THREE.Matrix4().multiplyMatrices(M, new THREE.Matrix4().makeTranslation(0, 0.32, 0)), [0.2, 0.3, 0.17]); K.shadows.push({ x, z, w: 0.44, d: 0.38, yaw, r: 0.12, a: 0.6 });
+  K.shadows.push({ x, z, w: 0.44, d: 0.38, yaw, r: 0.12, a: 0.6 });
 }
 
 // ---------------------------------------------------------------- crew
@@ -818,11 +813,17 @@ function lightRoom(geos, floods) {
 
 // ---------------------------------------------------------------- the room
 
+class NoDirectSpecLightingModel extends THREE.PhysicalLightingModel {
+  direct(input, builder) {
+    super.direct(input, builder);
+    input.reflectedLight.directSpecular.assign(0);
+  }
+}
+
 /** A cabin material (cabin-kit.js) for a room with no window: whatever highlight a light of the scene would put on it is thrown away. */
 function roomMat(U, opts) {
-  const m = cabMat(U, opts), patch = m.onBeforeCompile, key = m.customProgramCacheKey();
-  m.onBeforeCompile = (sh, r) => { patch(sh, r); sh.fragmentShader = sh.fragmentShader.replace('#include <lights_fragment_end>', '#include <lights_fragment_end>\nreflectedLight.directSpecular = vec3( 0.0 );'); };
-  m.customProgramCacheKey = () => key + 'room';
+  const m = cabMat(U, opts);
+  m.setupLightingModel = () => new NoDirectSpecLightingModel();
   return m;
 }
 
@@ -833,8 +834,7 @@ export function buildBridge() {
   const put = (list, M, ...geos) => { for (const g of geos.flat(2)) if (g) G.add(list, M ? g.applyMatrix4(M) : g); };
   const lamp = (g, k) => { const u = g.attributes.uv; for (let i = 0; i < u.count; i++) u.setXY(i, LAMP[k][0], LAMP[k][1]); return g; };
   const wpt = (M, p) => new THREE.Vector3(...p).applyMatrix4(M).toArray(), wdir = (M, d) => new THREE.Vector3(...d).transformDirection(M).toArray();
-  const ao = () => {};          // (the furniture once shaded the bake as boxes: the light is cast through the room's own geometry now, see lightRoom)
-  const K = { G, A, TR, put, lamp, ao, wpt, shadows, glows, floods, wins };
+  const K = { G, A, TR, put, lamp, wpt, shadows, glows, floods, wins };
 
   // ---- the crew: generic officers at conn and ops, at tactical and at two of the aft stations (their heads apart, to turn)
   const crew = [], RED = [0.36, 0.03, 0.035], GOLD = [0.5, 0.33, 0.06], BLUE = [0.04, 0.2, 0.3];
@@ -890,7 +890,6 @@ export function buildBridge() {
       strip(M, -hw, hw, y1 + 0.07);
       if (k === 1 || k === 4) man(new THREE.Matrix4().multiplyMatrices(M, new THREE.Matrix4().makeTranslation(k === 1 ? 0.1 : -0.08, f, 0.8)), k === 1 ? { k: 0.95, wide: 0.93, dept: GOLD, tone: [0.55, 0.36, 0.26], hair: [0.16, 0.07, 0.03], hands: [[-0.2, 0.9, -0.5], [0.17, 0.9, -0.46]] } : { k: 1.01, wide: 1.03, dept: BLUE, tone: [0.3, 0.17, 0.1], hair: [0.02, 0.015, 0.012], hands: [[-0.16, 0.9, -0.46], [0.22, 0.9, -0.5]] });
       else putSeat(K, new THREE.Matrix4().multiplyMatrices(M, new THREE.Matrix4().makeTranslation(0, f, 1.02)), 'stool');
-      ao(new THREE.Matrix4().multiplyMatrices(M, new THREE.Matrix4().makeTranslation(0, f + 0.42, 0.3)), [hw, 0.4, 0.27]);
       const c = wpt(M, [0, 0, 0.3]); shadows.push({ x: c[0], z: c[2], w: W, d: 0.62, yaw, r: 0.16, a: 0.55 });
     } else {
       put('wall', M, wallGrid(-hw, hw, b.f0, b.f1, ROWS, cols)); strip(M, -hw + 0.05, hw - 0.05);
@@ -945,7 +944,6 @@ export function buildBridge() {
       const tx = -s.n[1] * 0.006, tz = s.n[0] * 0.006, x = s.p[0] + s.n[0] * 0.096, z = s.p[1] + s.n[1] * 0.096;
       G.add('wall', quad([x - tx, 0.02, z - tz], [x + tx, 0.02, z + tz], [x + tx, W - 0.02, z + tz], [x - tx, W - 0.02, z - tz], KICK, {}));
     }
-    for (let k = 3; k < NH; k += 5) { const s = hs[k], T = railY(s.a), h = floorH(s.a), L = lean(s.a); if (T - h < 0.2) continue; ao(new THREE.Matrix4().makeRotationY(Math.atan2(s.n[0], s.n[1])).setPosition(s.p[0] + s.n[0] * L * 0.55, (T + h) / 2, s.p[1] + s.n[1] * L * 0.55), [0.34, (T - h) / 2, 0.06 + L * 0.3]); }
     // tactical: a desk of the same wood across the back, three panels of glass let into it, on a pedestal either side of the low wall
     const NT = 28, td = Array.from({ length: NT + 1 }, (_, k) => hsAt((DESK + ((360 - 2 * DESK) * k) / NT) * D2R)), dsec = fillet([[-0.16, 1.2], [-0.14, 1.246], [0.62, 1.186], [0.66, 1.15], [0.62, 1.112], [-0.12, 1.142]], 0.016, 2, true);
     const DP = stand(td, dsec), dc = (i) => { const s = td[Math.min(i, NT)]; return [s.p[0] + s.n[0] * 0.25, 1.17, s.p[1] + s.n[1] * 0.25]; };
@@ -954,7 +952,6 @@ export function buildBridge() {
       const uv = A.uv(name), Q = stand(td.slice(k0, k1 + 1), [[-0.1, 1.2468], [0.6, 1.1916]]);
       G.add('dark', skin(stand(td.slice(k0, k1 + 1), [[-0.115, 1.2462], [0.615, 1.1886]]), { seen: [0, 6, 2], rgb: DARK })); G.add('lcars', skin(Q, { seen: [0, 6, 2], uv: (i, j) => uv(1 - i / (k1 - k0), 1 - j) }));
     }
-    for (let k = 2; k < NT; k += 4) { const s = td[k]; ao(new THREE.Matrix4().makeRotationY(Math.atan2(s.n[0], s.n[1])).setPosition(s.p[0] + s.n[0] * 0.25, 1.17, s.p[1] + s.n[1] * 0.25), [0.3, 0.04, 0.4]); }
     const zb = HC + HZ, ped = [rrect(0.52, 0.16, 0.05).map(([x, z]) => [x, 0, z + zb + 0.02]), rrect(1.0, 0.22, 0.06).map(([x, z]) => [x, 1.135, z + zb - 0.02])];
     G.add('wall', skin(ped, { closedJ: true, away: [0, 0.8, zb], rgb: CORN }), ...rbox(0.74, 0.3, UP, 1.13, 0.07, CORN).map((g) => g.translate(0, 0, zb + 0.42)));
     shadows.push({ x: 0, z: zb + 0.42, w: 0.78, d: 0.34, r: 0.14, a: 0.55 });

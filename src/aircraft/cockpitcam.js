@@ -8,6 +8,7 @@
 // the aircraft (PILOT_EYE, PILOT_VIEW).
 
 import * as THREE from 'three';
+import { clamp, smoothstep as sstep } from '../core/noise.js';
 import { PILOT_EYE, PILOT_VIEW } from './model.js';
 
 /** Near plane the cockpit needs: the door frame is a hand's width from the pilot's ear. */
@@ -22,8 +23,6 @@ const LEAN = [0.035, 0.085];                 // the Cessna's lean (see below); P
 
 const S = { yaw: 0, pitch: -PILOT_VIEW.down, fov: FOV, lead: 0, last: -1, t: 0, wasDown: true, strike: null, off: new THREE.Vector3(), vel: new THREE.Vector3() };
 const v = new THREE.Vector3(), tgt = new THREE.Vector3(), q = new THREE.Quaternion(), e = new THREE.Euler(0, 0, 0, 'YXZ');
-const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
-const sstep = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
 const ease = (dt, rate) => 1 - Math.exp(-dt * rate);
 /** Smooth wandering signal in -1..1, different for each k. */
 const wander = (t, k) => 0.5 * Math.sin(t * 1.0 + k * 1.7) + 0.3 * Math.sin(t * 2.31 + k * 4.1) + 0.2 * Math.sin(t * 4.07 + k * 9.3);

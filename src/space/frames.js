@@ -73,7 +73,7 @@ export function eciToGeo(c, t, r, out = {}) {
   const d = Math.hypot(r[0], r[1], r[2]);
   let lon = (Math.atan2(r[1], r[0]) - earthAngle(c, t)) / D2R;
   lon = ((((lon + 180) % 360) + 360) % 360) - 180;
-  out.lat = Math.asin(Math.max(-1, Math.min(1, r[2] / d))) / D2R; out.lon = lon; out.alt = d - RE;
+  out.lat = d > 0 ? Math.asin(Math.max(-1, Math.min(1, r[2] / d))) / D2R : 0; out.lon = lon; out.alt = d - RE;
   return out;
 }
 /** The velocity (ECI, m/s) of the ground, or of air turning with the Earth, at an ECI position. */
@@ -85,11 +85,25 @@ export function groundVel(r, out) { out[0] = -OMEGA_E * r[1]; out[1] = OMEGA_E *
  * [ex, ey, ez, nx, ny, nz, ux, uy, uz]. Up is straight out from the Earth's center.
  */
 export function enu(r, out) {
-  const d = Math.hypot(r[0], r[1], r[2]), ux = r[0] / d, uy = r[1] / d, uz = r[2] / d;
-  let ex = -uy, ey = ux; const eh = Math.hypot(ex, ey) || 1;
-  ex /= eh; ey /= eh;
-  out[0] = ex; out[1] = ey; out[2] = 0;
-  out[3] = uy * 0 - uz * ey; out[4] = uz * ex - ux * 0; out[5] = ux * ey - uy * ex;      // north = up x east
+  const d = Math.hypot(r[0], r[1], r[2]);
+  const ux = d > 0 ? r[0] / d : 1, uy = d > 0 ? r[1] / d : 0, uz = d > 0 ? r[2] / d : 0;
+  let ex = -uy, ey = ux, ez = 0;
+  const eh = Math.hypot(ex, ey);
+  if (eh > 1e-6) {
+    ex /= eh; ey /= eh;
+  } else {
+    ex = 0; ey = 1; ez = 0;
+  }
+  let nx = uy * ez - uz * ey, ny = uz * ex - ux * ez, nz = ux * ey - uy * ex;      // north = up x east
+  const nh = Math.hypot(nx, ny, nz) || 1;
+  nx /= nh; ny /= nh; nz /= nh;
+  if (eh <= 1e-6) {
+    ex = ny * uz - nz * uy; ey = nz * ux - nx * uz; ez = nx * uy - ny * ux;
+    const eh2 = Math.hypot(ex, ey, ez) || 1;
+    ex /= eh2; ey /= eh2; ez /= eh2;
+  }
+  out[0] = ex; out[1] = ey; out[2] = ez;
+  out[3] = nx; out[4] = ny; out[5] = nz;
   out[6] = ux; out[7] = uy; out[8] = uz;
   return out;
 }

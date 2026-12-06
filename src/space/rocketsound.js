@@ -20,20 +20,20 @@
 // Everything goes into the game's master bus (core/audio.js: Sound.sum), so the compressor, the limiter and the
 // pause that govern the airplane's sounds govern these.
 
+import { clamp, smoothstep as smooth } from '../core/noise.js';
+
 const URL_BASE = `${import.meta.env.BASE_URL}audio/`;
 const dB = (d) => Math.pow(10, d / 20);
-const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
-const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
 
 /** The mix, in one place: each layer's level at full thrust of the biggest stage, at sea level, in the chase view. */
 export const ROCKET_MIX = { roar: dB(5), low: dB(3), rumble: dB(7), ignite: dB(6), vacuum: 0.1, map: 0.3 };
 
 export class RocketSound {
-  constructor() { this.ctx = null; this.ready = false; this.loading = false; this.thrustWas = 0; this.state = {}; }
+  constructor() { this.ctx = null; this.ready = false; this.loading = false; this.loopsOn = false; this.retryAt = 0; this.thrustWas = 0; this.state = {}; }
 
   /** Build on the game's audio context once it exists (it is made at the first Fly click), and load the recordings. */
   attach(sound) {
-    if (this.ctx || this.loading || !sound?.ctx || !sound.sum) return;
+    if (this.ctx || this.loading || !sound?.ctx || !sound.sum || performance.now() < this.retryAt) return;
     const ctx = this.ctx = sound.ctx;
     const gain = (v = 0) => { const g = ctx.createGain(); g.gain.value = v; return g; };
     const filter = (type, f, q = 0.707, g = 0) => { const b = ctx.createBiquadFilter(); b.type = type; b.frequency.value = f; b.Q.value = q; b.gain.value = g; return b; };
@@ -49,19 +49,27 @@ export class RocketSound {
     this.rumbleLp.connect(this.gRumble); this.gRumble.connect(this.out);
     this.igniteLp = filter('lowpass', 14000, 0.6); this.igniteLp.connect(this.gIgnite); this.gIgnite.connect(this.out);
     this.loading = true;
-    this.load().then(() => { this.ready = true; this.startLoops(); }).catch((e) => console.warn('The rocket\'s sounds did not load:', e.message)).finally(() => { this.loading = false; });
+    this.load().then(() => { this.ready = true; }).catch((e) => {
+      console.warn('The rocket\'s sounds did not load:', e.message);
+      this.out?.disconnect(); this.ctx = null; this.retryAt = performance.now() + 15000;
+    }).finally(() => { this.loading = false; });
   }
 
   async load() {
-    const man = await (await fetch(`${URL_BASE}rocket.json`)).json();
+    const r = await fetch(`${URL_BASE}rocket.json`);
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const man = await r.json();
     this.info = man.sounds; this.buf = {};
     await Promise.all(Object.entries(man.sounds).map(async ([k, v]) => {
-      const data = await (await fetch(URL_BASE + v.file)).arrayBuffer();
+      const f = await fetch(URL_BASE + v.file);
+      if (!f.ok) throw new Error(`HTTP ${f.status} for ${v.file}`);
+      const data = await f.arrayBuffer();
       this.buf[k] = await new Promise((res, rej) => { const p = this.ctx.decodeAudioData(data, res, rej); if (p && p.catch) p.catch(rej); });
     }));
   }
 
   startLoops() {
+    if (this.loopsOn || !this.ready) return;
     const play = (name, rate, to, offset = 0) => {
       const s = this.ctx.createBufferSource(), i = this.info[name];
       s.buffer = this.buf[name]; s.loop = true; s.loopStart = i.loop[0]; s.loopEnd = i.loop[1]; s.playbackRate.value = rate;
@@ -71,6 +79,14 @@ export class RocketSound {
     this.sRoar = play('rocket_roar', 1, this.presence);
     this.sLow = play('rocket_roar', 0.66, this.lowLp, 3.1);          // (started elsewhere in the loop, so the two never line up)
     this.sRumble = play('rocket_rumble', 1, this.rumbleLp);
+    this.loopsOn = true;
+  }
+
+  stopLoops() {
+    if (!this.loopsOn) return;
+    for (const s of [this.sRoar, this.sLow, this.sRumble]) { try { s?.stop(); s?.disconnect(); } catch {} }
+    this.sRoar = this.sLow = this.sRumble = null;
+    this.loopsOn = false;
   }
 
   /**
@@ -81,6 +97,7 @@ export class RocketSound {
    */
   update(dt, s) {
     if (!this.ready) return;
+    if (!this.loopsOn) this.startLoops();
     const ctx = this.ctx, t = ctx.currentTime, M = ROCKET_MIX;
     const T = clamp(s.thrust || 0, 0, 1), K = clamp(Math.sqrt(s.size || 1), 0.3, 1.1), air = Math.sqrt(clamp(s.pressure || 0, 0, 1));
     let roar, low, rumble, fc, pres = 0, rfc = 150;
@@ -115,11 +132,12 @@ export class RocketSound {
     this.state = { thrust: T, air, fc, roar: T * K * roar, low: T * K * low, rumble: T * K * rumble };
   }
 
-  /** The flight is over: let everything die away. */
+  /** The flight is over: let everything die away and stop looping sources. */
   silence() {
     if (!this.ready) return;
     const t = this.ctx.currentTime;
     for (const g of [this.gRoar, this.gLow, this.gRumble]) g.gain.setTargetAtTime(0, t, 0.1);
+    this.stopLoops();
     this.thrustWas = 0;
   }
 }

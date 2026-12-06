@@ -62,21 +62,23 @@ export function ridged(n, x, y, oct) {
   return s / norm;
 }
 
-export const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+export const clamp = (v, a, b) => (!(v >= a) ? a : v > b ? b : v);
 export const lerp = (a, b, t) => a + (b - a) * t;
 export function smoothstep(a, b, x) {
+  if (a === b) return x < a ? 0 : 1;
   const t = clamp((x - a) / (b - a), 0, 1);
   return t * t * (3 - 2 * t);
+}
+
+function hash1(k, seed) {
+  let x = Math.imul(k + seed * 7919, 0x27d4eb2d); x ^= x >>> 15;
+  x = Math.imul(x, 0x85ebca6b); x ^= x >>> 13;
+  return ((x >>> 0) / 2147483648) - 1;
 }
 
 /** Smooth 1D value noise for gusts; returns [-1, 1]. */
 export function noise1(t, seed = 0) {
   const i = Math.floor(t), f = t - i;
-  const h = (k) => {
-    let x = Math.imul(k + seed * 7919, 0x27d4eb2d); x ^= x >>> 15;
-    x = Math.imul(x, 0x85ebca6b); x ^= x >>> 13;
-    return ((x >>> 0) / 2147483648) - 1;
-  };
-  const u = f * f * (3 - 2 * f);
-  return h(i) + (h(i + 1) - h(i)) * u;
+  const u = f * f * (3 - 2 * f), a = hash1(i, seed);
+  return a + (hash1(i + 1, seed) - a) * u;
 }

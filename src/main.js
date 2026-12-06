@@ -1,12 +1,12 @@
 // Dead Reckoning — boot, game loop and flight logic.
 
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
 import { ENV } from './core/env.js';
 import { Input } from './core/input.js';
 import { Sound } from './core/audio.js';
 import { clamp, noise1, smoothstep } from './core/noise.js';
 import * as dem from './world/dem.js';
-import { REGION, RECENTER_AT, LAT_MAX, setRegion, toWorld, toLatLon, wrapLon } from './world/geo.js';
+import { REGION, RECENTER_AT, LAT_MAX, WORLD_HALF, setRegion, toWorld, toLatLon, wrapLon } from './world/geo.js';
 import { groundHeight, isWater, buildWorld, BN, setSeason, season, SEASONS, SEASON_LIST, loadClimate } from './world/terrain.js';
 import { loadAirports, loadWorldFields, WORLD_FIELDS_ATTRIBUTION, clearAirports, inWindow, AIRPORTS, FIELDS, fieldById, DEFAULT_FIELD, airportById, nearestAirport, airfieldSurface } from './world/airports.js';
 import { OSM_ATTRIBUTION } from './world/airfield-index.js';
@@ -26,17 +26,18 @@ import { Weather, SITUATIONS, CLOUD_SIGMA } from './weather/weather.js';
 import { CloudRenderer } from './weather/clouds.js';
 import { Precip, airframeFor } from './weather/precip.js';
 import { Aircraft, FT, NM } from './aircraft/physics.js';
-import { buildAircraft, animateAircraft, disposeAircraft } from './aircraft/model.js';
+import { buildAircraft, animateAircraft, disposeAircraft, PILOT_EYE, PILOT_VIEW } from './aircraft/model.js';
 import { loadAircraft } from './aircraft/gltfmodel.js';
 import { AIRCRAFT, aircraftById } from './aircraft/variants.js';
 import { cockpitCamera } from './aircraft/cockpitcam.js';
 import { Chart, bakeChart, loadOverview, fmtPlace } from './ui/chart.js';
 import { perf } from './render/perf.js';
+import { isWebGPU } from './render/tsl.js';
 import { uploads } from './render/budget.js';
 import { DynRes } from './render/dynres.js';
 import { AutoQuality, tierForHardware, TIER_NAMES } from './render/autoquality.js';
 import { FlightPanel, FrameMeter, weatherWords, passRows, fahrenheit, visibilityWords, hdg3 } from './ui/hud.js';
-import { enhanceSelect, syncPickers } from './ui/picker.js';
+import { enhanceSelect, syncPickers, esc } from './ui/picker.js';
 import { Mission, loadSpaceAssets } from './space/mission.js';
 import { MOON_CREDIT } from './space/cosmos.js';
 import { SOLAR_CREDIT } from './space/solar.js';
@@ -81,34 +82,46 @@ const S = {
   mode: 'loading', paused: false, timeAccel: 1, view: 'chase', chartOpen: false, time: 0, busy: false, frost: 0, moving: false,
   flight: null, field: null,
   opts: { field: DEFAULT_FIELD, wx: 'fair', hour: 7.5, air: false, plane: 'c172', season: 'summer', site: DEFAULT_SITE, rstart: 'pad' },
-  settings: { sound: true, invert: false, quality: 'auto', autoTier: '', imagery: true, exposure: 1, fx: {}, wxOver: 0, wxEvolve: true, resolution: 'auto' },   // wxOver: seconds a weather change takes (0 = at once); wxEvolve: the weather drifts into related situations by itself; resolution: 'auto' (follows the frame rate) or 'fixed'
+  settings: { sound: true, invert: false, quality: 'auto', autoTier: '', imagery: true, mapSat: true, exposure: 1, fx: {}, wxOver: 0, wxEvolve: true, resolution: 'auto' },   // wxOver: seconds a weather change takes (0 = at once); wxEvolve: the weather drifts into related situations by itself; resolution: 'auto' (follows the frame rate) or 'fixed'
 };
 try {
   const raw = JSON.parse(localStorage.getItem(SAVE_KEY) || 'null');
-  if (raw) {
-    Object.assign(S.opts, raw.opts || {}); Object.assign(S.settings, raw.settings || {});
+  if (raw && typeof raw === 'object') {
+    if (raw.opts && typeof raw.opts === 'object') Object.assign(S.opts, raw.opts);
+    if (raw.settings && typeof raw.settings === 'object') Object.assign(S.settings, raw.settings);
     if ((raw.v || 1) < 2) S.opts.hour = 7.5;                    // the default time changed to early morning: older saves pick it up once
     if ((raw.v || 1) < 3) S.settings.quality = 'auto';          // and so does the automatic graphics quality, when that came
   }
 } catch { /* a corrupt save just starts fresh */ }
+// Sanitize persisted fields so corrupt or tampered localStorage values cannot crash boot or inject NaN/Infinity.
+if (!S.settings.fx || typeof S.settings.fx !== 'object' || Array.isArray(S.settings.fx)) S.settings.fx = {};
+if (!Number.isFinite(S.settings.exposure) || S.settings.exposure <= 0) S.settings.exposure = 1;
+else S.settings.exposure = clamp(S.settings.exposure, 0.2, 5);
+if (!Number.isFinite(S.opts.hour) || S.opts.hour < 0 || S.opts.hour >= 24) S.opts.hour = 7.5;
+if (!['auto', 'low', 'med', 'high', 'ultra'].includes(S.settings.quality)) S.settings.quality = 'auto';
 const persist = () => { try { localStorage.setItem(SAVE_KEY, JSON.stringify({ v: SAVE_VERSION, opts: S.opts, settings: S.settings })); } catch { /* storage unavailable */ } };
 
 let renderer, scene, camera, terrain, sky, airfields, towns, cities, landCover, imagery, weather, clouds, precip, chart, input, sound, groundLight, sunShadows;
-let ac, model, mission, cityShadeT = 0, cityShadeN = 0;
+let ac, model, mission, cityShadeT = 0, cityShadeN = 0, simAcc = 0, flightGen = 0, arriveFails = 0, arriveRetryAt = 0, ctxLost = false;
 const roadClock = { time: 0, hour: 12 };   // what the traffic runs on (world/traffic.js)
 const wx = { x: 0, y: 0, z: 0, turb: 0, temp: 15, cloud: 0, precip: 0, snow: false, snowMix: 0, icing: 0, visibility: 60000, overcast: 0, shade: 0, col: null };
 const env = { wind: new THREE.Vector3(), turb: 0, ground: groundHeight, surface: surfaceAt };
 const ctl = { pitch: 0, roll: 0, yaw: 0 };
 const ap = { on: false, hdg: 0, alt: 1000 };
 const camState = { yaw: 0, pitch: 0, vel: new THREE.Vector3(), prev: new THREE.Vector3() };
-// Graphics tiers: the most device pixels per CSS pixel each draws at ('ultra' takes whatever the screen has).
 const PIXEL_CAP = { low: 1, med: 1.25, high: 1.25, ultra: 3 };
-const res = new DynRes();                  // dynamic resolution: see onResize and the end of tick
-// Graphics quality: the tier chosen in the menu, or with "Automatic" the one the game has settled on for this
-// machine (render/autoquality.js: a guess from the graphics card at first, then by how the frames come).
+const PIXEL_CAP_WEBGPU = { low: 1, med: 1.25, high: 1.25, ultra: 2 };
+const res = new DynRes();
 const auto = new AutoQuality();
 const tier = () => (S.settings.quality === 'auto' ? auto.tier : S.settings.quality);
-const v1 = new THREE.Vector3(), v2 = new THREE.Vector3(), q1 = new THREE.Quaternion(), e1 = new THREE.Euler(0, 0, 0, 'YXZ');
+const v1 = new THREE.Vector3(), v2 = new THREE.Vector3(), q1 = new THREE.Quaternion();
+// Reusable per-frame option objects to avoid hot-loop GC churn in tick() and updateHud().
+const precipAc = { pos: null, quat: null, vel: null, root: null, tas: 0, gLoad: 1, onGround: false, power: 0 };
+const precipOpts = { dt: 0, time: 0, rain: 0, snow: 0, hail: 0, blow: 0, ground: 0, wind: v1, camVel: camState.vel, camPos: null, camera: null, cloud: 0, humidity: 0, temp: 15, aircraft: precipAc };
+const soundOpts = { active: false, view: 'chase', time: 0, rpm: 0, power: 0, engine: false, crashed: false, jet: false, reheat: 0, jetTone: 0, airRef: 52, ias: 0, onGround: false, groundSpeed: 0, surface: 'paved', rain: 0, snow: 0, hail: 0, hailHits: 0, turb: 0, cloud: 0, stall: false, stallLevel: 0 };
+const hudOpts = { ac: null, wx, ap, accel: 1, magVar: 0, hour: 12, flight: null, running: false, pit: false, nav: null };
+const navObj = { x: 0, z: 0, label: '' };
+const mixInObj = { texture: null, f: 0 };
 
 function surfaceAt(x, z) {
   // runways, taxiways and aprons first; then water, as the elevation data has it or (close to the ground, where it matters) as the map draws it
@@ -117,15 +130,30 @@ function surfaceAt(x, z) {
 
 // ------------------------------------------------------------------ boot
 
-// Loading progress on the title screen: a message and a bar. A step with no fraction of its own moves the bar on a little.
+// Loading progress on the title screen: a concise message and progress bar.
 let loadFrac = 0;
-function loadBar(f) {
-  const bar = $('loadBar');
-  if (f == null) { bar.hidden = true; loadFrac = 0; return; }
-  loadFrac = Math.max(0, Math.min(1, f));
-  bar.hidden = false; bar.firstElementChild.style.width = `${(loadFrac * 100).toFixed(1)}%`;
+function showGpuLost(title, detail) {
+  const box = $('gpuLost');
+  if (!box) return;
+  $('gpuLostTitle').textContent = title;
+  $('gpuLostMsg').textContent = detail;
+  box.hidden = false;
+  $('gpuLostLow').onclick = () => { S.settings.quality = 'med'; S.settings.autoTier = 'med'; persist(); location.reload(); };
+  $('gpuLostReload').onclick = () => { location.reload(); };
 }
-const msg = (t, f) => { $('loadMsg').textContent = t; loadBar(f ?? loadFrac + (1 - loadFrac) * 0.3); return nextFrame().then(nextFrame); };
+function setLoadText(t) {
+  $('loadMsg').textContent = t;
+  const pm = $('preMsg'); if (pm) pm.textContent = t;
+}
+function loadBar(f) {
+  const bar = $('loadBar'), pFill = $('preBarFill');
+  if (f == null) { bar.hidden = true; loadFrac = 0; if (pFill) pFill.style.width = '0%'; return; }
+  loadFrac = Math.max(0, Math.min(1, f));
+  const pct = `${(loadFrac * 100).toFixed(1)}%`;
+  bar.hidden = false; bar.firstElementChild.style.width = pct;
+  if (pFill) pFill.style.width = pct;
+}
+const msg = (t, f) => { setLoadText(t); loadBar(f ?? loadFrac + (1 - loadFrac) * 0.3); return nextFrame(); };
 
 // Scenery streaming in flight: how much of what has been asked for since things were last quiet has arrived
 // (elevation tiles, terrain and tree jobs, imagery, city tiles). Shown as a small bar while anything is outstanding.
@@ -148,63 +176,107 @@ function updateStream(dt) {
   }
 }
 
+let preloadedAircraft = null;
+
 async function boot() {
+  const bootT0 = performance.now();
   $('splash').classList.add('loading');
   $('credit').innerHTML = `${dem.ATTRIBUTION}<br>${IMAGERY_ATTRIBUTION}<br>${OSM_ATTRIBUTION}<br>${WORLD_FIELDS_ATTRIBUTION}<br>${TOWNS_ATTRIBUTION}<br>${CITY_ATTRIBUTION}<br>${OVERTURE_ATTRIBUTION}<br>${STARS_CREDIT}<br>${MOON_CREDIT}<br>${SOLAR_CREDIT}`;
   if (SEASONS[S.opts.season] === undefined) S.opts.season = 'summer';
   setSeason(seasonNow = S.opts.season);              // before the world is built: its climate is the season's
+
+  // Start WebGPU/WebGL2 initialization and aircraft GLB download immediately in parallel with global datasets.
+  const canvas = $('gl');
+  // PostFX.finalMat / outMat already perform filmic tonemapping and gamma encoding directly into the final canvas.
+  // Keeping outputColorSpace linear avoids WebGPURenderer's extra full-canvas _frameBufferTarget + _renderOutput pass
+  // (which otherwise wastes 30-100 MB VRAM, adds a full-screen pass/submit per frame, and double-applies sRGB OETF).
+  renderer = new THREE.WebGPURenderer({
+    canvas,
+    antialias: false,
+    powerPreference: 'high-performance',
+    trackTimestamp: typeof navigator !== 'undefined' && !!navigator.gpu,
+  });
+  renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
+  renderer.toneMapping = THREE.NoToneMapping;
+  const rendererReady = renderer.init();
+  const initPlane = aircraftById(S.opts.plane);
+  if (initPlane?.model) {
+    preloadedAircraft = { id: initPlane.id, promise: loadAircraft(initPlane).catch(() => null) };
+  }
+
+  await msg('Loading global data…', 0.04);
   await Promise.all([loadTowns(), loadWorldFields(), loadClimate()]);     // the towns, the airfields and the climate of the whole earth (the game runs without any of them)
   if (!fieldById(S.opts.field)) S.opts.field = DEFAULT_FIELD;
   if (!siteById(S.opts.site)) S.opts.site = DEFAULT_SITE;
   await loadWorld(isRocket(S.opts.plane) && !isStarship(S.opts.plane) ? placeOfSite(siteById(S.opts.site)) : placeOfField(fieldById(S.opts.field)));
 
-  const canvas = $('gl');
-  renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' });
+  await rendererReady;
+  if (!isWebGPU(renderer) && renderer.backend) renderer.backend.trackTimestamp = false;
+  canvas.addEventListener('webglcontextlost', (e) => {
+    e.preventDefault(); ctxLost = true; perf.onContextLost();
+    showGpuLost('Graphics context lost', 'The browser reclaimed the WebGL context. Reload to restore graphics, or switch to Medium quality if GPU memory is tight.');
+  });
+  canvas.addEventListener('webglcontextrestored', () => { location.reload(); });
+  renderer.backend?.device?.lost?.then((info) => {
+    if (info?.reason === 'destroyed') return;
+    ctxLost = true; perf.onContextLost();
+    const reason = info?.message ? ` (${info.message})` : '';
+    showGpuLost('WebGPU device lost', `The GPU stopped responding${reason}. Reloading on Medium quality lowers video memory usage and avoids out-of-memory errors.`);
+  });
   renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFShadowMap;
   scene = new THREE.Scene();
   camera = new THREE.PerspectiveCamera(62, 1, 1.2, 320000);
 
-  auto.start(S.settings.autoTier || tierForHardware(renderer.getContext()));
-  imagery = new Imagery(renderer, tier() === 'ultra' ? 'high' : tier());
+  auto.start(S.settings.autoTier || tierForHardware(renderer));
+  const initQ = tier();
+  res.minHold = isWebGPU(renderer) ? 1.25 : 0.75;
+  imagery = new Imagery(renderer, initQ);
   imagery.enabled = S.settings.imagery;
 
-  await msg('Stirring the atmosphere…');
+  await msg('Stirring the atmosphere…', 0.80);
   weather = new Weather();
-  await msg('Raising mountains…');
-  terrain = new Terrain(scene);
+
+  await msg('Raising mountains…', 0.86);
+  terrain = new Terrain(scene, initQ);
   await terrain.init();
   sky = new Sky(scene, renderer);
+  sky.setQuality(initQ === 'ultra' ? 'high' : initQ);
   sky.day = season();                                // the sun's path for the season
-  // three.js's own shadow map covers only a small box around the aircraft: it is what the aircraft's own
-  // materials read (a strut's shadow on the wing). What the sun throws on the ground is SunShadows' business.
-  const sh = sky.sun.shadow;
-  sky.sun.castShadow = true; sh.mapSize.set(2048, 2048); sh.bias = -0.0004; sh.normalBias = 0.03;
+  // three.js's own shadow map covers only an 18x18 m box around the aircraft: 1024x1024 is already 1.75 cm/texel.
+  const sh = sky.sun.shadow, shSize = (isWebGPU(renderer) ? initQ === 'ultra' : initQ !== 'low') ? 2048 : 1024;
+  sky.sun.castShadow = true; sh.mapSize.set(shSize, shSize); sh.bias = -0.0004; sh.normalBias = 0.03;
   Object.assign(sh.camera, { left: -9, right: 9, top: 9, bottom: -9, near: 1, far: 260 }); sh.camera.updateProjectionMatrix();
   airfields = new Airfields(scene);
   towns = new TownLights(scene);
-  cities = new Cities(scene, renderer);                 // real buildings, streamed around the aircraft (world/cities.js)
+  cities = new Cities(scene, renderer, initQ);          // real buildings, streamed around the aircraft (world/cities.js)
   landCover = new LandCover(renderer);                  // where the map says woods and where open country, for the trees (world/landcover.js)
   precip = new Precip(scene);
-  clouds = new CloudRenderer(renderer, weather);
+  clouds = new CloudRenderer(renderer, weather, initQ);
+  clouds.precip = precip;
   // Light on the ground: mountain shadow, cloud shadow and sky occlusion baked into maps around the camera,
   // and the shadows of the aircraft and of the airfield buildings (see world/groundlight.js, world/sunshadow.js).
   groundLight = new GroundLight(renderer);
-  sunShadows = new SunShadows(renderer);
+  sunShadows = new SunShadows(renderer, initQ);
+  appliedTier = initQ;
   groundLight.raise = (x0, z0, step, n, h) => cities.raise(x0, z0, step, n, h);
   sunShadows.casterRoots = [airfields.group, cities.group]; sunShadows.ground = groundHeight;
   sunShadows.isCaster = (o) => o.isMesh && (o.castShadow || o.material === airfields.bldMat || o.material === airfields.poleMat || o.material === airfields.sockMat || o.userData.cityCaster);
+  airfields.onDrop = () => sunShadows.invalidate?.();
   perf.tag(airfields.group, 'airfields');            // GPU time of the scene by part, in the debug panel (the terrain and the trees tag themselves)
 
+  await msg('Preparing aircraft…', 0.94);
   ac = new Aircraft();
   await selectAircraft(aircraftById(S.opts.plane).id);    // builds the model (or loads it) and points the weather and post-processing at it
-  await msg('Rolling out to the pad…');
-  await loadSpaceAssets();                           // the launch vehicles' models (space/vehicles.js and its neighbors)
+  // Space assets and Cosmos/GlobeTiles are loaded lazily on first rocket/starship selection (saves ~200-275 MB VRAM at boot).
   mission = new Mission({ S, scene, camera, renderer, clouds, sky, weather, cities, sunShadows, ac, wx, camState, toast, tier, get input() { return input; }, get sound() { return sound; }, restart: () => startRocket(S.flight?.pin || null) });
 
-  await msg('Printing charts…');
-  chart = new Chart(bakeChart(900));
+  // Defer synchronous 900x900 relief chart rasterization until idle or first map open.
+  chart = new Chart(null);
+  chart.sat = S.settings.mapSat !== false;
   let chartDue = false;                              // a map tile came: draw the map again (once a frame at most)
-  chart.tiles.onLoad = () => { if (!chartDue) { chartDue = true; requestAnimationFrame(() => { chartDue = false; drawChart(); }); } };
+  const onChartTile = () => { if (!chartDue) { chartDue = true; requestAnimationFrame(() => { chartDue = false; drawChart(); }); } };
+  chart.tiles.onLoad = onChartTile;
+  chart.satTiles.onLoad = onChartTile;
   loadOverview().then((o) => { chart.over = o; }).catch((e) => console.warn('The map of the world could not be loaded:', e.message));      // (the map works without it)
   input = new Input(canvas);
   sound = new Sound(); sound.enabled = S.settings.sound;
@@ -221,10 +293,16 @@ async function boot() {
 
   if (!SITUATIONS[S.opts.wx]) S.opts.wx = 'fair';
   if (!isRocket(S.opts.plane)) S.opts.plane = aircraftById(S.opts.plane).id;
+  loadBar(1);
   $('splash').classList.remove('loading');
-  $('loadMsg').textContent = ''; loadBar(null);
+  setLoadText(''); loadBar(null);
   $('setup').hidden = false;
   enterSplash();
+  console.info(`Preflight complete in ${Math.round(performance.now() - bootT0)} ms (${isWebGPU(renderer) ? 'WebGPU' : 'WebGL2'}, ${initQ})`);
+  // Warm up the relief chart lazily in idle time once the splash screen is interactive.
+  const warmChart = () => { if (chart && !chart.base && !S.moving) chart.base = bakeChart(900); };
+  if (typeof requestIdleCallback === 'function') requestIdleCallback(warmChart, { timeout: 2000 });
+  else setTimeout(warmChart, 800);
   requestAnimationFrame(loop);
 }
 
@@ -254,27 +332,41 @@ function placeOfPoint(lat, lon) {
 async function loadWorld(place) {
   const t0 = performance.now();
   S.moving = true;                                   // nothing is drawn or simulated while the world is in pieces
-  terrain?.reset(); airfields?.reset(); clearAirports();
+  terrain?.reset(); airfields?.reset(); sunShadows?.invalidate?.(); clearAirports();
   setRegion(place.lat, place.lon, place.title);
   cities?.reset();                                   // its tiles are laid out in the old window's meters
   landCover?.reset();
-  const say = `Downloading terrain round ${place.near}…`;
-  await msg(say, 0.05);
-  const base = await dem.loadBase(BN, (p) => { $('loadMsg').textContent = `${say} ${Math.round(p * 100)}%`; loadBar(0.05 + 0.55 * p); });
-  await msg('Mapping lakes, towns and climate…', 0.62);
+  const locEl = $('preLoc');
+  if (locEl) locEl.textContent = place.near;
+
+  // Download regional elevation, coarse quadtree roots (z4..6), and airfield layouts + grading DEMs in parallel.
+  let pBase = 0, pAir = 0;
+  const say = `Loading ${place.near}…`;
+  const updateProgress = () => {
+    const pct = Math.round((0.6 * pBase + 0.4 * pAir) * 100);
+    setLoadText(`${say} ${pct}%`);
+    loadBar(0.08 + 0.66 * (0.6 * pBase + 0.4 * pAir));
+  };
+  await msg(say, 0.08);
+  const H = WORLD_HALF;
+  const coarsePrefetch = Promise.all([4, 5, 6].map((z) => dem.loadArea(z, -H, -H, H, H, 0))).catch(() => {});
+  const [base] = await Promise.all([
+    dem.loadBase(BN, (p) => { pBase = p; updateProgress(); }),
+    loadAirports((p) => { pAir = p; updateProgress(); }),
+    coarsePrefetch,
+  ]);
+  await msg('Mapping lakes, towns and climate…', 0.76);
   const urban = placeTowns();
   setUrbanGrid(urban);                               // the terrain's workers build town patches from it
   buildWorld(base, urban);
   if (sky) sky.day = season();                       // (spring and fall fall on the place's own dates)
-  await msg('Surveying airfields…', 0.66);
-  await loadAirports((p) => { $('loadMsg').textContent = `Surveying airfields… ${Math.round(p * 100)}%`; loadBar(0.66 + 0.2 * p); });
   if (terrain) {
     await msg('Raising the land…', 0.9);
     await terrain.init();
     weather.readTerrain();
     groundLight?.reset();                              // its baked shadow maps describe the old place
     towns.rebuild();
-    chart.base = bakeChart(900);
+    if (chart) chart.base = S.chartOpen ? bakeChart(900) : null;
     S.field = null;
   }
   S.moving = false;
@@ -353,14 +445,16 @@ async function followAircraft() {
  */
 async function arriveFromSpace() {
   if (S.busy || S.arriving || S.mode !== 'flying') return;
+  if (arriveFails >= 4 || performance.now() < arriveRetryAt) return;
   // A rocket is falling, so its flight waits for the ground. A starship is not: it stays above the air (space/voyage.js keeps
   // it there while there is no ground in hand) and flies on while the country below is fetched.
   const ship = !!mission.voy;
   S.arriving = true; if (!ship) S.busy = true;
   const flight = S.flight, rk = mission.rk;
+  const lat = clamp(rk.lat, -LAT_MAX, LAT_MAX);
   toast(ship ? 'Unrolling the chart below: the ship holds above the air until it is ready…' : 'Unrolling the chart below…', 120);
   try {
-    const move = worldQueue.then(() => loadWorld(placeOfPoint(rk.lat, rk.lon)));
+    const move = worldQueue.then(() => loadWorld(placeOfPoint(lat, rk.lon)));
     worldQueue = move.catch(() => {});
     await move;
     if (S.flight !== flight) return;
@@ -369,21 +463,25 @@ async function arriveFromSpace() {
     clouds.resetHistory?.(); seaSnap = true;
     mission.worldMoved(0, 0); mission.frame(0);
     await dem.loadArea(11, p.x - 9000, p.z - 9000, p.x + 9000, p.z + 9000, 0);
+    arriveFails = 0; arriveRetryAt = 0;
     toastT = 0.01;
   } catch (e) {
     console.error(e); S.moving = false;
+    arriveFails++; arriveRetryAt = performance.now() + Math.min(60000, 3000 * 2 ** (arriveFails - 1));
     toast('The country below could not be loaded: ' + e.message, 8);
   } finally { S.arriving = false; if (!ship) S.busy = false; $('loadMsg').textContent = ''; loadBar(null); }
 }
 
 function onResize() {
-  const w = Math.max(innerWidth, 64), h = Math.max(innerHeight, 64), pr = Math.min(devicePixelRatio || 1, PIXEL_CAP[tier()] ?? 1.25);
+  const q = tier(), cap = isWebGPU(renderer) ? PIXEL_CAP_WEBGPU : PIXEL_CAP;
+  const w = Math.max(innerWidth, 64), h = Math.max(innerHeight, 64), pr = Math.min(devicePixelRatio || 1, cap[q] ?? 1.25);
   renderer.setPixelRatio(pr);
   renderer.setSize(w, h, false);
   camera.aspect = w / h; camera.updateProjectionMatrix();
   // The picture (and the cloud buffer with it) is drawn at res.scale of the canvas and scaled up by the last pass.
   const rw = Math.max(64, Math.round(w * pr * res.scale)), rh = Math.max(64, Math.round(h * pr * res.scale));
   if (rw !== clouds.w || rh !== clouds.h) clouds.setSize(rw, rh);
+  if (S.chartOpen) drawChart();
 }
 
 let appliedTier = null;      // the tier the subsystems were last given (applySettings)
@@ -399,19 +497,19 @@ function applySettings() {
   // The tier only when it changes: some of these redraw maps or rebuild materials (any toggle comes through here).
   if (q !== appliedTier) {
     appliedTier = q;
-    imagery.setQuality(q === 'ultra' ? 'high' : q);
+    imagery.setQuality(q);
     clouds.setQuality(q);
     terrain.setQuality(q);
     sunShadows.setQuality(q);
     sky.setQuality(q === 'ultra' ? 'high' : q);      // the sky's tables have no step above 'high'
     cities.setQuality(q);
-    // the aircraft's own shadow map (three.js's): half the size on 'low'
-    const sh = sky.sun.shadow, shSize = q === 'low' ? 1024 : 2048;
+    // the aircraft's own 18x18 m shadow map: 1024 on low (and WebGPU med/high), 2048 on ultra / WebGL high
+    const sh = sky.sun.shadow, shSize = (isWebGPU(renderer) ? q === 'ultra' : q !== 'low') ? 2048 : 1024;
     if (sh.mapSize.x !== shSize) { sh.mapSize.set(shSize, shSize); sh.map?.dispose(); sh.map = null; }
   }
   res.enabled = s.resolution !== 'fixed';
   perf.watch = res.enabled;                // one GPU timer a frame for it to steer by
-  if (!res.enabled) res.scale = res.max;
+  if (!res.enabled) res.set(res.max);
   onResize();                              // the tier sets the pixel ratio
 }
 
@@ -424,7 +522,7 @@ function show(name) {
   $('splash').classList.toggle('show', name === 'splash');
   $('pause').classList.toggle('show', name === 'pause');
   $('hud').hidden = S.mode !== 'flying';
-  if (S.mode !== 'flying') { setPanel('wxPanel', false); setPanel('dbgPanel', false); document.body.classList.remove('pit'); }
+  if (S.mode !== 'flying') { setPanel('wxPanel', false); setPanel('dbgPanel', false); document.body.classList.remove('pit'); pitShown = false; }
   if (name === 'pause') setChart(false);
   document.body.classList.toggle('title', S.mode !== 'flying');
   document.body.classList.toggle('rocket', !!mission?.active);
@@ -484,7 +582,11 @@ async function selectAircraft(id) {
   if (v.model) {
     // A model file: the aircraft on screen stays until the new one has arrived. A later choice overtakes this one.
     const turn = ++selecting;
-    try { built = await loadAircraft(v); } catch (e) {
+    try {
+      const pre = preloadedAircraft && preloadedAircraft.id === v.id ? preloadedAircraft.promise : null;
+      preloadedAircraft = null;
+      built = (pre && await pre) || await loadAircraft(v);
+    } catch (e) {
       console.warn(`The ${v.name} could not be loaded:`, e);
       if (turn !== selecting) return;
       toast(`The ${v.name} could not be loaded. Flying the ${AIRCRAFT[0].name} instead.`, 6);
@@ -499,6 +601,12 @@ async function selectAircraft(id) {
   if (model) disposeAircraft(model);
   ac.setSpec(v.spec);
   model = built || buildAircraft(v); scene.add(model.root);
+  if (model.parts.eye) {
+    PILOT_EYE.copy(model.parts.eye);
+    if (model.parts.viewDown !== undefined) PILOT_VIEW.down = model.parts.viewDown;
+    if (model.parts.viewLean !== undefined) PILOT_VIEW.lean = model.parts.viewLean;
+  }
+  model.parts.startPit?.();
   viewScale = v.view?.scale ?? 1;
   perf.tag(model.root, 'aircraft');
   sunShadows.setAircraft(model.root, [model.parts.body], [model.parts.pit]);     // the outside of the aircraft throws the shadow, in either view
@@ -525,12 +633,14 @@ function leaveRocket() {
   clouds.fx.subject = model.root; clouds.fx.glass = model.parts.glass; clouds.fx.exhaust = model.parts.exhaust; clouds.subjBox = null;
   sunShadows.setAircraft(model.root, [model.parts.body], [model.parts.pit]);
   { const sh = sky.sun.shadow; Object.assign(sh.camera, { left: -9, right: 9, top: 9, bottom: -9 }); sh.camera.updateProjectionMatrix(); sh.normalBias = 0.03; }      // (the rocket had widened the aircraft's own shadow map to its size)
-  camera.fov = 58; camera.near = 1.2;
+  camera.fov = 58; camera.near = 1.2; camera.updateProjectionMatrix();
 }
 
 /** The title screen behind a rocket: the vehicle on its pad at the launch site chosen. */
 async function enterSplashRocket() {
   const site = siteChosen(), id = S.opts.plane;
+  await loadSpaceAssets();
+  if (S.mode !== 'splash' || id !== S.opts.plane) return;
   if (!worldHoldsPoint(site)) {
     await ensureWorld(placeOfSite(site), () => worldHoldsPoint(site));
     if (S.mode !== 'splash' || site.id !== siteChosen().id || id !== S.opts.plane || !worldHoldsPoint(site)) return;
@@ -547,7 +657,8 @@ async function enterSplashRocket() {
 }
 
 async function enterSplash() {
-  S.mode = 'splash'; S.paused = false; S.flight = null;
+  flightGen++;
+  S.mode = 'splash'; S.paused = false; S.flight = null; simAcc = 0;
   show('splash');
   if (isRocket(S.opts.plane)) return enterSplashRocket();
   leaveRocket();
@@ -569,83 +680,100 @@ async function startFlight(pin = null) {
   if (isRocket(S.opts.plane)) return startRocket(pin);
   seaSnap = true;
   if (S.busy) return;
+  const gen = ++flightGen;
   leaveRocket();
-  S.busy = true;
+  S.busy = true; simAcc = 0;
   persist();
-  const hdg0 = S.mode === 'flying' ? ac.heading : null;        // a pin dropped in flight keeps the heading being flown
-  setChart(false);
-  if (pin ? !worldHoldsPoint(pin) : !worldHolds(S.opts.field)) {       // starting outside the window: move the world first
-    S.mode = 'splash'; S.paused = false; show('splash');
-    if (pin) await ensureWorld(placeOfPoint(pin.lat, pin.lon), () => worldHoldsPoint(pin)); else await ensureField(S.opts.field);
-    if (pin ? !worldHoldsPoint(pin) : !airportById(S.opts.field)) { S.busy = false; return; }
-  }
-  await selectAircraft(S.opts.plane);
-  let a = null, rwy = null, air = null, short = false;
-  if (pin) {
-    const p = toWorld(pin.lat, pin.lon), near = nearestAirport(p.x, p.z).airport;
-    // Toward the nearest airfield, unless a heading is already being flown (or there is no field for a long way).
-    const hdg = hdg0 ?? (near && Math.hypot(near.x - p.x, near.z - p.z) > 3000 ? (Math.atan2(near.x - p.x, -(near.z - p.z)) / D2R + 360) % 360 : 0);
-    stageAround(p.x, p.z, Math.sin(hdg * D2R), -Math.cos(hdg * D2R));
-    await dem.loadArea(11, p.x - 9000, p.z - 9000, p.x + 9000, p.z + 9000, 0);       // enough of the ground to know how high to start
-    air = placeAloft(p.x, p.z, hdg);
-    S.field = null;
-  } else {
-    a = airportById(S.opts.field);
-    stage(a);
-    rwy = placeAt(a);
-    short = !S.opts.air && !runwayFits(a);                 // a runway too short for this aircraft: the flight starts overhead
-    air = S.opts.air || short ? placeAloft() : null;
-  }
-  S.flight = { airborne: !!air, stopT: 0, endT: 0, lastTd: null, from: pin ? { lat: pin.lat, lon: pin.lon, hdg: air.hdg } : null };
-  S.mode = 'flying'; S.paused = false; S.timeAccel = 1; S.view = 'chase'; S.frost = 0;
-  syncModel(); updateCamera(0.016);
-  show(null);
-  sound.start();
-  toast(pin ? 'Loading the terrain below…' : 'Loading the terrain around the airfield…', 30);
-  stream.peak = 0;
-  // Make sure the ground under the wheels is at full detail before handing over.
-  await dem.loadArea(dem.MAX_Z, ac.pos.x - 1800, ac.pos.z - 1800, ac.pos.x + 1800, ac.pos.z + 1800, 0);
-  await terrain.warm(camera.position, 8000);
-  const at = `${(Math.round((ac.pos.y * FT) / 100) * 100).toLocaleString()} feet, heading ${hdg3(magnetic(ac.heading))}°`;
-  if (pin) { const near = nearestAirport(ac.pos.x, ac.pos.z); toast(`${near.airport ? `${Math.round(near.dist / NM)} NM from ${near.airport.name}` : fmtPlace(pin.lat, pin.lon)}, at ${at}. You have control. C for the cockpit, Esc for controls.`, 9); }
-  else if (air) toast(`${short ? `The runway at ${a.name} is too short for the ${aircraftById(S.plane).name}: you start over it` : `Over ${a.name}`} at ${at}. You have control. C for the cockpit, Esc for controls.`, 9);
-  else toast(`Runway ${rwy}, ${a.name}. Hold R for power, ease back at ${aircraftById(S.plane).speeds?.vr ?? 55} knots. C for the cockpit, Esc for controls.`, 9);
-  S.busy = false;
+  try {
+    const hdg0 = S.mode === 'flying' ? ac.heading : null;        // a pin dropped in flight keeps the heading being flown
+    setChart(false);
+    if (pin ? !worldHoldsPoint(pin) : !worldHolds(S.opts.field)) {       // starting outside the window: move the world first
+      S.mode = 'splash'; S.paused = false; show('splash');
+      if (pin) await ensureWorld(placeOfPoint(pin.lat, pin.lon), () => worldHoldsPoint(pin)); else await ensureField(S.opts.field);
+      if (gen !== flightGen || (pin ? !worldHoldsPoint(pin) : !airportById(S.opts.field))) { if (gen === flightGen && S.mode === 'splash') enterSplash(); return; }
+    }
+    await selectAircraft(S.opts.plane);
+    if (gen !== flightGen) return;
+    let a = null, rwy = null, air = null, short = false;
+    if (pin) {
+      const p = toWorld(pin.lat, pin.lon), near = nearestAirport(p.x, p.z).airport;
+      // Toward the nearest airfield, unless a heading is already being flown (or there is no field for a long way).
+      const hdg = hdg0 ?? (near && Math.hypot(near.x - p.x, near.z - p.z) > 3000 ? (Math.atan2(near.x - p.x, -(near.z - p.z)) / D2R + 360) % 360 : 0);
+      stageAround(p.x, p.z, Math.sin(hdg * D2R), -Math.cos(hdg * D2R));
+      await dem.loadArea(11, p.x - 9000, p.z - 9000, p.x + 9000, p.z + 9000, 0);       // enough of the ground to know how high to start
+      if (gen !== flightGen) return;
+      air = placeAloft(p.x, p.z, hdg);
+      S.field = null;
+    } else {
+      a = airportById(S.opts.field);
+      stage(a);
+      rwy = placeAt(a);
+      short = !S.opts.air && !runwayFits(a);                 // a runway too short for this aircraft: the flight starts overhead
+      air = S.opts.air || short ? placeAloft() : null;
+    }
+    S.flight = { airborne: !!air, stopT: 0, endT: 0, lastTd: null, from: pin ? { lat: pin.lat, lon: pin.lon, hdg: air.hdg } : null };
+    S.mode = 'flying'; S.paused = false; S.timeAccel = 1; S.view = 'chase'; S.frost = 0;
+    syncModel(); updateCamera(0.016);
+    show(null);
+    sound.start();
+    toast(pin ? 'Loading the terrain below…' : 'Loading the terrain around the airfield…', 30);
+    stream.peak = 0;
+    // Make sure the ground under the wheels is at full detail before handing over.
+    await dem.loadArea(dem.MAX_Z, ac.pos.x - 1800, ac.pos.z - 1800, ac.pos.x + 1800, ac.pos.z + 1800, 0);
+    await terrain.warm(camera.position, 8000);
+    if (gen !== flightGen) return;
+    const at = `${(Math.round((ac.pos.y * FT) / 100) * 100).toLocaleString()} feet, heading ${hdg3(magnetic(ac.heading))}°`;
+    if (pin) { const near = nearestAirport(ac.pos.x, ac.pos.z); toast(`${near.airport ? `${Math.round(near.dist / NM)} NM from ${near.airport.name}` : fmtPlace(pin.lat, pin.lon)}, at ${at}. You have control. C for the cockpit, Esc for controls.`, 9); }
+    else if (air) toast(`${short ? `The runway at ${a.name} is too short for the ${aircraftById(S.plane).name}: you start over it` : `Over ${a.name}`} at ${at}. You have control. C for the cockpit, Esc for controls.`, 9);
+    else toast(`Runway ${rwy}, ${a.name}. Hold R for power, ease back at ${aircraftById(S.plane).speeds?.vr ?? 55} knots. C for the cockpit, Esc for controls.`, 9);
+  } catch (e) {
+    console.error('Could not start flight:', e);
+    toast('Could not start flight: ' + (e?.message || e), 8);
+  } finally { S.busy = false; }
 }
 
 /** Start a rocket flight: the vehicle chosen, on the pad at the launch site chosen, or (given a pin { lat, lon }) on a pad of its own right there. */
 async function startRocket(pin = null) {
   seaSnap = true;
   if (S.busy) return;
-  S.busy = true;
+  const gen = ++flightGen;
+  S.busy = true; simAcc = 0; arriveFails = 0; arriveRetryAt = 0;
   persist();
-  setChart(false);
-  const site = pin ? pinSite(pin.lat, pin.lon) : siteChosen();
-  if (!worldHoldsPoint(site)) {
-    S.mode = 'splash'; S.paused = false; show('splash');
-    await ensureWorld(pin ? placeOfPoint(pin.lat, pin.lon) : placeOfSite(site), () => worldHoldsPoint(site));
-    if (!worldHoldsPoint(site)) { S.busy = false; return; }
-  }
-  const p = toWorld(site.lat, site.lon);
-  stageAround(p.x, p.z, 1, 0);
-  await dem.loadArea(dem.MAX_Z, p.x - 1800, p.z - 1800, p.x + 1800, p.z + 1800, 0);       // the ground the pad stands on, at full detail
-  model.root.visible = false; ap.on = false;
-  mission.start(S.opts.plane, site);
-  const ship = isStarship(S.opts.plane), where = pin ? (ship ? 'low' : 'pad') : startOf(S.opts.plane);
-  if (ship || where === 'orbit' || where === 'moon') mission.startAloft(where);
-  S.field = null;
-  S.flight = { airborne: false, stopT: 0, endT: 0, lastTd: null, from: null, pin, rocket: true };
-  S.mode = 'flying'; S.paused = false; S.timeAccel = 1; S.view = 'chase'; S.frost = 0;
-  show(null);
-  sound.start();
-  if (ship && where !== 'low') { toast(mission.voy.hello(where), 12); S.busy = false; return; }
-  toast(ship ? 'Loading the country below…' : 'Loading the terrain around the pad…', 30);
-  stream.peak = 0;
-  await terrain.warm(camera.position, 8000);
-  toast(ship ? mission.voy.hello(where) : where === 'orbit' ? `${craftName(S.opts.plane)} in orbit, 155 miles up. M for the map; 2 and R to burn along your path. Esc for controls.`
-    : where === 'moon' ? `${craftName(S.opts.plane)} in orbit of the Moon, 68 miles up. M for the map. Esc for controls.`
-      : `${craftName(S.opts.plane)} on ${pin ? 'a pad of its own' : site.name}. Space lights the engines; G flies it to orbit for you. Esc for controls.`, 10);
-  S.busy = false;
+  try {
+    setChart(false);
+    await loadSpaceAssets();
+    if (gen !== flightGen) return;
+    const site = pin ? pinSite(pin.lat, pin.lon) : siteChosen();
+    if (!worldHoldsPoint(site)) {
+      S.mode = 'splash'; S.paused = false; show('splash');
+      await ensureWorld(pin ? placeOfPoint(pin.lat, pin.lon) : placeOfSite(site), () => worldHoldsPoint(site));
+      if (gen !== flightGen || !worldHoldsPoint(site)) { if (gen === flightGen && S.mode === 'splash') enterSplash(); return; }
+    }
+    const p = toWorld(site.lat, site.lon);
+    stageAround(p.x, p.z, 1, 0);
+    await dem.loadArea(dem.MAX_Z, p.x - 1800, p.z - 1800, p.x + 1800, p.z + 1800, 0);       // the ground the pad stands on, at full detail
+    if (gen !== flightGen) return;
+    model.root.visible = false; ap.on = false;
+    mission.start(S.opts.plane, site);
+    const ship = isStarship(S.opts.plane), where = pin ? (ship ? 'low' : 'pad') : startOf(S.opts.plane);
+    if (ship || where === 'orbit' || where === 'moon') mission.startAloft(where);
+    S.field = null;
+    S.flight = { airborne: false, stopT: 0, endT: 0, lastTd: null, from: null, pin, rocket: true };
+    S.mode = 'flying'; S.paused = false; S.timeAccel = 1; S.view = 'chase'; S.frost = 0;
+    show(null);
+    sound.start();
+    if (ship && where !== 'low') { toast(mission.voy.hello(where), 12); return; }
+    toast(ship ? 'Loading the country below…' : 'Loading the terrain around the pad…', 30);
+    stream.peak = 0;
+    await terrain.warm(camera.position, 8000);
+    if (gen !== flightGen) return;
+    toast(ship ? mission.voy.hello(where) : where === 'orbit' ? `${craftName(S.opts.plane)} in orbit, 155 miles up. M for the map; 2 and R to burn along your path. Esc for controls.`
+      : where === 'moon' ? `${craftName(S.opts.plane)} in orbit of the Moon, 68 miles up. M for the map. Esc for controls.`
+        : `${craftName(S.opts.plane)} on ${pin ? 'a pad of its own' : site.name}. Space lights the engines; G flies it to orbit for you. Esc for controls.`, 10);
+  } catch (e) {
+    console.error('Could not launch:', e);
+    toast('Could not launch: ' + (e?.message || e), 8);
+  } finally { S.busy = false; }
 }
 
 function respawn(reason) {
@@ -674,42 +802,61 @@ function applySeason() {
 
 function bindUI() {
   const click = (id, fn) => $(id).addEventListener('click', fn);
-  const opt = (v, t, sel, find = '') => `<option value="${v}"${sel ? ' selected' : ''}${find ? ` data-find="${find.replace(/"/g, '&quot;')}"` : ''}>${t}</option>`;
+  const opt = (v, t, sel, find = '') => `<option value="${esc(v)}"${sel ? ' selected' : ''}${find ? ` data-find="${esc(find)}"` : ''}>${esc(t)}</option>`;
+  let builtSelects = false;
   const fill = () => {
-    for (const p of ['o', 'p']) {
-      // Airfields are grouped by state or province in the United States and Canada, by region next to them (Mexico,
-      // Central America, the Caribbean), by country in the rest of the world; the search also finds them by city,
-      // state, region or island, and country.
+    if (!builtSelects) {
+      // Build the 5,000+ option lists once at boot; subsequent calls (Esc/pause/quit) only sync .value.
+      builtSelects = true;
       const groups = new Map();
       for (const a of FIELDS) { const g = a.group || a.state || ''; if (!groups.has(g)) groups.set(g, []); groups.get(g).push(a); }
-      $(p + 'Field').innerHTML = [...groups].map(([g, list]) => { const o = list.map((a) => opt(a.id, a.name, a.id === S.opts.field, `${a.city} ${a.state} ${a.country || ''}`)).join(''); return g ? `<optgroup label="${g}">${o}</optgroup>` : o; }).join('');
-      $(p + 'Plane').innerHTML = [...new Set(AIRCRAFT.map((a) => a.group))].map((g) => `<optgroup label="${g}">${AIRCRAFT.filter((a) => a.group === g).map((a) => opt(a.id, a.name, a.id === S.opts.plane)).join('')}</optgroup>`).join('');
-      $(p + 'Plane').innerHTML += `<optgroup label="Rockets">${ROCKET_LIST.filter((a) => !isStarship(a.id)).map((a) => opt(a.id, a.name, a.id === S.opts.plane)).join('')}</optgroup>`;
-      $(p + 'Plane').innerHTML += `<optgroup label="Starships">${STARSHIPS.map((a) => opt(a.id, a.name, a.id === S.opts.plane)).join('')}</optgroup>`;
-      { const sg = new Map(); for (const s of SITES) { if (!sg.has(s.group)) sg.set(s.group, []); sg.get(s.group).push(s); }
-        $(p + 'Site').innerHTML = [...sg].map(([g, list]) => `<optgroup label="${g}">${list.map((s) => opt(s.id, s.name, s.id === S.opts.site, s.place)).join('')}</optgroup>`).join(''); }
-      $(p + 'Wx').innerHTML = Object.entries(SITUATIONS).map(([k, v]) => opt(k, v.title, k === S.opts.wx)).join('');
-      $(p + 'Hour').innerHTML = HOURS.map(([h, t]) => opt(h, t, h === S.opts.hour)).join('');
-      $(p + 'Season').innerHTML = SEASON_LIST.map(([k, t]) => opt(k, t, k === S.opts.season)).join('');
+      const fieldHtml = [...groups].map(([g, list]) => { const o = list.map((a) => opt(a.id, a.name, a.id === S.opts.field, `${a.city} ${a.state} ${a.country || ''}`)).join(''); return g ? `<optgroup label="${esc(g)}">${o}</optgroup>` : o; }).join('');
+      const planeHtml = [...new Set(AIRCRAFT.map((a) => a.group))].map((g) => `<optgroup label="${esc(g)}">${AIRCRAFT.filter((a) => a.group === g).map((a) => opt(a.id, a.name, a.id === S.opts.plane)).join('')}</optgroup>`).join('')
+        + `<optgroup label="Rockets">${ROCKET_LIST.filter((a) => !isStarship(a.id)).map((a) => opt(a.id, a.name, a.id === S.opts.plane)).join('')}</optgroup>`
+        + `<optgroup label="Starships">${STARSHIPS.map((a) => opt(a.id, a.name, a.id === S.opts.plane)).join('')}</optgroup>`;
+      const sg = new Map(); for (const s of SITES) { if (!sg.has(s.group)) sg.set(s.group, []); sg.get(s.group).push(s); }
+      const siteHtml = [...sg].map(([g, list]) => `<optgroup label="${esc(g)}">${list.map((s) => opt(s.id, s.name, s.id === S.opts.site, s.place)).join('')}</optgroup>`).join('');
+      const wxHtml = Object.entries(SITUATIONS).map(([k, v]) => opt(k, v.title, k === S.opts.wx)).join('');
+      const hourHtml = HOURS.map(([h, t]) => opt(h, t, h === S.opts.hour)).join('');
+      const seasonHtml = SEASON_LIST.map(([k, t]) => opt(k, t, k === S.opts.season)).join('');
+      for (const p of ['o', 'p']) {
+        $(p + 'Field').innerHTML = fieldHtml;
+        $(p + 'Plane').innerHTML = planeHtml;
+        $(p + 'Site').innerHTML = siteHtml;
+        $(p + 'Wx').innerHTML = wxHtml;
+        $(p + 'Hour').innerHTML = hourHtml;
+        $(p + 'Season').innerHTML = seasonHtml;
+      }
+    }
+    for (const p of ['o', 'p']) {
+      $(p + 'Field').value = S.opts.field;
+      $(p + 'Plane').value = S.opts.plane;
+      $(p + 'Site').value = S.opts.site;
+      $(p + 'Wx').value = S.opts.wx;
+      $(p + 'Hour').value = String(S.opts.hour);
+      $(p + 'Season').value = S.opts.season;
       $(p + 'Start').value = S.opts.air ? 'air' : 'ground';
     }
     craftUI();
   };
   // A rocket is started from a launch site (or a pin), an airplane from an airfield: the menus show the one that applies.
-  const craftUI = () => {
-    const r = isRocket(S.opts.plane), ship = isStarship(S.opts.plane);
-    for (const p of ['o', 'p']) {
+  const craftUI = (only = null, planeId = S.opts.plane) => {
+    const r = isRocket(planeId), ship = isStarship(planeId), prefixes = only ? [only] : ['o', 'p'];
+    const list = startsOf(planeId), want = list.some(([k]) => k === S.opts.rstart) ? S.opts.rstart : list[0][0];
+    for (const p of prefixes) {
       // A rocket leaves from a launch site; a starship needs no pad and starts over any airfield in the list.
       $(p + 'FieldL').hidden = r && !ship; $(p + 'StartL').hidden = r; $(p + 'SiteL').hidden = !r || ship; $(p + 'RStartL').hidden = !r;
       { const t = $(p + 'FieldL').firstChild; if (t && t.nodeType === 3) t.nodeValue = ship ? 'Over ' : 'Airfield '; }
       // Where a rocket may start and where a starship may are different lists: the menu shows the craft's own.
-      const sel = $(p + 'RStart'), list = startsOf(S.opts.plane), want = startOf(S.opts.plane);
-      if (sel.dataset.craft !== (ship ? 'ship' : 'rocket')) { sel.dataset.craft = ship ? 'ship' : 'rocket'; sel.innerHTML = list.map(([k, t]) => `<option value="${k}">${t}</option>`).join(''); }
+      const sel = $(p + 'RStart');
+      if (sel.dataset.craft !== (ship ? 'ship' : 'rocket')) { sel.dataset.craft = ship ? 'ship' : 'rocket'; sel.innerHTML = list.map(([k, t]) => `<option value="${esc(k)}">${esc(t)}</option>`).join(''); }
       if (sel.value !== want) sel.value = want;
     }
     syncPickers();
-    $('btnFly').textContent = ship ? 'Engage' : r ? 'Launch' : 'Fly';
-    $('btnMap').title = ship ? 'Open the map: drop a pin anywhere and start low over it' : r ? 'Open the map: drop a pin anywhere and stand the rocket up there' : 'Open the map: click an airfield to start there, or drop a pin anywhere and start in the air over it';
+    if (!only || only === 'o') {
+      $('btnFly').textContent = ship ? 'Engage' : r ? 'Launch' : 'Fly';
+      $('btnMap').title = ship ? 'Open the map: drop a pin anywhere and start low over it' : r ? 'Open the map: drop a pin anywhere and stand the rocket up there' : 'Open the map: click an airfield to start there, or drop a pin anywhere and start in the air over it';
+    }
   };
   fill();
   // The flight choices are drop-downs of our own (grouped, searchable when long); the <select>s stay as the values.
@@ -724,7 +871,7 @@ function bindUI() {
   $('oStart').addEventListener('change', () => read('o'));
   $('oRStart').addEventListener('change', () => { read('o'); if (isStarship(S.opts.plane)) enterSplash(); });      // (a starship is shown where it will start)
   for (const id of ['oField', 'oSite', 'oWx', 'oHour', 'oSeason', 'oPlane']) $(id).addEventListener('change', () => { read('o'); enterSplash(); });
-  $('pPlane').addEventListener('change', () => { const was = S.opts.plane; S.opts.plane = $('pPlane').value; craftUI(); S.opts.plane = was; });
+  $('pPlane').addEventListener('change', () => { craftUI('p', $('pPlane').value); });
   click('btnFly', () => { read('o'); startFlight(); });
   click('pResume', () => togglePause(false));
   click('pApply', () => { read('p'); S.paused = false; startFlight(); });
@@ -733,9 +880,12 @@ function bindUI() {
   $('sQuality').addEventListener('change', (e) => { S.settings.quality = e.target.value; applySettings(); persist(); });
   $('sRes')?.addEventListener('change', (e) => { S.settings.resolution = e.target.value; applySettings(); persist(); });
 
-  const flying = () => S.mode === 'flying' && !S.paused;
-  const togglePause = (on) => { if (on) fill(); S.paused = on; show(on ? 'pause' : null); };
-  input.on('pause', () => { if (S.mode === 'flying') togglePause(!S.paused); });
+  const flying = () => S.mode === 'flying' && !S.paused && !S.busy;
+  const togglePause = (on) => { if (on) fill(); S.paused = on; if (on) simAcc = 0; show(on ? 'pause' : null); };
+  input.on('pause', () => {
+    if (S.chartOpen) { setChart(false); return; }
+    if (S.mode === 'flying' && !S.busy) togglePause(!S.paused);
+  });
   addEventListener('keydown', (e) => { if (e.code === 'Escape' && S.mode !== 'flying' && S.chartOpen) setChart(false); });      // (the game's own keys are off on the title screen)
   input.on('help', () => { if (S.mode === 'flying') togglePause(!S.paused); });
   input.on('camera', () => { if (flying() && mission.active) { mission.toggleView(); return; } if (flying()) { S.view = S.view === 'chase' ? 'cockpit' : 'chase'; input.look.yaw = 0; input.look.pitch = 0; input.zoom = input.zoomTarget = 1; } });
@@ -771,13 +921,24 @@ function bindUI() {
   }
 
   click('chartClose', toggleChart);
-  click('chartWx', () => { chart.showWx = !chart.showWx; $('chartWx').classList.toggle('on', chart.showWx); });
+  if ($('chartSat')) {
+    $('chartSat').classList.toggle('on', chart.sat);
+    click('chartSat', () => {
+      chart.sat = !chart.sat;
+      S.settings.mapSat = chart.sat;
+      $('chartSat').classList.toggle('on', chart.sat);
+      persist();
+      drawChart();
+    });
+  }
+  click('chartWx', () => { chart.showWx = !chart.showWx; $('chartWx').classList.toggle('on', chart.showWx); drawChart(); });
   click('chartCenter', () => { chart.cx = ac.pos.x; chart.cz = ac.pos.z; drawChart(); });
   // Drag to move the map, wheel to zoom about the pointer, click to drop the pin (click the pin to take it away).
   const cc = $('chart');
-  let drag = null;
+  let drag = null, chartDragRaf = false;
+  const scheduleChartDraw = () => { if (!chartDragRaf) { chartDragRaf = true; requestAnimationFrame(() => { chartDragRaf = false; drawChart(); }); } };
   cc.addEventListener('pointerdown', (e) => { drag = { x: e.clientX, y: e.clientY, far: 0 }; cc.setPointerCapture(e.pointerId); });
-  cc.addEventListener('pointermove', (e) => { if (!drag) return; drag.far = Math.max(drag.far, Math.hypot(e.clientX - drag.x, e.clientY - drag.y)); chart.pan(e.movementX, e.movementY); drawChart(); });
+  cc.addEventListener('pointermove', (e) => { if (!drag) return; drag.far = Math.max(drag.far, Math.hypot(e.clientX - drag.x, e.clientY - drag.y)); chart.pan(e.movementX, e.movementY); scheduleChartDraw(); });
   cc.addEventListener('pointerup', (e) => {
     const d = drag; drag = null;
     if (!d || d.far > 5) return;
@@ -786,14 +947,24 @@ function bindUI() {
     drawChart();
   });
   cc.addEventListener('pointercancel', () => { drag = null; });
-  cc.addEventListener('wheel', (e) => { const r = cc.getBoundingClientRect(); chart.zoom(e.deltaY > 0 ? 0.87 : 1.15, r.width, r.height, e.clientX - r.left, e.clientY - r.top); drawChart(); e.preventDefault(); }, { passive: false });
+  cc.addEventListener('wheel', (e) => {
+    const r = cc.getBoundingClientRect();
+    const dy = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaMode === 2 ? e.deltaY * r.height : e.deltaY;
+    chart.zoom(Math.exp(-clamp(dy, -180, 180) * 0.0022), r.width, r.height, e.clientX - r.left, e.clientY - r.top);
+    drawChart();
+    e.preventDefault();
+  }, { passive: false });
 }
 
 function setChart(open) {
   if (open === S.chartOpen) return;
   S.chartOpen = open; $('chartPanel').hidden = !open;
   document.body.classList.toggle('chart-open', open);
-  if (open) { chart.cx = ac.pos.x; chart.cz = ac.pos.z; chart.scale = S.mode === 'flying' ? 0.0035 : 0.0012; drawChart(); }
+  if (open) {
+    if (!chart.base) chart.base = bakeChart(900);
+    if ($('chartSat')) $('chartSat').classList.toggle('on', chart.sat);
+    chart.cx = ac.pos.x; chart.cz = ac.pos.z; chart.scale = S.mode === 'flying' ? 0.0045 : 0.0018; drawChart();
+  }
 }
 const toggleChart = () => setChart(!S.chartOpen);
 
@@ -801,6 +972,7 @@ const toggleChart = () => setChart(!S.chartOpen);
 let chartSaid = '';
 function drawChart() {
   if (!S.chartOpen) return;
+  if (!chart.base) chart.base = bakeChart(900);
   const c = $('chart'), pr = Math.min(devicePixelRatio || 1, 2), w = c.clientWidth, h = c.clientHeight;
   if (!w || !h) return;
   if (c.width !== Math.round(w * pr) || c.height !== Math.round(h * pr)) { c.width = Math.round(w * pr); c.height = Math.round(h * pr); }
@@ -1032,8 +1204,10 @@ function simulate(dt) {
   ac.brake = Math.max(input.brake, ac.onGround && ac.throttle < 0.03 ? 1 : 0);
   ac.configure();
 
-  // Fixed-step flight physics with gusts layered on the mean wind.
-  let n = Math.min(Math.round(dt / STEP), 640);            // (640: sixty-four times real time holds down to 12 frames a second)
+  // Fixed-step flight physics with residual time accumulator (refresh-rate independent from 30 Hz to 360+ Hz).
+  simAcc = Math.min(simAcc + dt, STEP * 640);
+  let n = Math.floor(simAcc / STEP);
+  simAcc -= n * STEP;
   const gust = wx.turb * 7.5;
   while (n-- > 0) {
     const t = ac.t;
@@ -1042,7 +1216,7 @@ function simulate(dt) {
     if (ap.on && (n & 3) === 0) autopilot();          // it flies every few steps, not once a frame: at x64 a frame is a second of flight
     ac.step(STEP, ctl, env);
     if (!ac.crashed && ac.agl < 600 && cities.hit(ac.pos)) ac.crashed = cities.lastHit === 'bridge' ? 'Flew into a bridge' : 'Flew into a building';
-    if (ac.crashed) break;
+    if (ac.crashed) { simAcc = 0; break; }
   }
 
   // Frost on the glass is a visual only: it creeps in while flying through freezing cloud.
@@ -1128,9 +1302,13 @@ function updateHud(dt) {
   if (pit !== pitShown) { pitShown = pit; document.body.classList.toggle('pit', pit); }      // in the cockpit the panel folds to a strip at the top, clear of the dials
   // Where the player is going, if they have pinned it on the map: the flight panel points the way.
   let nav = null;
-  if (chart.pin) { const p = toWorld(chart.pin.lat, chart.pin.lon); nav = { x: p.x, z: p.z, label: chart.pin.field || 'Pin' }; }
+  if (chart.pin) { const p = toWorld(chart.pin.lat, chart.pin.lon); navObj.x = p.x; navObj.z = p.z; navObj.label = chart.pin.field || 'Pin'; nav = navObj; }
   model.parts.nav = nav;                    // (a cockpit with navigation displays of its own draws it there too: aircraft/displays.js)
-  if (!mission.active) panel.update(dt, { ac, wx, ap, accel: S.timeAccel, magVar: REGION.magVar, hour: weather.hour, flight: S.flight, running: !S.paused && !S.busy, pit, nav });
+  if (!mission.active) {
+    hudOpts.ac = ac; hudOpts.accel = S.timeAccel; hudOpts.magVar = REGION.magVar; hudOpts.hour = weather.hour;
+    hudOpts.flight = S.flight; hudOpts.running = !S.paused && !S.busy; hudOpts.pit = pit; hudOpts.nav = nav;
+    panel.update(dt, hudOpts);
+  }
   if (weather.trans && !wxChange) {   // a change started elsewhere (debug handle, the weather developing on its own)
     wxChange = { to: weather.kind, secs: weather.trans.seconds, left: weather.trans.remaining, flight: S.flight };
     if (!$('wxPanel').hidden) syncWeatherPanel();
@@ -1154,7 +1332,8 @@ function updateHud(dt) {
 let last = performance.now();
 function loop(now) {
   requestAnimationFrame(loop);
-  const dt = Math.min((now - last) / 1000, 0.1); last = now;
+  if (ctxLost) { last = now; return; }
+  const dt = Math.max(0, Math.min((now - last) / 1000, 0.1)); last = now;
   tick(dt, true);
 }
 
@@ -1180,7 +1359,7 @@ function tick(dt, shown = false) {
     // The window of the world follows a rocket flown low and far, and is fetched again under one coming back from space.
     const rk = mission.rk;
     if (mission.groundOK && mission.mix < 1 && Math.max(Math.abs(ac.pos.x), Math.abs(ac.pos.z)) > RECENTER_AT) followAircraft();
-    else if (!mission.groundOK && !S.moving && !mission.mapOpen && rk.body === 'earth' && rk.alt < (mission.voy ? 250000 : 50000) && rk.vs < 0 && !rk.crashed && Math.abs(rk.lat) < 79) arriveFromSpace();      // (a starship asks sooner: it holds above the air until the ground is there)      // (not sooner: at orbital speed it would be out of any window in half a minute)
+    else if (!mission.groundOK && !S.moving && !mission.mapOpen && rk.body === 'earth' && rk.alt < (mission.voy ? 250000 : 50000) && rk.vs < 0 && !rk.crashed) arriveFromSpace();
   } else if (flying) {
     if (S.flight.endT > 0) { S.flight.endT -= dt; if (S.flight.endT <= 0) respawn('That one will need a new airplane.'); }
     else simulate(dt * S.timeAccel);
@@ -1204,20 +1383,28 @@ function tick(dt, shown = false) {
   ENV.uSnow.value = weather.snowpack; ENV.uRain.value = wx.precip * (1 - wx.snowMix); ENV.uGroundT.value = wx.temp + 0.0065 * Math.max(ac.agl || 0, 0);
   const night = ENV.uNight.value;
   if (mix >= 1) { perf.cpuBegin('render (draw calls)'); mission.renderSpace(dt); perf.cpuEnd(); } else {
-  if (!rocket) animateAircraft(model.parts, ac, S.paused ? 0 : dt, S.time, night, Math.round((S.acWet || 0) * 50) / 50);
-  // The eye adapts at night, so pull the light glows back or they burn out into white balls.
-  for (const l of Object.values(model.parts.lights || {})) { l.glow.material.opacity = Math.min(1, 1.3 / sky.exposure); l.glow.scale.multiplyScalar(1 - 0.45 * night); }
+  if (!rocket) {
+    animateAircraft(model.parts, ac, S.paused ? 0 : dt, S.time, night, Math.round((S.acWet || 0) * 50) / 50);
+    // The eye adapts at night, so pull the light glows back or they burn out into white balls.
+    const lights = model.parts.lights;
+    if (lights) {
+      const op = Math.min(1, 1.3 / sky.exposure), sc = 1 - 0.45 * night;
+      for (const k in lights) { const g = lights[k].glow; g.material.opacity = op; g.scale.multiplyScalar(sc); }
+    }
+  }
 
   perf.cpuBegin('sky, light, shadows');
   sky.update(weather.hour, wx, weather.haze, ac.pos, dt, weather);
+  const camGround = groundHeight(camera.position.x, camera.position.z);
   // Light and shadow on the ground, for everything drawn this frame.
-  groundLight.update(camera.position, groundHeight(camera.position.x, camera.position.z));
+  groundLight.update(camera.position, camGround);
   const sunOut = 1 - smoothstep(0.3, 0.8, wx.shade);                    // no shadows under cloud
+  sky.sun.castShadow = sunOut > 0.02;
   sunShadows.update(camera, sunOut * (1 - 0.4 * night));               // fainter by moonlight
   perf.cpuEnd();
   // The landing light throws a cone of light on the ground ahead once it is dark enough to see it (the sprite on
   // the wing is only the lamp itself): position and reach, direction and cone, color and strength.
-  const spot = ENV.uSpot.value, lamp = model.parts.lights?.landing;
+  const spot = ENV.uSpot.array, lamp = model.parts.lights?.landing;
   if (lamp && !rocket && night > 0.03 && (ac.agl < 350 || night > 0.5)) {
     lamp.lens.getWorldPosition(v1); v2.set(0, -0.105, -1).normalize().applyQuaternion(ac.quat);
     spot[0].set(v1.x, v1.y, v1.z, 700); spot[1].set(v2.x, v2.y, v2.z, Math.cos(0.3)); spot[2].set(1, 0.95, 0.84, 2.4 * night);
@@ -1226,7 +1413,7 @@ function tick(dt, shown = false) {
   terrain.update(camera.position, 5);               // (times its own stages)
   terrain.trees.shade(renderer, camera.position, sunOut);     // the shade of the trees on the ground, drawn into its maps for this frame (world/trees.js)
   perf.cpuBegin('imagery');
-  imagery.update(camera.position, camera.fov, clouds.h || renderer.domElement.height);      // the height the picture is drawn at
+  imagery.update(camera.position, camera.fov, renderer.domElement.height || clouds.h || innerHeight);
   perf.cpuEnd(); perf.cpuBegin('airfields, towns, rain');
   airfields.update(S.time, weather, clamp(night + wx.overcast * 0.35 + (wx.visibility < 6000 ? 0.4 : 0), 0, 1), camera.position, sky.exposure);
   const dusk = clamp(night * 1.2 + smoothstep(8, -2, sky.elev) * 0.6, 0, 1);
@@ -1239,23 +1426,23 @@ function tick(dt, shown = false) {
   towns.update(dt, dusk, camera.position, sky.exposure, cities);
   const live = !S.paused, pr = live ? wx.precip : precip.level, sn = wx.snowMix;   // rain turns to snow over a couple of degrees: the particles, the glass and the sound all mix the two
   const sealed = rocket && !!mission.voy?.inBridge;       // (the Enterprise's bridge has no window: no rain, snow or cloud is drawn from inside it, where it would fall through the room)
-  precip.update({
-    dt: live ? dt : 0, time: S.time, rain: sealed ? 0 : pr * (1 - sn), snow: sealed ? 0 : pr * sn,
-    hail: live && !sealed ? wx.hail || 0 : 0, blow: wx.blow || 0, ground: groundHeight(camera.position.x, camera.position.z),
-    wind: v1.set(wx.x, wx.y, wx.z), camVel: camState.vel, camPos: camera.position, camera,
-    cloud: sealed ? 0 : wx.cloud / CLOUD_SIGMA, humidity: weather.humidity * 0.6, temp: wx.temp,
-    aircraft: { pos: ac.pos, quat: ac.quat, vel: ac.vel, root: model.root, tas: ac.tas, gLoad: ac.gLoad, onGround: rocket || ac.onGround, power: ac.thrustLevel },      // (a rocket has no wingtips to trail vapor from: its stand-in is "on the ground" to this)
-  });
+  precipAc.pos = ac.pos; precipAc.quat = ac.quat; precipAc.vel = ac.vel; precipAc.root = model.root;
+  precipAc.tas = ac.tas; precipAc.gLoad = ac.gLoad; precipAc.onGround = rocket || ac.onGround; precipAc.power = ac.thrustLevel;
+  precipOpts.dt = live ? dt : 0; precipOpts.time = S.time; precipOpts.rain = sealed ? 0 : pr * (1 - sn); precipOpts.snow = sealed ? 0 : pr * sn;
+  precipOpts.hail = live && !sealed ? wx.hail || 0 : 0; precipOpts.blow = wx.blow || 0; precipOpts.ground = camGround;
+  precipOpts.wind = v1.set(wx.x, wx.y, wx.z); precipOpts.camPos = camera.position; precipOpts.camera = camera;
+  precipOpts.cloud = sealed ? 0 : wx.cloud / CLOUD_SIGMA; precipOpts.humidity = weather.humidity * 0.6; precipOpts.temp = wx.temp;
+  precip.update(precipOpts);
   clouds.uFlashScreen.value *= Math.exp(-dt * 7);
   const fx = clouds.fx;
   fx.time = S.time; fx.rain = pr * (1 - sn); fx.snow = pr * sn; fx.ice = S.frost;
   fx.cockpit = S.mode === 'flying' && (rocket ? mission.inCabin : S.view === 'cockpit') ? 1 : 0; fx.airspeed = ac.tas; fx.flash = clouds.uFlashScreen.value;
-  fx.clearance = Math.max(camera.position.y - groundHeight(camera.position.x, camera.position.z), 1);      // lets post skip motion blur when nothing is near enough to streak
+  fx.clearance = Math.max(camera.position.y - camGround, 1);      // lets post skip motion blur when nothing is near enough to streak
   fx.exposure = 0.64 * sky.exposure * S.settings.exposure;
   perf.cpuEnd();
 
   perf.cpuBegin('render (draw calls)');
-  clouds.mixIn = mix > 0 ? { texture: mission.drawSpace(dt), f: mix } : null;      // leaving the atmosphere: the view from space fades in over the game's world
+  if (mix > 0) { mixInObj.texture = mission.drawSpace(dt); mixInObj.f = mix; clouds.mixIn = mixInObj; } else clouds.mixIn = null;
   clouds.render(scene, camera);
   perf.cpuEnd();
   }
@@ -1265,14 +1452,13 @@ function tick(dt, shown = false) {
   if (S.chartOpen && (chartT -= dt) <= 0) { chartT = 0.2; drawChart(); }
   if (toastT > 0) { toastT -= dt; if (toastT <= 0) $('toast').classList.remove('show'); }
   const amb = rocket ? mission.ambience : 1;         // how much of the weather's sound reaches the craft: all of it in an airplane, less as a rocket leaves the air
-  sound.update({
-    active: flying, view: S.view, time: S.time,
-    rpm: rocket ? 0 : ac.rpm, power: rocket ? 0 : ac.thrustLevel, engine: !rocket && ac.fuel > 0, crashed: !rocket && !!ac.crashed,
-    jet: !rocket && !!ac.spec.jet, reheat: ac.reheat, jetTone: ac.spec.reheat ? 1 : 0, airRef: ac.spec.cruise > 60 ? ac.spec.cruise * 0.75 : 52,
-    ias: amb > 0 ? ac.ias : 0, onGround: ac.onGround, groundSpeed: ac.groundSpeed, surface: ac.surface,
-    rain: amb * wx.precip * (1 - wx.snowMix), snow: amb * wx.precip * wx.snowMix, hail: amb * (wx.hail || 0), hailHits: amb > 0 ? precip.hits.rate : 0, turb: amb * wx.turb, cloud: amb * wx.cloud / CLOUD_SIGMA,
-    stall: ac.stall > 0.45 && !ac.onGround, stallLevel: ac.stall,
-  });
+  soundOpts.active = flying; soundOpts.view = S.view; soundOpts.time = S.time;
+  soundOpts.rpm = rocket ? 0 : ac.rpm; soundOpts.power = rocket ? 0 : ac.thrustLevel; soundOpts.engine = !rocket && ac.fuel > 0; soundOpts.crashed = !rocket && !!ac.crashed;
+  soundOpts.jet = !rocket && !!ac.spec.jet; soundOpts.reheat = ac.reheat; soundOpts.jetTone = ac.spec.reheat ? 1 : 0; soundOpts.airRef = ac.spec.cruise > 60 ? ac.spec.cruise * 0.75 : 52;
+  soundOpts.ias = amb > 0 ? ac.ias : 0; soundOpts.onGround = ac.onGround; soundOpts.groundSpeed = rocket ? 0 : ac.groundSpeed; soundOpts.surface = ac.surface;
+  soundOpts.rain = amb * wx.precip * (1 - wx.snowMix); soundOpts.snow = amb * wx.precip * wx.snowMix; soundOpts.hail = amb * (wx.hail || 0); soundOpts.hailHits = amb > 0 ? precip.hits.rate : 0; soundOpts.turb = amb * wx.turb; soundOpts.cloud = amb * wx.cloud / CLOUD_SIGMA;
+  soundOpts.stall = ac.stall > 0.45 && !ac.onGround; soundOpts.stallLevel = ac.stall;
+  sound.update(soundOpts);
   perf.cpuEnd();
   const scriptMs = perf.frameEnd();
   // Dynamic resolution: steer by the graphics card's time for a frame when the browser can tell it (and has
@@ -1290,4 +1476,4 @@ function tick(dt, shown = false) {
   }
 }
 
-boot().catch((e) => { console.error(e); $('splash').classList.add('show'); $('loadMsg').textContent = 'Could not start: ' + e.message; });
+boot().catch((e) => { console.error(e); $('splash').classList.add('show'); setLoadText('Could not start: ' + e.message); });

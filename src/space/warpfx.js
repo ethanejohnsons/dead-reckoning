@@ -6,35 +6,9 @@
 // wrapped, so the whole thing is one instanced draw with nothing to update but a few numbers. The faster
 // the warp factor, the longer the streaks and the faster they pass.
 
-import * as THREE from 'three';
-
-const VERT = /* glsl */`
-attribute vec4 aSeed;            // angle round the tube, radius, place along it, tint: each 0..1
-uniform vec4 uTube;              // inner and outer radius, length (m), distance flown (m)
-uniform vec3 uStreak;            // a streak's length and width (m), brightness
-varying vec3 vCol; varying vec2 vUv;
-void main() {
-  float ang = aSeed.x * 6.2831853, rad = mix(uTube.x, uTube.y, sqrt(aSeed.y));
-  float z = mod(aSeed.z * uTube.z + uTube.w * (0.6 + 0.8 * aSeed.w), uTube.z) - 0.5 * uTube.z;
-  float len = uStreak.x * (0.5 + aSeed.y);
-  vec4 mv = modelViewMatrix * vec4(cos(ang) * rad, sin(ang) * rad, z - position.y * len, 1.0);
-  vec3 along = normalize((modelViewMatrix * vec4(0.0, 0.0, 1.0, 0.0)).xyz);
-  vec3 side = cross(along, normalize(mv.xyz));
-  float sl = max(length(side), 1.0e-4);
-  // (never thinner than a pixel and a half, however far off)
-  mv.xyz += side / sl * position.x * max(uStreak.y, -mv.z * 0.0016);
-  gl_Position = projectionMatrix * mv;
-  float ends = smoothstep(0.5, 0.36, abs(z) / uTube.z);
-  vCol = mix(vec3(0.75, 0.86, 1.0), vec3(1.0, 0.95, 0.88), aSeed.w * aSeed.w) * (uStreak.z * ends * (0.35 + 0.65 * aSeed.x));
-  vUv = position.xy;
-}`;
-const FRAG = /* glsl */`
-varying vec3 vCol; varying vec2 vUv;
-void main() {
-  float across = 1.0 - abs(vUv.x) * 2.0;
-  float along = smoothstep(0.0, 0.08, vUv.y) * (1.0 - vUv.y);       // bright at the head, fading down the tail
-  gl_FragColor = vec4(vCol * across * across * along, 0.0);
-}`;
+import * as THREE from 'three/webgpu';
+import * as TSL from 'three/tsl';
+import { uVal, tslMaterial } from '../render/tsl.js';
 
 export class WarpStreaks {
   constructor(count = 900) {
@@ -46,11 +20,57 @@ export class WarpStreaks {
     g.setAttribute('aSeed', new THREE.InstancedBufferAttribute(seed, 4));
     g.instanceCount = count;
     g.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e6);
-    this.u = { uTube: { value: new THREE.Vector4(420, 9000, 70000, 0) }, uStreak: { value: new THREE.Vector3(2000, 6, 0) } };
-    this.mat = new THREE.ShaderMaterial({
-      uniforms: this.u, vertexShader: VERT, fragmentShader: FRAG, side: THREE.DoubleSide, depthWrite: false, depthTest: true, fog: false, toneMapped: false,
-      blending: THREE.CustomBlending, blendEquation: THREE.AddEquation, blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor, blendSrcAlpha: THREE.ZeroFactor, blendDstAlpha: THREE.OneFactor,
+
+    const uTube = uVal(new THREE.Vector4(420, 9000, 70000, 0));
+    const uStreak = uVal(new THREE.Vector3(2000, 6, 0));
+    this.u = { uTube, uStreak };
+
+    const aSeed = TSL.attribute('aSeed', 'vec4');
+    const pos = TSL.positionLocal;
+    const zVal = TSL.mod(aSeed.z.mul(uTube.z).add(uTube.w.mul(TSL.float(0.6).add(aSeed.w.mul(0.8)))), uTube.z).sub(uTube.z.mul(0.5));
+    const ends = TSL.smoothstep(0.36, 0.5, TSL.abs(zVal).div(uTube.z)).oneMinus();
+    const vCol = TSL.varying(
+      TSL.mix(TSL.vec3(0.75, 0.86, 1.0), TSL.vec3(1.0, 0.95, 0.88), aSeed.w.mul(aSeed.w))
+        .mul(uStreak.z.mul(ends).mul(TSL.float(0.35).add(aSeed.x.mul(0.65)))),
+      'vWarpCol'
+    );
+    const vUv = TSL.varying(pos.xy, 'vWarpUv');
+
+    const vert = TSL.Fn(() => {
+      const ang = aSeed.x.mul(6.2831853);
+      const rad = TSL.mix(uTube.x, uTube.y, TSL.sqrt(aSeed.y));
+      const len = uStreak.x.mul(TSL.float(0.5).add(aSeed.y));
+      const mv = TSL.modelViewMatrix.mul(TSL.vec4(TSL.cos(ang).mul(rad), TSL.sin(ang).mul(rad), zVal.sub(pos.y.mul(len)), 1.0)).toVar();
+      const along = TSL.normalize(TSL.modelViewMatrix.mul(TSL.vec4(0.0, 0.0, 1.0, 0.0)).xyz);
+      const side = TSL.cross(along, TSL.normalize(mv.xyz));
+      const sl = TSL.max(TSL.length(side), 1.0e-4);
+      // (never thinner than a pixel and a half, however far off)
+      mv.xyz.addAssign(side.div(sl).mul(pos.x).mul(TSL.max(uStreak.y, mv.z.negate().mul(0.0016))));
+      return TSL.cameraProjectionMatrix.mul(mv);
+    })();
+
+    const frag = TSL.Fn(() => {
+      const across = TSL.float(1.0).sub(TSL.abs(vUv.x).mul(2.0));
+      const along = TSL.smoothstep(0.0, 0.08, vUv.y).mul(TSL.float(1.0).sub(vUv.y));       // bright at the head, fading down the tail
+      return TSL.vec4(vCol.mul(across).mul(across).mul(along), 0.0);
+    })();
+
+    this.mat = tslMaterial({
+      vertexNode: vert,
+      fragmentNode: frag,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      depthTest: true,
+      fog: false,
+      toneMapped: false,
+      blending: THREE.CustomBlending,
+      blendEquation: THREE.AddEquation,
+      blendSrc: THREE.OneFactor,
+      blendDst: THREE.OneFactor,
+      blendSrcAlpha: THREE.ZeroFactor,
+      blendDstAlpha: THREE.OneFactor,
     });
+    this.mat.uniforms = this.u;
     this.object = new THREE.Mesh(g, this.mat);
     this.object.frustumCulled = false; this.object.visible = false; this.object.renderOrder = 5;
   }

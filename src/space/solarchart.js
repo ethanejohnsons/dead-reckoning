@@ -64,12 +64,20 @@ export class SolarChart {
   open(voy) {
     this.voy = voy;
     const c = voy.craft, clock = voy.m.clock;
-    for (const r of this.rings) r.path = this.solar.orbit(r.body, clock, c.t, N);
+    for (const r of this.rings) {
+      const p = r.path = this.solar.orbit(r.body, clock, c.t, N);
+      if (!p) { r.line.visible = false; continue; }
+      const pos = r.line.geometry.attributes.position.array, q = p.pts;
+      for (let k = 0; k < N; k++) { pos[k * 3] = q[k * 3]; pos[k * 3 + 1] = q[k * 3 + 2]; pos[k * 3 + 2] = -q[k * 3 + 1]; }
+      r.line.geometry.attributes.position.needsUpdate = true;
+      r.line.visible = true;
+    }
     this.focus = 'ship'; this.fit(); this.dist = this.goal; this.off[0] = this.off[1] = this.off[2] = 0;      // centered on the ship: you are here
     this.visible = true; this.group.visible = true; this.box.hidden = false;
   }
   close() {
     this.visible = false; this.group.visible = false; this.box.hidden = true;
+    this.voy = null;
     for (const el of this.labels.values()) el.hidden = true;
   }
 
@@ -123,13 +131,12 @@ export class SolarChart {
   update() {
     if (!this.visible) return;
     const voy = this.voy, cs = this.cosmos, cam = cs.cam, sol = this.solar, dest = voy.dest, ship = voy.craft.r;
-    // The orbits: brighter for the destination's, fainter for the Moon's.
+    // The orbits: vertices uploaded once on open(); move each ring by its parent's offset from camera.
     for (const r of this.rings) {
-      const p = r.path, pos = r.line.geometry.attributes.position.array;
+      const p = r.path;
       if (!p) { r.line.visible = false; continue; }
-      const a = p.about.r, ox = a[0] - cam[0], oy = a[1] - cam[1], oz = a[2] - cam[2], q = p.pts;
-      for (let k = 0; k < N; k++) { pos[k * 3] = q[k * 3] + ox; pos[k * 3 + 1] = q[k * 3 + 2] + oz; pos[k * 3 + 2] = -(q[k * 3 + 1] + oy); }
-      r.line.geometry.attributes.position.needsUpdate = true;
+      const a = p.about.r;
+      r.line.position.set(a[0] - cam[0], a[2] - cam[2], -(a[1] - cam[1]));
       const on = r.body === dest, moon = r.body.id === 'moon' || !!r.body.orb;
       r.line.material.color.setRGB(0.22, 0.34, 0.5).multiplyScalar(on ? 2.6 : moon ? 0.7 : 1);
     }
@@ -205,5 +212,16 @@ export class SolarChart {
     if (dest) put(dest.id, dest.r, short(dest), 'body dest', dest, true);
     for (const id of this.rank) { const b = sol.by[id]; if (b !== dest) put(id, b.r, short(b), 'body', b, false); }
     for (const [key, el] of this.labels) if (!seen.has(key)) el.hidden = true;
+  }
+
+  dispose() {
+    this.close();
+    this.cosmos.chart.remove(this.group);
+    for (const r of this.rings) { r.line.geometry.dispose(); r.line.material.dispose(); }
+    this.course.geometry.dispose(); this.course.material.dispose();
+    this.path.geometry.dispose(); this.path.material.dispose();
+    this.dots.geometry.dispose(); this.dots.material.dispose();
+    this.box.remove();
+    this.labels.clear();
   }
 }

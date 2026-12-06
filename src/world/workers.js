@@ -40,6 +40,7 @@ export const pool = {
       const entry = { w, load: 0, ready: false };
       w.onmessage = (e) => this.answer(entry, e.data);
       w.onerror = (e) => { console.warn('A terrain worker stopped:', e.message || e); this.drop(entry); };
+      w.onmessageerror = (e) => { console.warn('A terrain worker message failed:', e); this.drop(entry); };
       // one that never reports for duty (its script would not load) is let go, and its jobs with it
       setTimeout(() => { if (!entry.ready) { console.warn('A terrain worker did not start'); this.drop(entry); } }, 20000);
       this.list.push(entry);

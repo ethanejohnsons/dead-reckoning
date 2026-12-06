@@ -294,7 +294,7 @@ export function buildInterior(A, { cabin, body, pit }) {
   // ---- lining and window surrounds
   { const p = A.linerGeo.attributes.position, c = A.linerGeo.attributes.color, side = mul(SEAT, 0.75), pale = mul(TRIM, 1.05);
     for (let i = 0; i < p.count; i++) { const y = p.getY(i), a = sstep(-0.44, -0.36, y), b = sstep(0.14, 0.2, y); c.setXYZ(i, lerp(lerp(CARPET[0], side[0], a), pale[0], b), lerp(lerp(CARPET[1], side[1], a), pale[1], b), lerp(lerp(CARPET[2], side[2], a), pale[2], b)); } }
-  const stipple = grain('plastic').normalMap.clone(); stipple.repeat.set(110, 44); stipple.needsUpdate = true;
+  const stipple = grain('plastic').normalMap.clone(); stipple.userData = {}; stipple.repeat.set(110, 44); stipple.needsUpdate = true;
   const matLiner = cabinMat({ alphaMap: A.paintMask, alphaTest: 0.5, normalMap: stipple, normalScale: new THREE.Vector2(0.5, 0.5), roughness: 0.82 });
   const mesh = (parent, geo, mat, cast = false) => { const m = new THREE.Mesh(geo, mat); m.castShadow = cast; m.receiveShadow = true; parent.add(m); return m; };
   mesh(cabin, bakeAO(A.linerGeo, boxes, room), matLiner);

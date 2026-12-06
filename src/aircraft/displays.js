@@ -19,12 +19,14 @@
 // where each ray crosses the pane). The pitch ladder turns and slides with the real horizon every frame, as does
 // the flight path marker with the velocity; only the numbers (speed, altitude, heading tape, g, Mach) are a canvas.
 
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import * as TSL from 'three/tsl';
+import { uVal, uTex, tslMaterial } from '../render/tsl.js';
+import { clamp } from '../core/noise.js';
 import { FONT } from './kit.js';
 
 const KT = 1.94384, FT = 3.28084, R2D = 180 / Math.PI, D2R = Math.PI / 180;
 const MONO = 'ui-monospace, "DejaVu Sans Mono", Menlo, Consolas, monospace';
-const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
 const pad = (n, w) => String(Math.round(n)).padStart(w, '0');
 
 // ---------------------------------------------------------------- screens in general
@@ -34,11 +36,11 @@ const pad = (n, w) => String(Math.round(n)).padStart(w, '0');
 // set behind three.js's back; a canvas that asked three.js to flip it would now and then arrive upside down.
 
 /** A canvas and its texture. `draw(g, st)` paints it; `sig(st)` says what it would show; `every` is the least seconds between redraws. */
-function screen(w, h, every, sig, draw) {
+function screen(w, h, every, sig, draw, noMat = false) {
   const c = document.createElement('canvas'); c.width = w; c.height = h;
   const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace; tex.anisotropy = 8;
-  tex.generateMipmaps = false; tex.minFilter = THREE.LinearFilter; tex.flipY = false;         // (see TOP below)
-  return { c, g: c.getContext('2d'), tex, w, h, every, sig, draw, last: null, at: -1e9, mat: new THREE.MeshBasicMaterial({ map: tex, side: THREE.DoubleSide }) };
+  tex.generateMipmaps = false; tex.minFilter = THREE.LinearFilter; tex.flipY = false;         // (see TOP above)
+  return { c, g: c.getContext('2d'), tex, w, h, every, sig, draw, last: null, at: -1e9, mat: noMat ? null : new THREE.MeshBasicMaterial({ map: tex, side: THREE.DoubleSide }) };
 }
 
 /** Lay a screen on a polygon of the cockpit model: the picture's right is the pilot's right, its top the polygon's upper edge. */
@@ -148,7 +150,7 @@ function drawPFD(g, st) {
   g.fillStyle = '#000'; g.strokeStyle = B.white; g.lineWidth = 2;
   g.beginPath(); g.moveTo(sx - 4, ay - 19); g.lineTo(sx + sw - 14, ay - 19); g.lineTo(sx + sw - 14, ay - 7); g.lineTo(sx + sw - 4, ay); g.lineTo(sx + sw - 14, ay + 7); g.lineTo(sx + sw - 14, ay + 19); g.lineTo(sx - 4, ay + 19); g.closePath(); g.fill(); g.stroke();
   text(g, String(Math.round(Math.max(st.kt, 30))), sx + sw - 20, ay + 1, 24, B.white, 'right', FONT, 700);
-  if (st.mach >= 0.4) text(g, '.' + pad(st.mach * 1000, 3), sx + sw / 2, ay + 168, 20, B.white);
+  if (st.mach >= 0.4) text(g, st.mach >= 1 ? st.mach.toFixed(2) : '.' + pad(st.mach * 1000, 3), sx + sw / 2, ay + 168, 20, B.white);
   else text(g, 'GS ' + Math.round(st.gs), sx + sw / 2, ay + 168, 17, B.white);
 
   // ---- altitude tape
@@ -197,7 +199,7 @@ function drawPFD(g, st) {
   text(g, st.onGround ? 'TO/GA' : 'MCP SPD', ax - aw * 0.66, 60, 15, B.green); text(g, st.onGround ? 'TO/GA' : 'HDG SEL', ax, 60, 15, B.green); text(g, st.onGround ? 'TO/GA' : 'ALT HOLD', ax + aw * 0.66, 60, 15, B.green);
   text(g, 'FD', ax, 104, 17, B.green, 'center', FONT, 700);
 }
-const sigPFD = (st) => [Math.round(st.kt * 2), Math.round(st.alt / 4), Math.round(st.vs / 40), Math.round(st.hdg * 4), Math.round(st.pitch * 6), Math.round(st.roll * 3), Math.round(st.mach * 500), st.agl < 2500 ? Math.round(st.agl / 10) : -1, st.onGround].join();
+const sigPFD = (st) => [Math.round(st.kt * 2), Math.round(st.alt / 4), Math.round(st.vs / 40), Math.round(st.hdg * 4), Math.round(st.pitch * 6), Math.round(st.roll * 3), Math.round(st.mach * 500), st.agl < 100 ? Math.round(st.agl / 2) : st.agl < 2500 ? Math.round(st.agl / 10) : -1, st.onGround].join();
 
 /** Navigation display, the expanded map: a track-up arc of the compass with the airplane at the foot of it. 512 x 512. */
 function drawND(g, st) {
@@ -318,7 +320,7 @@ function drawFCR(g, st) {
   line(g, 246, 150, 246, 176, 2, F.white); line(g, 266, 150, 266, 176, 2, F.white);
   text(g, pad(Math.round(st.kt), 3), 100, 462, 19, F.white, 'left', MONO, 700); text(g, pad(Math.round(st.alt / 100), 3), W - 100, 462, 19, F.white, 'right', MONO, 700);
 }
-const sigFCR = (st) => [Math.round(st.roll * 2), Math.round(st.pitch * 3), Math.round(st.t * 12), Math.round(st.kt), Math.round(st.alt / 100)].join();
+const sigFCR = (st) => [Math.round(st.roll * 2), Math.round(st.pitch * 3), Math.round(st.t * 5), Math.round(st.kt), Math.round(st.alt / 100)].join();
 
 /** Right display, the horizontal situation: range rings about the airplane, north and the cardinal points turning with the heading, the steerpoint. */
 function drawHSD(g, st) {
@@ -372,31 +374,42 @@ function drawDED(g, st) {
 const sigDED = (st) => String(Math.floor(st.t));
 
 // The head-up display's light. A vertex is a direction from the eye (in the mesh's own frame), not a place.
-const HUD_VERT = /* glsl */`
-uniform float uDist;
-varying vec2 vUv; varying vec3 vDir;
-void main() {
-  vUv = uv;
-  vDir = mat3(modelMatrix) * position;
-  gl_Position = projectionMatrix * viewMatrix * vec4(cameraPosition + normalize(vDir) * uDist, 1.0);
-}`;
-const HUD_FRAG = /* glsl */`
-uniform sampler2D map;
-uniform vec3 uColor, uO, uU, uV, uN;     // the combiner pane: its middle, its two half-widths (as 1 / length), its normal
-uniform float uGain;
-varying vec2 vUv; varying vec3 vDir;
-void main() {
-  vec3 d = normalize(vDir);
-  float dn = dot(d, uN);
-  float t = dot(uO - cameraPosition, uN) / (abs(dn) < 1e-4 ? 1e-4 : dn);
-  if (t <= 0.0) discard;
-  vec3 q = cameraPosition + d * t - uO;
-  vec2 p = abs(vec2(dot(q, uU), dot(q, uV)));
-  float a = texture2D(map, vUv).r * (1.0 - smoothstep(0.93, 1.0, p.x)) * (1.0 - smoothstep(0.93, 1.0, p.y));
-  if (a < 0.02) discard;
-  // Light added to the world behind, which a stroke also holds back a little: over a sunlit cloud it still reads green.
-  gl_FragColor = vec4(uColor * (a * uGain), a * 0.82);
-}`;
+function createHudMaterial(uni, map) {
+  const tMap = uTex(map);
+  const vUv = TSL.varying(TSL.uv(), 'vHudUv');
+  const dirV = TSL.mat3(TSL.modelWorldMatrix).mul(TSL.positionLocal);
+  const vDir = TSL.varying(dirV, 'vHudDir');
+  const vert = TSL.cameraProjectionMatrix.mul(TSL.cameraViewMatrix).mul(
+    TSL.vec4(TSL.cameraPosition.add(TSL.normalize(dirV).mul(uni.uDist)), 1.0)
+  );
+  const frag = TSL.Fn(() => {
+    const d = TSL.normalize(vDir);
+    const dn = TSL.dot(d, uni.uN);
+    const denom = TSL.select(TSL.abs(dn).lessThan(1e-4), TSL.float(1e-4), dn);
+    const t = TSL.dot(uni.uO.sub(TSL.cameraPosition), uni.uN).div(denom);
+    TSL.If(t.lessThanEqual(0.0), () => { TSL.Discard(); });
+    const q = TSL.cameraPosition.add(d.mul(t)).sub(uni.uO);
+    const p = TSL.abs(TSL.vec2(TSL.dot(q, uni.uU), TSL.dot(q, uni.uV)));
+    const a = tMap.sample(vUv).r
+      .mul(TSL.float(1.0).sub(TSL.smoothstep(0.93, 1.0, p.x)))
+      .mul(TSL.float(1.0).sub(TSL.smoothstep(0.93, 1.0, p.y)));
+    TSL.If(a.lessThan(0.02), () => { TSL.Discard(); });
+    // Light added to the world behind, which a stroke also holds back a little: over a sunlit cloud it still reads green.
+    return TSL.vec4(uni.uColor.mul(a.mul(uni.uGain)), a.mul(0.82));
+  })();
+  const m = tslMaterial({
+    vertexNode: vert,
+    fragmentNode: frag,
+    blending: THREE.CustomBlending,
+    blendSrc: THREE.OneFactor,
+    blendDst: THREE.OneMinusSrcAlphaFactor,
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+  m.uniforms = { ...uni, map: tMap };
+  return m;
+}
 
 /** The numbers of the head-up display: 20 degrees square, 512 pixels; white on black (the shader gives it its green). */
 function drawHUD(g, st) {
@@ -457,7 +470,7 @@ function ladderTexture() {
     }
   }
   g.setLineDash([]);
-  const t = new THREE.CanvasTexture(c); t.generateMipmaps = false; t.minFilter = THREE.LinearFilter; t.anisotropy = 4; t.flipY = false; t.format = THREE.RedFormat;
+  const t = new THREE.CanvasTexture(c); t.generateMipmaps = false; t.minFilter = THREE.LinearFilter; t.anisotropy = 4; t.flipY = false;
   return t;
 }
 /** The flight path marker: a circle with wings and a fin. */
@@ -466,14 +479,14 @@ function markerTexture() {
   const g = c.getContext('2d'); g.fillStyle = '#000'; g.fillRect(0, 0, 64, 64);
   g.strokeStyle = '#fff'; g.lineWidth = 3; g.beginPath(); g.arc(32, 32, 9, 0, 7); g.stroke();
   line(g, 4, 32, 23, 32, 3, '#fff'); line(g, 41, 32, 60, 32, 3, '#fff'); line(g, 32, 23, 32, 11, 3, '#fff');
-  const t = new THREE.CanvasTexture(c); t.minFilter = THREE.LinearFilter; t.generateMipmaps = false; t.flipY = false; t.format = THREE.RedFormat;
+  const t = new THREE.CanvasTexture(c); t.minFilter = THREE.LinearFilter; t.generateMipmaps = false; t.flipY = false;
   return t;
 }
 
 const qA = new THREE.Quaternion(), qB = new THREE.Quaternion(), vA = new THREE.Vector3(), eA = new THREE.Euler(0, 0, 0, 'YXZ');
 
 function screensF16(P, variant, parts) {
-  const fcr = screen(512, 512, 1 / 12, sigFCR, drawFCR), hsd = screen(512, 512, 1 / 8, sigHSD, drawHSD), ded = screen(320, 128, 0.5, sigDED, drawDED);
+  const fcr = screen(512, 512, 1 / 5, sigFCR, drawFCR), hsd = screen(512, 512, 1 / 8, sigHSD, drawHSD), ded = screen(320, 128, 0.5, sigDED, drawDED);
   const ehsi = screen(256, 256, 1 / 10, sigEHSI, drawEHSI);
   const list = [fcr, hsd, ded, ehsi];
   let glass = null;
@@ -488,8 +501,11 @@ function screensF16(P, variant, parts) {
     const box = new THREE.Box3().setFromObject(glass), mid = box.getCenter(new THREE.Vector3()), half = box.getSize(new THREE.Vector3()).multiplyScalar(0.5);
     const up = new THREE.Vector3(0, half.y, half.z), upLen = up.length(); up.normalize();        // (it leans back: its top is nearer the pilot)
     const pane = { o: mid.add(P.group.position), u: new THREE.Vector3(1 / half.x, 0, 0), v: up.clone().multiplyScalar(1 / upLen), n: new THREE.Vector3(0, up.z, -up.y) };
-    const uni = { uDist: { value: 2.5 }, uColor: { value: new THREE.Color(0.2, 1.0, 0.32) }, uGain: { value: 1 }, uO: { value: new THREE.Vector3() }, uU: { value: new THREE.Vector3() }, uV: { value: new THREE.Vector3() }, uN: { value: new THREE.Vector3() } };
-    const mat = (map) => new THREE.ShaderMaterial({ vertexShader: HUD_VERT, fragmentShader: HUD_FRAG, uniforms: { ...uni, map: { value: map } }, blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor, transparent: true, depthWrite: false, side: THREE.DoubleSide });
+    const uni = {
+      uDist: uVal(2.5), uColor: uVal(new THREE.Color(0.2, 1.0, 0.32)), uGain: uVal(1),
+      uO: uVal(new THREE.Vector3()), uU: uVal(new THREE.Vector3()), uV: uVal(new THREE.Vector3()), uN: uVal(new THREE.Vector3()),
+    };
+    const mat = (map) => createHudMaterial(uni, map);
     // (the pane itself: all but clear, with a breath of its coating's color)
     glass.traverse((m) => { if (m.isMesh) { m.material = new THREE.MeshBasicMaterial({ color: 0x9fc4b0, transparent: true, opacity: 0.07, depthWrite: false, side: THREE.DoubleSide }); m.renderOrder = 4; } });
     const mesh = (geo, map) => { const m = new THREE.Mesh(geo, mat(map)); m.frustumCulled = false; m.renderOrder = 7; P.group.add(m); return m; };
@@ -498,7 +514,7 @@ function screensF16(P, variant, parts) {
     for (let i = 0; i <= N; i++) { const e = (-90 + (180 * i) / N) * D2R; for (const s of [-1, 1]) { pos.push(Math.sin(s * wd) * Math.cos(e), Math.sin(e), -Math.cos(s * wd) * Math.cos(e)); uv.push(s < 0 ? 0 : 1, 1 - i / N); } if (i < N) idx.push(i * 2, i * 2 + 1, i * 2 + 3, i * 2, i * 2 + 3, i * 2 + 2); }
     const lg = new THREE.BufferGeometry(); lg.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); lg.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2)); lg.setIndex(idx);
     const quad = (hw, hh, cy) => { const q = new THREE.BufferGeometry(), t = Math.tan; q.setAttribute('position', new THREE.Float32BufferAttribute([-t(hw), t(cy - hh), -1, t(hw), t(cy - hh), -1, t(hw), t(cy + hh), -1, -t(hw), t(cy + hh), -1], 3)); q.setAttribute('uv', new THREE.Float32BufferAttribute([0, 1, 1, 1, 1, 0, 0, 0], 2)); q.setIndex([0, 1, 2, 0, 2, 3]); return q; };
-    const num = screen(512, 512, 1 / 15, sigHUD, drawHUD); num.tex.colorSpace = THREE.NoColorSpace; num.tex.format = THREE.RedFormat; list.push(num);      // (white on black: one channel is all of it)
+    const num = screen(512, 512, 1 / 15, sigHUD, drawHUD, true); num.tex.colorSpace = THREE.NoColorSpace; list.push(num);      // (white on black: shader reads .r)
     hud = { pane, uni, ladder: mesh(lg, ladderTexture()), fpm: mesh(quad(1.25 * D2R, 1.25 * D2R, 0), markerTexture()), num: mesh(quad(10 * D2R, 10 * D2R, -2 * D2R), num.tex) };
   }
   const keep = keeper(list), st = {};

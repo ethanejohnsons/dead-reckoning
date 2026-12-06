@@ -153,24 +153,15 @@ export class Voyage {
       for (const p of this.model.points.nacelles) for (const dz of [-100, -40, 20, 80]) { const sp = new THREE.Sprite(mat); sp.position.set(p.x, p.y, p.z + dz); sp.scale.set(170, 110, 1); sp.visible = false; this.model.root.add(sp); }
       this.glow = { map, mat };
     }
-    m.vehicle = { id, root: this.root, height: SIZE, radius: 232, stages: [], setStage() {}, update() {}, dispose: () => { this.model.dispose?.(); this.streaks.dispose(); this.bridge?.dispose?.(); this.glow?.map.dispose(); this.glow?.mat.dispose(); } };
+    m.vehicle = { id, root: this.root, height: SIZE, radius: 232, stages: [], setStage() {}, update() {}, dispose: () => { this.model.dispose?.(); this.streaks.dispose(); this.bridge?.dispose?.(); } };
     g.scene.add(this.root);
     this.rocketWas = m.rk; m.rk = this.craft;
     m.groundOK = true; m.mix = 0; m.view = 'chase'; this.view = 'chase';
     m.cam.yaw = 0.55; m.cam.pitch = 0.2; m.cam.dist = 1; m.cam.headYaw = 0; m.cam.headPitch = 0;
     m.shadows();
     this.model.root.traverse((o) => { if (o.userData.noShadow) o.castShadow = false; });      // (the model says which of its parts throw shadows: its windows and lettering do not)
-    // The bridge: a room of its own inside the ship, under the dome on top of the saucer, shown only in the view from it
-    // (when the outside of the ship is hidden, as with the rockets' cabins). It is lit by its own lights and throws no shadows.
-    this.bridge = null;
-    if (bridgeMod) {
-      try {
-        const b = this.bridge = bridgeMod.buildBridge(), top = this.model.points?.bridge || new THREE.Vector3(0, 33.8, -115.25);
-        b.root.position.set(top.x, top.y - (b.height || 4) - 0.3, top.z);
-        b.root.traverse((o) => { o.castShadow = false; o.receiveShadow = false; });
-        b.root.visible = false; this.root.add(b.root);
-      } catch (e) { console.warn('The bridge could not be built:', e); this.bridge = null; }
-    }
+    // The bridge is built lazily on first entry into bridge view (keeps Enterprise startup fast).
+    this.bridge = null; this.bridgeBuilt = false;
     g.clouds.fx.subject = this.root; g.clouds.fx.glass = null; g.clouds.fx.exhaust = null; g.clouds.subjBox = null;
     g.input.look.yaw = 0; g.input.look.pitch = 0; g.input.zoom = g.input.zoomTarget = 1;
     m.sats.reset(m.clock, site);
@@ -227,8 +218,25 @@ export class Voyage {
 
   /** Point the bow along f with the ship's top toward u (drawing axes). */
   face(f, u) {
-    v2.copy(f).normalize(); v3.crossVectors(v2, u).normalize(); v4.crossVectors(v3, v2);
+    v2.copy(f).normalize();
+    v3.crossVectors(v2, u);
+    if (v3.lengthSq() < 1e-8) v3.crossVectors(v2, Math.abs(v2.y) < 0.9 ? UP : RIGHT);
+    v3.normalize();
+    v4.crossVectors(v3, v2);
     this.q.setFromRotationMatrix(m1.makeBasis(v3, v4, v2.negate()));
+  }
+
+  /** Lazily construct the bridge interior on first switch to bridge view. */
+  ensureBridge() {
+    if (this.bridgeBuilt || !bridgeMod || !this.root) return this.bridge;
+    this.bridgeBuilt = true;
+    try {
+      const b = this.bridge = bridgeMod.buildBridge(), top = this.model.points?.bridge || new THREE.Vector3(0, 33.8, -115.25);
+      b.root.position.set(top.x, top.y - (b.height || 4) - 0.3, top.z);
+      b.root.traverse((o) => { o.castShadow = false; o.receiveShadow = false; });
+      b.root.visible = false; this.root.add(b.root);
+    } catch (e) { console.warn('The bridge could not be built:', e); this.bridge = null; }
+    return this.bridge;
   }
 
   stop() {
@@ -330,6 +338,7 @@ export class Voyage {
   toggleView() {
     const order = ['chase', 'bridge', 'flyby'];
     this.view = order[(order.indexOf(this.view) + 1) % order.length];
+    if (this.view === 'bridge') this.ensureBridge();
     this.m.cam.headYaw = 0; this.m.cam.headPitch = 0; this.g.input.zoom = this.g.input.zoomTarget = 1; this.fly = null;
     if (this.view === 'flyby') this.g.toast('A camera in the ship\'s path, watching it go by.', 3);
   }
@@ -587,9 +596,9 @@ export class Voyage {
       if (follow < 1) q1.slerp(q2.identity(), 1 - follow);
       q.premultiply(q1).normalize();
     }
-    // Out in the open, left alone or not, the ship is falling round the sun.
-    if (ref.id === 'sun' && !this.orbit) {
-      const k = (-ref.mu / (d0 * d0 * d0)) * dt, v = this.drift;
+    // Out in the open, left alone or not, the ship is falling round the sun (suppressed during warp jumps).
+    if (ref.id === 'sun' && !this.orbit && !this.atWarp && d1 > 1e6) {
+      const k = (-ref.mu / (d1 * d1 * d1)) * dt, v = this.drift;
       for (let i = 0; i < 3; i++) { v[i] += rel[i] * k; rel[i] += v[i] * dt; }
     }
     // ---- which world it belongs to now
@@ -655,6 +664,7 @@ export class Voyage {
       ac.gLoad = 1; ac.throttle = this.thr; ac.thrustLevel = this.thr; ac.crashed = null; ac.stall = 0; ac.surface = 'paved';
     }
     m.baseW.copy(m.posW);
+    if (this.view === 'bridge' && !this.bridgeBuilt) this.ensureBridge();
 
     // ---- cameras: everything is worked out in the drawing axes of the view from space, about the ship
     const cc = m.cam, look = input.look;
@@ -829,7 +839,7 @@ export class Voyage {
         const x = v1.x / (-v1.z * tX), y = v1.y / (-v1.z * tY);
         if (Math.abs(x) < 0.97 && Math.abs(y) < 0.94) {
           show = true;
-          const w = el.parentElement.clientWidth, h = el.parentElement.clientHeight, size = Math.max(22, (b.R / dist / tY) * h + 14);
+          const w = innerWidth, h = innerHeight, size = Math.max(22, (b.R / dist / tY) * h + 14);
           el.style.transform = `translate(${((x * 0.5 + 0.5) * w).toFixed(1)}px, ${((0.5 - y * 0.5) * h).toFixed(1)}px)`;
           el.style.setProperty('--s', `${size.toFixed(0)}px`);
           const t = $('spMarkT'); if (t && t.textContent !== b.name.replace(/^the /, '')) t.textContent = b.name.replace(/^the /, '');

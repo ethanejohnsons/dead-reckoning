@@ -43,12 +43,16 @@ function setRms(d, db) {
 /**
  * A slow, smooth, loopable control signal in -1..1: a handful of sines whose periods divide the buffer exactly.
  * Played into a gain's AudioParam it makes the wind swell and sag without any stepping.
+ * Synthesized at a low control rate (3000 Hz, Web Audio's minimum buffer rate) since its highest harmonic is ~1.4 Hz.
  */
 export function gustBuffer(ctx, seconds = 29, seed = 7) {
-  const sr = ctx.sampleRate, n = Math.round(seconds * sr), buf = ctx.createBuffer(1, n, sr), d = buf.getChannelData(0), r = rng(seed);
-  const parts = [];
-  for (const cycles of [2, 3, 5, 7, 11, 17, 26, 41]) parts.push({ w: TAU * cycles / n, a: 1 / Math.pow(cycles, 0.55), p: r() * TAU });
-  for (let i = 0; i < n; i++) { let v = 0; for (const p of parts) v += p.a * Math.sin(p.w * i + p.p); d[i] = v; }
+  const sr = 3000, n = Math.round(seconds * sr), buf = ctx.createBuffer(1, n, sr), d = buf.getChannelData(0), r = rng(seed);
+  for (const cycles of [2, 3, 5, 7, 11, 17, 26, 41]) {
+    const w = TAU * cycles / n, a = 1 / Math.pow(cycles, 0.55), p = r() * TAU;
+    const cs = Math.cos(w), sn = Math.sin(w);
+    let x = Math.cos(p), y = Math.sin(p);
+    for (let i = 0; i < n; i++) { d[i] += a * y; const nx = x * cs - y * sn; y = x * sn + y * cs; x = nx; }
+  }
   normalize(d, 1);
   return buf;
 }
@@ -61,13 +65,13 @@ export function buffetBuffer(ctx, seconds = 5, seed = 11) {
   const sr = ctx.sampleRate, n = Math.round(seconds * sr), buf = ctx.createBuffer(1, n, sr), d = buf.getChannelData(0), r = rng(seed);
   for (let i = 0; i < n; i++) d[i] = r() * 2 - 1;
   lowpassPeriodic(d, sr, 70); lowpassPeriodic(d, sr, 110); highpassPeriodic(d, sr, 14);
-  const beats = [37, 46, 59, 68].map((c) => ({ w: TAU * c / n, p: r() * TAU }));     // 7.4, 9.2, 11.8, 13.6 Hz over five seconds
-  for (let i = 0; i < n; i++) {
-    let e = 0;
-    for (const b of beats) e += Math.sin(b.w * i + b.p);
-    e = Math.max(0, e / 2.2);
-    d[i] *= 0.25 + e * e;
+  const env = new Float32Array(n);
+  for (const c of [37, 46, 59, 68]) {
+    const w = TAU * c / n, p = r() * TAU, cs = Math.cos(w), sn = Math.sin(w);
+    let x = Math.cos(p), y = Math.sin(p);
+    for (let i = 0; i < n; i++) { env[i] += y; const nx = x * cs - y * sn; y = x * sn + y * cs; x = nx; }
   }
+  for (let i = 0; i < n; i++) { const e = Math.max(0, env[i] / 2.2); d[i] *= 0.25 + e * e; }
   normalize(d, 0.9);
   return buf;
 }
@@ -109,19 +113,23 @@ export function noiseBuffer(ctx, seconds, color = 'white', seed = 3, channels = 
 export function standInEngine(ctx, rpm = 2000, seed = 5) {
   const sr = ctx.sampleRate, cycleHz = rpm / 120, cycles = 64, n = Math.round(cycles / cycleHz * sr);
   const buf = ctx.createBuffer(1, n, sr), d = buf.getChannelData(0), r = rng(seed);
-  const parts = [];
+  // One exact cycle of the harmonic sum tiles across all 64 cycles (periodic), saving 64x work.
+  const cycLen = Math.max(1, Math.round(sr / cycleHz)), cyc = new Float32Array(cycLen);
   for (let k = 1; k <= 64; k++) {
-    const f = k * cycleHz, firing = k % 4 === 0;
-    parts.push({ w: TAU * k * cycles / n, a: (firing ? 1 : 0.22) / (1 + Math.pow(f / 170, 1.6)), p: r() * TAU });
+    const f = k * cycleHz, firing = k % 4 === 0, w = TAU * k / cycLen;
+    const a = (firing ? 1 : 0.22) / (1 + Math.pow(f / 170, 1.6)), p = r() * TAU;
+    const cs = Math.cos(w), sn = Math.sin(w);
+    let x = Math.cos(p), y = Math.sin(p);
+    for (let i = 0; i < cycLen; i++) { cyc[i] += a * y; const nx = x * cs - y * sn; y = x * sn + y * cs; x = nx; }
   }
   const noise = new Float32Array(n);
   for (let i = 0; i < n; i++) noise[i] = r() * 2 - 1;
   lowpassPeriodic(noise, sr, 900);
-  const wf = TAU * 4 * cycles / n;
+  const wf = TAU * 4 * cycles / n, cs = Math.cos(wf), sn = Math.sin(wf);
+  let x = 1, y = 0;
   for (let i = 0; i < n; i++) {
-    let v = 0;
-    for (const p of parts) v += p.a * Math.sin(p.w * i + p.p);
-    d[i] = v + noise[i] * 1.2 * (0.55 + 0.45 * Math.sin(wf * i));
+    d[i] = cyc[i % cycLen] + noise[i] * 1.2 * (0.55 + 0.45 * y);
+    const nx = x * cs - y * sn; y = x * sn + y * cs; x = nx;
   }
   setRms(d, -22);
   return { buffer: buf, rpm, loop: [0, n / sr] };

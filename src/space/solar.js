@@ -31,7 +31,9 @@
 // show. frame() also works out the light for things with shape (the craft): which way the sun is from the
 // camera, whether a world's shadow covers it, and the nearest world's glow.
 
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import * as TSL from 'three/tsl';
+import { uVal, uTex, tslMaterial, screenToNdc, makePointQuadGeo, billboardClip } from '../render/tsl.js';
 import { fsMaterial, FullscreenQuad } from '../render/fullscreen.js';
 import { STAR_LUX } from '../world/stars.js';
 import { OBLIQUITY } from '../world/celestial.js';
@@ -106,116 +108,157 @@ function helio(el, T, out) {
 }
 
 /** The sun as the eye sees it: d a unit ray, sv the direction to the sun and, in w, how many times smaller it looks than from the Earth. */
-export const SUN_GLSL = /* glsl */`
-float sunGlow(vec3 d, vec4 sv) {
-  float sa = atan(length(cross(d, sv.xyz)), dot(d, sv.xyz)) * sv.w;
-  float sd = cos(min(sa, 3.14159265));
-  return smoothstep(0.99996, 0.999985, sd) * 60.0 + pow(max(sd, 0.0), 2500.0) * 3.0 + pow(max(sd, 0.0), 180.0) * 0.1;
-}`;
+export const sunGlowTSL = TSL.Fn(([d, sv]) => {
+  const sa = TSL.atan(TSL.length(TSL.cross(d, sv.xyz)), TSL.dot(d, sv.xyz)).mul(sv.w);
+  const sd = TSL.cos(TSL.min(sa, 3.14159265));
+  return TSL.smoothstep(0.99996, 0.999985, sd).mul(60.0)
+    .add(TSL.max(sd, 0.0).pow(2500.0).mul(3.0))
+    .add(TSL.max(sd, 0.0).pow(180.0).mul(0.1));
+});
 
-const SUN_FRAG = /* glsl */`
-precision highp float;
-in vec2 vUv; out vec4 outColor;
-uniform mat4 uProjInv; uniform mat3 uCamRot;
-uniform vec4 uSunV; uniform vec3 uSunCol; uniform float uSunDisk;
-${SUN_GLSL}
-void main() {
-  vec4 vd = uProjInv * vec4(vUv * 2.0 - 1.0, -1.0, 1.0);
-  vec3 d = normalize(uCamRot * (vd.xyz / vd.w));
-  outColor = vec4(uSunCol * sunGlow(d, uSunV) * uSunDisk, 0.0);
-}`;
+function createSunMaterial(u) {
+  const frag = TSL.Fn(() => {
+    const vd = u.uProjInv.mul(TSL.vec4(screenToNdc(TSL.screenUV), -1.0, 1.0));
+    const d = TSL.normalize(u.uCamRot.mul(vd.xyz.div(vd.w)));
+    return TSL.vec4(u.uSunCol.mul(sunGlowTSL(d, u.uSunV)).mul(u.uSunDisk), 0.0);
+  })();
+  return fsMaterial(frag, { uProjInv: u.uProjInv, uCamRot: u.uCamRot, uSunV: u.uSunV, uSunCol: u.uSunCol, uSunDisk: u.uSunDisk }, ADD);
+}
 
-const DISK_FRAG = /* glsl */`
-precision highp float;
-in vec2 vUv; out vec4 outColor;
-uniform mat4 uProjInv; uniform mat3 uCamRot, uRot;
-uniform vec3 uC, uPole, uSunL, uLight, uColor;        // the center from the camera (in radii); the pole; the way to the sun; the sun's light there; the color without a map
-uniform vec4 uAir, uRing, uLook;                      // uRing: inner and outer radius (radii), 1 if there are rings, their gain. uLook: 1 for cloud tops (0: bare rock), 1 once the map is there, its width in texels, its gain
-uniform float uSquash, uPix;
-uniform sampler2D tMap, tRing;
+function createDiskMaterial(uni) {
+  const { uProjInv, uCamRot, uPix, uRot, uC, uPole, uSunL, uLight, uColor, uAir, uRing, uLook, uSquash, tMap, tRing } = uni;
+  const squash = (v) => v.add(uPole.mul(TSL.dot(v, uPole)).mul(uSquash.sub(1.0)));
 
-vec3 squash(vec3 v) { return v + (uSquash - 1.0) * dot(v, uPole) * uPole; }
+  const frag = TSL.Fn(() => {
+    const vd = uProjInv.mul(TSL.vec4(screenToNdc(TSL.screenUV), -1.0, 1.0));
+    const d = TSL.normalize(uCamRot.mul(vd.xyz.div(vd.w)));
+    const col = TSL.vec3(0.0).toVar();
+    const cov = TSL.float(0.0).toVar();
+    const tGlobe = TSL.float(1.0e30).toVar();
 
-void main() {
-  vec4 vd = uProjInv * vec4(vUv * 2.0 - 1.0, -1.0, 1.0);
-  vec3 d = normalize(uCamRot * (vd.xyz / vd.w));
-  vec3 col = vec3(0.0); float cov = 0.0, tGlobe = 1.0e30;
+    // The globe, in a space stretched along its pole until it is a sphere of radius one.
+    const ds0 = squash(d);
+    const dl = TSL.length(ds0);
+    const ds = ds0.div(dl);
+    const cs = squash(uC);
+    const p = TSL.cross(TSL.cross(ds, cs), ds);
+    const pp = TSL.dot(p, p), bDot = TSL.dot(ds, cs);
+    const edge = TSL.clamp(TSL.float(1.0).sub(TSL.sqrt(pp)).div(TSL.max(bDot.mul(uPix), 1.0e-7)).add(0.5), 0.0, 1.0);
+    TSL.If(bDot.greaterThan(0.0).and(edge.greaterThan(0.0)), () => {
+      const s = TSL.sqrt(TSL.max(TSL.float(1.0).sub(pp), 0.0));
+      const ns = TSL.normalize(p.negate().sub(ds.mul(s)));
+      const n = TSL.normalize(squash(ns));
+      tGlobe.assign(bDot.sub(s).div(dl));
+      const mu0 = TSL.dot(n, uSunL), mu = TSL.max(TSL.dot(n, d.negate()), 0.0);
+      const g = uRot.mul(ns);
+      const uv = TSL.vec2(
+        TSL.atan(g.y, g.x).mul(0.15915494).add(0.5),
+        TSL.float(0.5).add(TSL.asin(TSL.clamp(g.z, -1.0, 1.0)).mul(0.31830989))
+      );
+      const alb = uColor.toVar();
+      TSL.If(uLook.y.greaterThan(0.5), () => {
+        const lod = TSL.log2(TSL.max(bDot.sub(s).mul(uPix).mul(uLook.z).mul(0.15915494), 1.0));
+        alb.assign(tMap.sample(uv).level(lod).rgb.mul(uLook.w));
+      });
+      const litGas = TSL.smoothstep(-0.06, 0.2, mu0)
+        .mul(TSL.max(mu0, 0.0).mul(0.92).add(0.08).pow(0.9))
+        .mul(TSL.float(0.62).add(mu.add(1.0e-4).pow(0.4).mul(0.38)));
+      const litRock = TSL.min(
+        TSL.smoothstep(-0.01, 0.05, mu0).mul(2.0).mul(TSL.max(mu0, 0.0)).div(TSL.max(mu0, 0.0).add(mu).add(0.03)),
+        1.6
+      );
+      const lit = TSL.select(uLook.x.greaterThan(0.5), litGas, litRock);
+      const globe = alb.mul(uLight).mul(lit).toVar();
+      // The air seen edge on: a rim of scattered light round the day side.
+      const om = TSL.max(TSL.float(1.0).sub(mu), 0.0);
+      globe.addAssign(uAir.rgb.mul(uLight).mul(uAir.a.mul(om).mul(om).mul(om).mul(TSL.smoothstep(-0.25, 0.35, mu0))));
+      TSL.If(uRing.z.greaterThan(0.5), () => {
+        // The rings' shadow: follow the way to the sun from this point to the plane of the rings.
+        const x = ns.add(uPole.mul(TSL.dot(ns, uPole)).mul(TSL.float(1.0).div(uSquash).sub(1.0)));
+        const h = TSL.dot(x, uPole), lp = TSL.dot(uSunL, uPole);
+        TSL.If(h.mul(lp).lessThan(0.0), () => {
+          const rho = TSL.length(x.sub(uSunL.mul(h.div(lp))));
+          TSL.If(rho.greaterThan(uRing.x).and(rho.lessThan(uRing.y)), () => {
+            const rU = rho.sub(uRing.x).div(uRing.y.sub(uRing.x));
+            globe.mulAssign(TSL.float(1.0).sub(tRing.sample(TSL.vec2(rU, 0.5)).level(3.0).a.mul(0.8)));
+          });
+        });
+      });
+      col.assign(globe.mul(edge));
+      cov.assign(edge);
+    });
 
-  // The globe, in a space stretched along its pole until it is a sphere of radius one. p is the center as seen from the
-  // point of the ray nearest it: everything is worked out from there, where the numbers are small.
-  vec3 ds = squash(d); float dl = length(ds); ds /= dl;
-  vec3 cs = squash(uC);
-  vec3 p = cross(cross(ds, cs), ds);
-  float pp = dot(p, p), b = dot(ds, cs);
-  float edge = clamp((1.0 - sqrt(pp)) / max(b * uPix, 1.0e-7) + 0.5, 0.0, 1.0);
-  if (b > 0.0 && edge > 0.0) {
-    float s = sqrt(max(1.0 - pp, 0.0));
-    vec3 ns = normalize(-p - s * ds);
-    vec3 n = normalize(squash(ns));
-    tGlobe = (b - s) / dl;
-    float mu0 = dot(n, uSunL), mu = max(dot(n, -d), 0.0);
-    vec3 g = uRot * ns;
-    vec2 uv = vec2(atan(g.y, g.x) * 0.15915494 + 0.5, 0.5 + asin(clamp(g.z, -1.0, 1.0)) * 0.31830989);
-    vec3 alb = uColor;
-    if (uLook.y > 0.5) alb = textureLod(tMap, uv, log2(max((b - s) * uPix * uLook.z * 0.15915494, 1.0))).rgb * uLook.w;
-    float lit;
-    if (uLook.x > 0.5) lit = smoothstep(-0.06, 0.2, mu0) * pow(max(mu0, 0.0) * 0.92 + 0.08, 0.9) * (0.62 + 0.38 * pow(mu + 1.0e-4, 0.4));      // cloud tops: darker toward the limb
-    else lit = min(smoothstep(-0.01, 0.05, mu0) * 2.0 * max(mu0, 0.0) / (max(mu0, 0.0) + mu + 0.03), 1.6);                                 // bare rock and dust, as the Moon: bright to the edge
-    vec3 globe = alb * uLight * lit;
-    // The air seen edge on: a rim of scattered light round the day side.
-    float om = max(1.0 - mu, 0.0);
-    globe += uAir.rgb * uLight * (uAir.a * om * om * om * smoothstep(-0.25, 0.35, mu0));
-    if (uRing.z > 0.5) {
-      // The rings' shadow: follow the way to the sun from this point to the plane of the rings.
-      vec3 x = ns + (1.0 / uSquash - 1.0) * dot(ns, uPole) * uPole;
-      float h = dot(x, uPole), lp = dot(uSunL, uPole);
-      if (h * lp < 0.0) {
-        float rho = length(x - (h / lp) * uSunL);
-        if (rho > uRing.x && rho < uRing.y) globe *= 1.0 - 0.8 * textureLod(tRing, vec2((rho - uRing.x) / (uRing.y - uRing.x), 0.5), 3.0).a;
-      }
-    }
-    col = globe * edge; cov = edge;
-  }
+    TSL.If(uRing.z.greaterThan(0.5), () => {
+      const dz = TSL.dot(d, uPole);
+      TSL.If(TSL.abs(dz).greaterThan(1.0e-6), () => {
+        const p0 = TSL.cross(TSL.cross(d, uC), d);
+        const tau = TSL.dot(p0, uPole).div(dz);
+        const tR = tau.add(TSL.dot(d, uC));
+        const h = d.mul(tau).sub(p0);
+        const rho = TSL.length(h);
+        TSL.If(tR.greaterThan(0.0).and(rho.greaterThan(uRing.x)).and(rho.lessThan(uRing.y)), () => {
+          const fw = tR.mul(uPix).div(TSL.max(TSL.abs(dz), 0.04));
+          const rSpan = uRing.y.sub(uRing.x);
+          const rg = tRing.sample(TSL.vec2(rho.sub(uRing.x).div(rSpan), 0.5)).level(TSL.log2(TSL.max(fw.div(rSpan).mul(4096.0), 1.0)));
+          const a = rg.a.mul(TSL.smoothstep(0.0, 0.02, TSL.abs(dz).add(0.004)));
+          // In the globe's shadow?
+          const ls = TSL.normalize(squash(uSunL));
+          const bs = TSL.dot(h, ls);
+          const sh = TSL.select(
+            bs.lessThan(0.0),
+            TSL.smoothstep(0.985, 1.015, TSL.sqrt(TSL.max(TSL.dot(h, h).sub(bs.mul(bs)), 0.0))),
+            TSL.float(1.0)
+          );
+          const lp = TSL.dot(uSunL, uPole);
+          const sunny = TSL.dot(uC, uPole).negate().mul(lp);
+          const litSide = TSL.select(
+            sunny.greaterThan(0.0),
+            TSL.float(0.62).add(TSL.abs(lp).mul(0.38)).mul(TSL.float(0.8).add(TSL.max(TSL.dot(d.negate(), uSunL), 0.0).mul(0.4))),
+            a.mul(1.6).mul(TSL.float(1.0).sub(a)).mul(TSL.float(0.4).add(TSL.abs(lp).mul(0.6)))
+          );
+          const lit = rg.rgb.mul(uLight).mul(uRing.w.mul(sh)).mul(litSide);
+          TSL.If(tR.lessThan(tGlobe), () => {
+            col.assign(lit.mul(a).add(col.mul(TSL.float(1.0).sub(a))));
+            cov.assign(a.add(cov.mul(TSL.float(1.0).sub(a))));
+          }).Else(() => {
+            col.addAssign(lit.mul(a).mul(TSL.float(1.0).sub(cov)));
+            cov.addAssign(a.mul(TSL.float(1.0).sub(cov)));
+          });
+        });
+      });
+    });
 
-  if (uRing.z > 0.5) {
-    float dz = dot(d, uPole);
-    if (abs(dz) > 1.0e-6) {
-      vec3 p0 = cross(cross(d, uC), d);
-      float tau = dot(p0, uPole) / dz, tR = tau + dot(d, uC);        // tR: along the ray from the camera to the plane of the rings (radii)
-      vec3 h = tau * d - p0; float rho = length(h);
-      if (tR > 0.0 && rho > uRing.x && rho < uRing.y) {
-        float fw = tR * uPix / max(abs(dz), 0.04);                   // a pixel's width on the rings (they stretch when seen edge on)
-        vec4 rg = textureLod(tRing, vec2((rho - uRing.x) / (uRing.y - uRing.x), 0.5), log2(max(fw / (uRing.y - uRing.x) * 4096.0, 1.0)));
-        float a = rg.a * smoothstep(0.0, 0.02, abs(dz) + 0.004);
-        // In the globe's shadow?
-        vec3 ls = normalize(squash(uSunL)); float bs = dot(h, ls);
-        float sh = bs < 0.0 ? smoothstep(0.985, 1.015, sqrt(max(dot(h, h) - bs * bs, 0.0))) : 1.0;
-        float lp = dot(uSunL, uPole), sunny = -dot(uC, uPole) * lp;  // > 0: the camera is on the side the sun lights
-        vec3 lit = rg.rgb * uLight * (uRing.w * sh) * (sunny > 0.0
-          ? (0.62 + 0.38 * abs(lp)) * (0.8 + 0.4 * max(dot(-d, uSunL), 0.0))
-          : 1.6 * a * (1.0 - a) * (0.4 + 0.6 * abs(lp)));            // from the dark side: the light that comes through, most where they are neither thick nor thin
-        if (tR < tGlobe) { col = lit * a + col * (1.0 - a); cov = a + cov * (1.0 - a); }
-        else { col += lit * a * (1.0 - cov); cov += a * (1.0 - cov); }
-      }
-    }
-  }
-  outColor = vec4(col, cov);
-}`;
+    return TSL.vec4(col, cov);
+  })();
 
-const POINT_VERT = /* glsl */`
-attribute vec3 aCol; attribute float aSig;
-varying vec3 vCol; varying float vSig;
-void main() {
-  vCol = aCol; vSig = aSig;
-  gl_PointSize = max(2.0, ceil(aSig * 6.0));
-  gl_Position = projectionMatrix * vec4(mat3(viewMatrix) * position, 1.0);
-}`;
-const POINT_FRAG = /* glsl */`
-varying vec3 vCol; varying float vSig;
-void main() {
-  vec2 p = (gl_PointCoord - 0.5) * max(2.0, ceil(vSig * 6.0));
-  gl_FragColor = vec4(vCol * exp(-dot(p, p) / (2.0 * vSig * vSig)), 0.0);
-}`;
+  return fsMaterial(frag, uni, OVER);
+}
+
+function createPointMaterial() {
+  const corner = TSL.attribute('aCorner', 'vec2');
+  const aPos = TSL.attribute('aPos', 'vec3');
+  const aCol = TSL.attribute('aCol', 'vec3');
+  const aSig = TSL.attribute('aSig', 'float');
+  const sizePx = TSL.max(2.0, TSL.ceil(aSig.mul(6.0)));
+  const clip = TSL.cameraProjectionMatrix.mul(TSL.vec4(TSL.mat3(TSL.cameraViewMatrix).mul(aPos), 1.0));
+  const vCorner = TSL.varying(corner, 'vSolPtCorner');
+  const vCol = TSL.varying(aCol, 'vSolPtCol');
+  const vSig = TSL.varying(aSig, 'vSolPtSig');
+  const vSize = TSL.varying(sizePx, 'vSolPtSize');
+  const frag = TSL.Fn(() => {
+    const p = vCorner.mul(vSize);
+    return TSL.vec4(vCol.mul(TSL.exp(TSL.dot(p, p).negate().div(vSig.mul(vSig).mul(2.0)))), 0.0);
+  })();
+  return tslMaterial({
+    vertexNode: billboardClip(clip, sizePx, corner),
+    fragmentNode: frag,
+    depthTest: false,
+    depthWrite: false,
+    fog: false,
+    side: THREE.DoubleSide,
+    ...ADD,
+  });
+}
 
 const OVER = { blending: THREE.CustomBlending, blendEquation: THREE.AddEquation, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor, blendSrcAlpha: THREE.ZeroFactor, blendDstAlpha: THREE.OneMinusSrcAlphaFactor };
 const ADD = { blending: THREE.CustomBlending, blendEquation: THREE.AddEquation, blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor, blendSrcAlpha: THREE.ZeroFactor, blendDstAlpha: THREE.OneFactor };
@@ -235,14 +278,15 @@ export class SolarSystem {
     this.quad = new FullscreenQuad();
     this.loader = new THREE.TextureLoader();
     this.blank = new THREE.DataTexture(new Uint8Array([128, 128, 128, 255]), 1, 1); this.blank.needsUpdate = true;
-    this.sunMat = Object.assign(fsMaterial(SUN_FRAG, { uProjInv: u.uProjInv, uCamRot: u.uCamRot, uSunV: u.uSunV, uSunCol: u.uSunCol, uSunDisk: u.uSunDisk }), ADD);
-    // The specks.
-    const n = this.bodies.length, g = new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(n * 3), 3));
-    g.setAttribute('aCol', new THREE.BufferAttribute(new Float32Array(n * 3), 3));
-    g.setAttribute('aSig', new THREE.BufferAttribute(new Float32Array(n), 1));
+    this.sunMat = createSunMaterial(u);
+    // The specks (instanced billboard quads so variable dot sizes work on both WebGPU and WebGL2).
+    const n = this.bodies.length, g = makePointQuadGeo();
+    g.setAttribute('aPos', new THREE.InstancedBufferAttribute(new Float32Array(n * 3), 3));
+    g.setAttribute('aCol', new THREE.InstancedBufferAttribute(new Float32Array(n * 3), 3));
+    g.setAttribute('aSig', new THREE.InstancedBufferAttribute(new Float32Array(n), 1));
+    g.instanceCount = 0;
     g.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e9);
-    this.points = new THREE.Points(g, new THREE.ShaderMaterial({ vertexShader: POINT_VERT, fragmentShader: POINT_FRAG, depthTest: false, depthWrite: false, fog: false, ...ADD }));
+    this.points = new THREE.Mesh(g, createPointMaterial());
     this.points.frustumCulled = false;
     this.pointScene = new THREE.Scene(); this.pointScene.add(this.points);
     // What frame() leaves for cosmos.js.
@@ -362,29 +406,34 @@ export class SolarSystem {
     return best;
   }
 
-  /** Fetch a world's map (and Saturn's rings), once. */
+  /** Fetch a world's map (and Saturn's rings), once (retries after backoff on transient error). */
   want(b) {
-    if (b.wanted || !b.map) return;
-    b.wanted = true;
+    if (!b.map || (b.wanted && performance.now() < (b.retryAt || Infinity))) return;
+    b.wanted = true; b.retryAt = Infinity;
     const load = (file, done) => this.loader.load(MAP_URL + file, (t) => {
+      if (this.disposed) { t.dispose(); return; }
       t.colorSpace = THREE.SRGBColorSpace; t.wrapS = THREE.RepeatWrapping; t.wrapT = THREE.ClampToEdgeWrapping;
       t.minFilter = THREE.LinearMipmapLinearFilter; t.magFilter = THREE.LinearFilter; t.generateMipmaps = true; t.anisotropy = 4; t.needsUpdate = true;
       done(t);
-    }, undefined, () => console.warn(`${file} did not load: ${b.name} stays plain`));
-    load(b.map, (t) => { b.tex = t; if (b.mat) { b.mat.uniforms.tMap.value = t; b.mat.uniforms.uLook.value.y = 1; b.mat.uniforms.uLook.value.z = t.image.width; } });
-    if (b.ring) load(b.ring.map, (t) => { t.wrapS = THREE.ClampToEdgeWrapping; b.ringTex = t; if (b.mat) { b.mat.uniforms.tRing.value = t; b.mat.uniforms.uRing.value.z = 1; } });
+    }, undefined, () => {
+      b.fails = (b.fails || 0) + 1;
+      b.retryAt = performance.now() + Math.min(60000, 8000 * 2 ** (b.fails - 1));
+      console.warn(`${file} did not load: ${b.name} stays plain`);
+    });
+    if (!b.tex) load(b.map, (t) => { b.tex = t; if (b.mat) { b.mat.uniforms.tMap.value = t; b.mat.uniforms.uLook.value.y = 1; b.mat.uniforms.uLook.value.z = t.image.width; } });
+    if (b.ring && !b.ringTex) load(b.ring.map, (t) => { t.wrapS = THREE.ClampToEdgeWrapping; b.ringTex = t; if (b.mat) { b.mat.uniforms.tRing.value = t; b.mat.uniforms.uRing.value.z = 1; } });
   }
 
   material(b) {
     if (b.mat) return b.mat;
     const u = this.u, air = b.air || [0, 0, 0, 0];
-    b.mat = Object.assign(fsMaterial(DISK_FRAG, {
-      uProjInv: u.uProjInv, uCamRot: u.uCamRot, uPix: u.uPix, uRot: { value: b.rot }, uC: { value: new THREE.Vector3() }, uPole: { value: b.poleV },
-      uSunL: { value: new THREE.Vector3() }, uLight: { value: new THREE.Vector3() }, uColor: { value: new THREE.Vector3(...b.color) },
-      uAir: { value: new THREE.Vector4(...air) }, uRing: { value: new THREE.Vector4(b.ring?.in || 0, b.ring?.out || 0, b.ringTex ? 1 : 0, b.ring?.gain || 1) },
-      uLook: { value: new THREE.Vector4(b.gas ? 1 : 0, b.tex ? 1 : 0, b.tex ? b.tex.image.width : 1, b.gain || 1) }, uSquash: { value: 1 / (1 - (b.f || 0)) },
-      tMap: { value: b.tex || this.blank }, tRing: { value: b.ringTex || this.blank },
-    }), OVER);
+    b.mat = createDiskMaterial({
+      uProjInv: u.uProjInv, uCamRot: u.uCamRot, uPix: u.uPix, uRot: uVal(b.rot), uC: uVal(new THREE.Vector3()), uPole: uVal(b.poleV),
+      uSunL: uVal(new THREE.Vector3()), uLight: uVal(new THREE.Vector3()), uColor: uVal(new THREE.Vector3(...b.color)),
+      uAir: uVal(new THREE.Vector4(...air)), uRing: uVal(new THREE.Vector4(b.ring?.in || 0, b.ring?.out || 0, b.ringTex ? 1 : 0, b.ring?.gain || 1)),
+      uLook: uVal(new THREE.Vector4(b.gas ? 1 : 0, b.tex ? 1 : 0, b.tex ? b.tex.image.width : 1, b.gain || 1)), uSquash: uVal(1 / (1 - (b.f || 0))),
+      tMap: uTex(b.tex || this.blank), tRing: uTex(b.ringTex || this.blank),
+    });
     return b.mat;
   }
 
@@ -449,11 +498,11 @@ export class SolarSystem {
 
   /** Draw what lies beyond the Earth (which = 'beyond') or nearer than it ('within') into rt. With the Earth's own pass off, 'beyond' draws everything. */
   draw(rt, camera, which) {
-    const r = this.renderer, eD = this.earthOn ? this.earth.dist : -1, P = this.points.geometry, pos = P.attributes.position.array, col = P.attributes.aCol.array, sig = P.attributes.aSig.array;
+    const r = this.renderer, eD = this.earthOn ? this.earth.dist : -1, P = this.points.geometry, pos = P.attributes.aPos.array, col = P.attributes.aCol.array, sig = P.attributes.aSig.array;
     let n = 0;
     const flush = () => {
       if (!n) return;
-      P.setDrawRange(0, n); P.attributes.position.needsUpdate = P.attributes.aCol.needsUpdate = P.attributes.aSig.needsUpdate = true;
+      P.instanceCount = n; P.attributes.aPos.needsUpdate = P.attributes.aCol.needsUpdate = P.attributes.aSig.needsUpdate = true;
       r.setRenderTarget(rt); r.render(this.pointScene, camera); n = 0;
     };
     for (const b of this.order) {
@@ -502,5 +551,16 @@ export class SolarSystem {
       return p1 > p0;
     };
     return span(v2.x, tX, w, 0) && span(v2.y, tY, h, 1) ? out : null;
+  }
+
+  dispose() {
+    this.disposed = true;
+    this.quad?.dispose();
+    this.sunMat?.dispose();
+    this.blank?.dispose();
+    this.points?.geometry.dispose(); this.points?.material.dispose();
+    for (const b of this.bodies) {
+      b.mat?.dispose(); b.tex?.dispose(); b.ringTex?.dispose();
+    }
   }
 }

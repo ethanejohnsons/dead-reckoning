@@ -11,12 +11,12 @@
 // north up; drag turns it and the wheel sets the distance.
 
 import * as THREE from 'three';
-import { RE, RM, MOON_A, moonPos, len } from './frames.js';
+import { RE, RM, MOON_A, moonPos } from './frames.js';
 import { predict, makePath } from './orbit.js';
 
 const SEG = 2400;
 const miles = (m) => Math.round(m / 1609.344).toLocaleString('en-US');
-const mA = [0, 0, 0], f = [0, 0, 0], v = new THREE.Vector3(), m4 = new THREE.Matrix4(), UP = new THREE.Vector3(0, 1, 0);
+const mA = [0, 0, 0], mB = [0, 0, 0], f = [0, 0, 0], v = new THREE.Vector3(), m4 = new THREE.Matrix4(), UP = new THREE.Vector3(0, 1, 0), ZERO = new THREE.Vector3();
 
 export class OrbitMap {
   constructor(cosmos, mission) {
@@ -76,7 +76,7 @@ export class OrbitMap {
     this.focus(f);
     const cp = Math.cos(c.mapPitch), dx = cp * Math.cos(c.mapYaw), dy = cp * Math.sin(c.mapYaw), dz = Math.sin(c.mapPitch);
     eye[0] = f[0] + dx * c.mapDist; eye[1] = f[1] + dy * c.mapDist; eye[2] = f[2] + dz * c.mapDist;
-    m4.lookAt(v.set(dx, dz, -dy), new THREE.Vector3(0, 0, 0), UP);
+    m4.lookAt(v.set(dx, dz, -dy), ZERO, UP);
     quat.setFromRotationMatrix(m4);
   }
 
@@ -96,17 +96,21 @@ export class OrbitMap {
     for (let i = 0; i + 1 < path.n && k < SEG * 2 - 2; i++) {
       const a = i * 5, b = a + 5;
       if (pts[a + 4] !== pts[b + 4]) continue;
-      const onMoon = pts[a + 4] === 1, ox = onMoon ? mA[0] : 0, oy = onMoon ? mA[1] : 0, oz = onMoon ? mA[2] : 0;
-      for (const o of [a, b]) {
-        pos[k * 3] = pts[o] + ox - cam[0]; pos[k * 3 + 1] = pts[o + 2] + oz - cam[2]; pos[k * 3 + 2] = -(pts[o + 1] + oy - cam[1]);
-        if (onMoon) { col[k * 3] = 1.6; col[k * 3 + 1] = 0.9; col[k * 3 + 2] = 0.3; } else { col[k * 3] = 0.35; col[k * 3 + 1] = 1.2; col[k * 3 + 2] = 1.7; }
-        k++;
-      }
+      const onMoon = pts[a + 4] === 1, ox = (onMoon ? mA[0] : 0) - cam[0], oy = (onMoon ? mA[1] : 0) - cam[1], oz = (onMoon ? mA[2] : 0) - cam[2];
+      const cr = onMoon ? 1.6 : 0.35, cg = onMoon ? 0.9 : 1.2, cb = onMoon ? 0.3 : 1.7;
+      let o3 = k * 3;
+      pos[o3] = pts[a] + ox; pos[o3 + 1] = pts[a + 2] + oz; pos[o3 + 2] = -(pts[a + 1] + oy);
+      col[o3] = cr; col[o3 + 1] = cg; col[o3 + 2] = cb;
+      o3 += 3;
+      pos[o3] = pts[b] + ox; pos[o3 + 1] = pts[b + 2] + oz; pos[o3 + 2] = -(pts[b + 1] + oy);
+      col[o3] = cr; col[o3 + 1] = cg; col[o3 + 2] = cb;
+      k += 2;
     }
     this.line.geometry.setDrawRange(0, k);
     this.line.geometry.attributes.position.needsUpdate = true; this.line.geometry.attributes.color.needsUpdate = true;
     // The Moon's own orbit: a circle through where it is, in the plane it is moving in.
-    const mp = this.moonRing.geometry.attributes.position.array, mB = moonPos(ms.clock, rk.t + 3 * 86400, [0, 0, 0]);
+    const mp = this.moonRing.geometry.attributes.position.array;
+    moonPos(ms.clock, rk.t + 3 * 86400, mB);
     const ux = mA[0] / MOON_A, uy = mA[1] / MOON_A, uz = mA[2] / MOON_A, dp = (mB[0] * ux + mB[1] * uy + mB[2] * uz);
     let wx = mB[0] - dp * ux, wy = mB[1] - dp * uy, wz = mB[2] - dp * uz; const wl = Math.hypot(wx, wy, wz) || 1; wx /= wl; wy /= wl; wz /= wl;
     for (let i = 0; i < 256; i++) {
@@ -130,7 +134,7 @@ export class OrbitMap {
 
   /** The points of the path worth a label: highest and lowest around each body, the Moon's closest pass, an impact. */
   findMarks() {
-    const path = this.path, pts = path.pts, marks = this.marks, ms = this.mission;
+    const path = this.path, pts = path.pts, marks = this.marks;
     marks.length = 0;
     if (path.n < 3) return;
     for (const body of [0, 1]) {
@@ -148,7 +152,6 @@ export class OrbitMap {
       if (hi > first && hi < last) marks.push({ i: hi, body, text: `${body ? 'High point' : 'Apoapsis'} ${miles(dh - R)} mi`, cls: 'ap' });
     }
     if (path.impact) marks.push({ i: path.n - 1, body: pts[(path.n - 1) * 5 + 4], text: path.impact.body === 'moon' ? 'Impact' : 'Reentry', cls: 'hit' });
-    void ms;
   }
 
   /** Lay the HTML labels over the picture. */
@@ -184,5 +187,12 @@ export class OrbitMap {
     for (const s of ms.sats.sats) if (s.lead) put('s' + s.id, s.r[0], s.r[1], s.r[2], s.name, s === ms.sats.target ? 'sat on' : 'sat');
     for (const [key, el] of this.labels) if (!seen.has(key)) el.hidden = true;
   }
+
+  dispose() {
+    this.setVisible(false);
+    for (const o of [this.line, this.moonRing, this.planLine, this.craft]) {
+      this.cosmos.far.remove(o); o.geometry.dispose(); o.material.dispose();
+    }
+    this.box.remove(); this.labels.clear();
+  }
 }
-void len;

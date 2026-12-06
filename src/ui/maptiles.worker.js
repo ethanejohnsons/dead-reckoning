@@ -53,7 +53,8 @@ const WATER = '#183a5c', RIVER = '#22527d';
 // Landmarks among the points of interest (OpenMapTiles poi classes and subclasses)
 const LANDMARK = new Set(['attraction', 'museum', 'monument', 'castle', 'stadium', 'zoo', 'aquarium', 'theme_park', 'lighthouse', 'memorial', 'ruins', 'archaeological_site', 'fort', 'dam', 'observation', 'waterfall', 'volcano']);
 
-function drawTile(d, z, SZ) {
+function drawTile(d, z, SZ, overlay = false) {
+  if (typeof OffscreenCanvas === 'undefined') throw new Error('OffscreenCanvas unavailable');
   const c = new OffscreenCanvas(SZ, SZ), g = c.getContext('2d');
   const fz = clamp(2 ** ((z - 10) * 0.25), 0.42, 1.9), K = SZ / 256;          // line widths grow with the zoom; K: tile pixels to a CSS pixel at the nominal size
   g.lineJoin = 'round'; g.lineCap = 'round';
@@ -91,6 +92,25 @@ function drawTile(d, z, SZ) {
     g.globalAlpha = alpha; g.strokeStyle = color; g.lineWidth = width * K; g.setLineDash(dash ? dash.map((v) => v * K * Math.max(1, fz)) : []); g.stroke();
     g.setLineDash([]); g.globalAlpha = 1;
   };
+
+  if (overlay) {
+    // Transparent reference overlay for satellite mode: crisp country/state borders and major highways only,
+    // leaving the underlying aerial/satellite photography completely unobstructed.
+    const bd = d.boundary;
+    lines(bd, (p) => p.admin_level >= 3 && p.admin_level <= 4 && !p.maritime, 1.0, 'rgba(235,240,248,0.52)', [4, 3]);
+    lines(bd, (p) => p.admin_level <= 2 && !p.maritime, 1.5, 'rgba(255,255,255,0.78)', [6, 3, 1.5, 3]);
+    const T = d.transportation;
+    if (T && z >= 6) {
+      const cls = (p) => p.class;
+      const major = z >= 11 ? ['secondary', 'primary', 'trunk', 'motorway'] : z >= 9 ? ['primary', 'trunk', 'motorway'] : ['trunk', 'motorway'];
+      for (const k of major) {
+        const st = ROADS[k], w = st[1] * fz * 0.85;
+        if (st[3] && z >= 8) lines(T, (p) => cls(p) === k && p.brunnel !== 'tunnel' && !p.ramp, w + 1.1, 'rgba(8,12,18,0.65)');
+        lines(T, (p) => cls(p) === k && p.brunnel !== 'tunnel' && !p.ramp, w, st[0], st[2], k === 'secondary' ? 0.5 : 0.72);
+      }
+    }
+    return c.transferToImageBitmap();
+  }
 
   fill(d.landcover, (p) => LANDCOVER[p.class]);
   fill(d.landuse, (p) => LANDUSE[p.class]);
@@ -180,7 +200,12 @@ function labelsOf(d, z, tx, ty) {
   };
   along(d.waterway, (p) => (p.class === 'river' || p.class === 'canal') && nameOf(p), (p, q, a, len) => out.push({ k: 'river', n: nameOf(p), ...q, p: 8.6, a, len }));
   // (in the United States and Canada by their networks; in the rest of the world the motorways and trunk roads, on a plain plate)
-  along(d.transportation_name, (p) => p.ref && String(p.ref).length <= 6 && (/^(us-interstate|us-highway|ca-transcanada|us-state)/.test(p.network || '') ? p.class === 'motorway' || p.class === 'trunk' || p.class === 'primary' : !/^(us|ca)-/.test(p.network || '') && (p.class === 'motorway' || p.class === 'trunk')), (p, q) => {
+  along(d.transportation_name, (p) => {
+    if (!p.ref) return false;
+    const first = String(p.ref).split(';')[0];
+    if (!first || first.length > 6) return false;
+    return /^(us-interstate|us-highway|ca-transcanada|us-state)/.test(p.network || '') ? p.class === 'motorway' || p.class === 'trunk' || p.class === 'primary' : !/^(us|ca)-/.test(p.network || '') && (p.class === 'motorway' || p.class === 'trunk');
+  }, (p, q) => {
     const network = p.network || '', net = network.startsWith('us-interstate') ? 'i' : network.startsWith('us-highway') ? 'us' : network.startsWith('ca-') ? 'ca' : 'st';
     out.push({ k: 'shield', n: String(p.ref).split(';')[0], ...q, p: net === 'i' ? 7.2 : net === 'us' ? 8.2 : 9.6, net });
   });
@@ -196,7 +221,7 @@ self.onmessage = async (e) => {
     if (!r.ok && r.status !== 404) throw new Error('HTTP ' + r.status);
     const buf = r.ok && r.status !== 204 ? new Uint8Array(await r.arrayBuffer()) : new Uint8Array(0);
     const d = buf.length ? decodeTile(buf, LAYERS) : {};
-    const bitmap = drawTile(d, m.z, m.size), labels = labelsOf(d, m.z, m.x, m.y);
+    const bitmap = drawTile(d, m.z, m.size, !!m.overlay), labels = labelsOf(d, m.z, m.x, m.y);
     self.postMessage({ type: 'tile', key: m.key, bitmap, labels }, [bitmap]);
   } catch (err) {
     self.postMessage({ type: 'failed', key: m.key, error: err.message });

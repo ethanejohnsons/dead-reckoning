@@ -13,11 +13,14 @@
 // Hail also strikes the airframe (see Impacts): stones bounce off the wing,
 // cowl, windshield and tail and break up, and leave brief marks on the glass.
 
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import * as TSL from 'three/tsl';
 import { ENV } from '../core/env.js';
 import { warp } from '../aircraft/variants.js';
+import { uVal, uArr, uTexDepth, tslMaterial } from '../render/tsl.js';
 
 const MAX = 9000;
+const HULL_MAX = 32;
 
 /**
  * The airframe as the weather sees it, in the aircraft's own axes (x right, y up, -z forward, meters). The defaults
@@ -59,101 +62,253 @@ export function airframeFor(geom) {
 }
 const HULL_PAD = 0.02;          // the clip volume stands this far outside the skin (m)
 
-const FIELD_VERT = /* glsl */`
-attribute vec2 aCorner;      // x: -1/+1 across, y: 0 head / 1 tail
-attribute float aRand;
-uniform vec3 uOffset, uStreak, uSunDir;
-uniform float uBox, uRadius, uFlutter, uTime, uNear;
-uniform vec2 uLayer;         // a field that hugs the ground: height of its middle relative to the camera, and its depth (0: it fills its box)
-uniform vec3 uAcOff;         // the aircraft relative to the camera, world axes
-uniform mat3 uAcInv;         // world axes to the aircraft's own
-varying vec3 vLocal;         // x across, y along, z length; all in radii
-varying vec3 vBody;          // this vertex in the aircraft's axes
-varying float vFade, vMu, vRand;
-void main() {
-  vec3 q = mod(position * uBox + uOffset, uBox) - uBox * 0.5;      // camera-relative, world axes
-  float lay = q.y / uBox;
-  if (uLayer.y > 0.0) q.y = uLayer.x + lay * uLayer.y;
-  q += vec3(sin(uTime * 1.7 + aRand * 40.0), 0.4 * cos(uTime * 1.3 + aRand * 23.0), cos(uTime * 1.1 + aRand * 57.0)) * uFlutter;
-  float dist = length(q);
-  float rad = uRadius * (0.55 + 0.9 * aRand);
-  vec3 a = mat3(viewMatrix) * q;
-  vec3 s = mat3(viewMatrix) * uStreak * (0.7 + 0.6 * fract(aRand * 7.3));
-  // Build the capsule in the plane facing the eye.
-  vec3 vdir = normalize(a + s * 0.5);
-  vec3 sp = s - vdir * dot(s, vdir);
-  float len = length(sp);
-  vec3 ax = len > 1.0e-4 ? sp / len : normalize(cross(vdir, vec3(1.0, 0.0, 0.0)) + vec3(0.0, 1.0e-5, 0.0));
-  vec3 side = cross(vdir, ax);
-  vec3 pv = a + s * aCorner.y + ax * rad * (aCorner.y * 2.0 - 1.0) + side * rad * aCorner.x;
-  vLocal = vec3(aCorner.x, aCorner.y > 0.5 ? len / rad + 1.0 : -1.0, len / rad);
-  vFade = smoothstep(uNear, uNear * 3.0, dist);
-  if (uLayer.y > 0.0) vFade *= (1.0 - smoothstep(uBox * 0.32, uBox * 0.5, length(q.xz))) * (1.0 - smoothstep(-0.1, 0.5, lay));   // thickest at the surface, thinning upward
-  else vFade *= 1.0 - smoothstep(uBox * 0.32, uBox * 0.5, dist);
-  vMu = dot(q / max(dist, 1.0e-3), uSunDir);
-  vRand = aRand;
-  vBody = uAcInv * (pv * mat3(viewMatrix) - uAcOff);                // (v * M: by the transpose, view axes back to world)
-  gl_Position = projectionMatrix * vec4(pv, 1.0);
-}`;
+/** Build the TSL material for one falling-particle Field (rain, snow, hail, blowing snow, cloud vapor). */
+function makeFieldMaterial(u) {
+  const vLocal = TSL.varyingProperty('vec3', 'vFieldLocal');
+  const vBody = TSL.varyingProperty('vec3', 'vFieldBody');
+  const vFade = TSL.varyingProperty('float', 'vFieldFade');
+  const vMu = TSL.varyingProperty('float', 'vFieldMu');
+  const vRand = TSL.varyingProperty('float', 'vFieldRand');
+  const vViewZ = TSL.varyingProperty('float', 'vFieldViewZ');
 
-// True inside the fuselage: between two stations the section is a superellipse, as the model's hull is.
-const HULL_GLSL = /* glsl */`
-uniform vec4 uHull[HULL_N];      // z, top, bottom, half width at each station (padded a little)
-uniform vec2 uHull2[HULL_N];     // height of the widest point, exponent
-uniform vec3 uHullMax;           // greatest half width, greatest top, least bottom; x < 0 switches the test off
-bool inHull(vec3 p) {
-  if (abs(p.x) > uHullMax.x || p.y > uHullMax.y || p.y < uHullMax.z || p.z <= uHull[0].x || p.z >= uHull[HULL_N - 1].x) return false;
-  for (int i = 0; i < HULL_N - 1; i++) {
-    if (p.z < uHull[i + 1].x) {
-      float t = (p.z - uHull[i].x) / (uHull[i + 1].x - uHull[i].x);
-      vec4 a = mix(uHull[i], uHull[i + 1], t);
-      vec2 b = mix(uHull2[i], uHull2[i + 1], t);
-      float h = p.y > b.x ? a.y - b.x : b.x - a.z;
-      return pow(abs(p.x) / a.w, b.y) + pow(abs(p.y - b.x) / h, b.y) < 1.0;
-    }
-  }
-  return false;
-}`;
+  const vertexNode = TSL.Fn(() => {
+    const pos = TSL.attribute('position', 'vec3');
+    const aCorner = TSL.attribute('aCorner', 'vec2');
+    const aRand = TSL.attribute('aRand', 'float');
+    const q0 = TSL.mod(pos.mul(u.uBox).add(u.uOffset), u.uBox).sub(u.uBox.mul(0.5));
+    const lay = q0.y.div(u.uBox);
+    const qY = TSL.select(u.uLayer.y.greaterThan(0.0), u.uLayer.x.add(lay.mul(u.uLayer.y)), q0.y);
+    const flut = TSL.vec3(
+      TSL.sin(u.uTime.mul(1.7).add(aRand.mul(40.0))),
+      TSL.cos(u.uTime.mul(1.3).add(aRand.mul(23.0))).mul(0.4),
+      TSL.cos(u.uTime.mul(1.1).add(aRand.mul(57.0))),
+    ).mul(u.uFlutter);
+    const q = TSL.vec3(q0.x, qY, q0.z).add(flut);
+    const dist = TSL.length(q);
+    const rad = u.uRadius.mul(aRand.mul(0.9).add(0.55));
+    const vMat3 = TSL.mat3(TSL.cameraViewMatrix);
+    const a = vMat3.mul(q);
+    const s = vMat3.mul(u.uStreak).mul(TSL.fract(aRand.mul(7.3)).mul(0.6).add(0.7));
+    // Build the capsule in the plane facing the eye.
+    const vdir = TSL.normalize(a.add(s.mul(0.5)));
+    const sp = s.sub(vdir.mul(TSL.dot(s, vdir)));
+    const len = TSL.length(sp);
+    const fallbackAx = TSL.normalize(TSL.cross(vdir, TSL.vec3(1.0, 0.0, 0.0)).add(TSL.vec3(0.0, 1.0e-5, 0.0)));
+    const ax = TSL.select(len.greaterThan(1.0e-4), sp.div(TSL.max(len, 1.0e-4)), fallbackAx);
+    const side = TSL.cross(vdir, ax);
+    const pv = a.add(s.mul(aCorner.y)).add(ax.mul(rad).mul(aCorner.y.mul(2.0).sub(1.0))).add(side.mul(rad).mul(aCorner.x));
+    const lenR = len.div(TSL.max(rad, 1.0e-6));
+    vLocal.assign(TSL.vec3(aCorner.x, TSL.select(aCorner.y.greaterThan(0.5), lenR.add(1.0), TSL.float(-1.0)), lenR));
+    const fadeNear = TSL.smoothstep(u.uNear, u.uNear.mul(3.0), dist);
+    const fadeLay = TSL.float(1.0).sub(TSL.smoothstep(u.uBox.mul(0.32), u.uBox.mul(0.5), TSL.length(q.xz)))
+      .mul(TSL.float(1.0).sub(TSL.smoothstep(-0.1, 0.5, lay)));
+    const fadeBox = TSL.float(1.0).sub(TSL.smoothstep(u.uBox.mul(0.32), u.uBox.mul(0.5), dist));
+    vFade.assign(fadeNear.mul(TSL.select(u.uLayer.y.greaterThan(0.0), fadeLay, fadeBox)));
+    vMu.assign(TSL.dot(q.div(TSL.max(dist, 1.0e-3)), u.uSunDir));
+    vRand.assign(aRand);
+    // (transpose(mat3(viewMatrix)) * pv: view axes back to world)
+    vBody.assign(u.uAcInv.mul(TSL.transpose(vMat3).mul(pv).sub(u.uAcOff)));
+    vViewZ.assign(pv.z.negate());
+    return TSL.cameraProjectionMatrix.mul(TSL.vec4(pv, 1.0));
+  })();
 
-const FIELD_FRAG = /* glsl */`
-uniform vec3 uAmb, uSun;
-uniform float uOpacity, uCore, uVary;
-varying vec3 vLocal;
-varying vec3 vBody;
-varying float vFade, vMu, vRand;
-${HULL_GLSL}
-void main() {
-  if (inHull(vBody)) discard;                 // nothing falls inside the aircraft
-  float y = clamp(vLocal.y, 0.0, vLocal.z);
-  float d = length(vec2(vLocal.x, vLocal.y - y));
-  float a = (1.0 - smoothstep(uCore, 1.0, d)) * vFade * uOpacity;
-  // A streak spreads one drop's light along its length.
-  a *= mix(1.0, 0.55, clamp(vLocal.z / 60.0, 0.0, 1.0));
-  if (a < 0.003) discard;
-  // Water and ice throw sunlight forward: brightest looking toward the sun.
-  float fwd = pow(max(vMu, 0.0), 6.0) * 2.5 + 0.25 + 0.2 * vMu;
-  vec3 col = (uAmb + uSun * fwd) * (1.0 + uVary * (vRand - 0.5));
-  gl_FragColor = vec4(col, a);
-}`;
+  // True inside the fuselage: between two stations the section is a superellipse, as the model's hull is.
+  const inHull = TSL.Fn(([p]) => {
+    const inside = TSL.bool(false).toVar();
+    const out = TSL.abs(p.x).greaterThan(u.uHullMax.x)
+      .or(p.y.greaterThan(u.uHullMax.y))
+      .or(p.y.lessThan(u.uHullMax.z))
+      .or(p.z.lessThanEqual(u.uHull.element(0).x))
+      .or(p.z.greaterThanEqual(u.uHullEnd));
+    TSL.If(out.not(), () => {
+      const nLast = TSL.int(u.uHullN).sub(1);
+      TSL.Loop({ start: TSL.int(0), end: TSL.int(HULL_MAX - 1), type: 'int' }, ({ i }) => {
+        TSL.If(i.greaterThanEqual(nLast), () => { TSL.Break(); });
+        const nxt = u.uHull.element(i.add(1));
+        TSL.If(p.z.lessThan(nxt.x), () => {
+          const cur = u.uHull.element(i);
+          const t = p.z.sub(cur.x).div(TSL.max(nxt.x.sub(cur.x), 1.0e-6));
+          const a = TSL.mix(cur, nxt, t);
+          const b = TSL.mix(u.uHull2.element(i), u.uHull2.element(i.add(1)), t);
+          const h = TSL.select(p.y.greaterThan(b.x), a.y.sub(b.x), b.x.sub(a.z));
+          const sx = TSL.pow(TSL.max(TSL.abs(p.x).div(TSL.max(a.w, 1.0e-5)), 0.0), b.y);
+          const sy = TSL.pow(TSL.max(TSL.abs(p.y.sub(b.x)).div(TSL.max(h, 1.0e-5)), 0.0), b.y);
+          inside.assign(sx.add(sy).lessThan(1.0));
+          TSL.Break();
+        });
+      });
+    });
+    return inside;
+  });
 
-const TRAIL_VERT = /* glsl */`
-attribute float aAlpha;
-attribute float aSide;
-varying float vA, vS;
-void main() { vA = aAlpha; vS = aSide; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`;
-const TRAIL_FRAG = /* glsl */`
-uniform vec3 uColor;
-varying float vA, vS;
-void main() { float a = vA * (1.0 - vS * vS) * (1.0 - vS * vS); if (a < 0.003) discard; gl_FragColor = vec4(uColor, a); }`;
+  const compute = TSL.Fn(() => {
+    const y = TSL.clamp(vLocal.y, 0.0, vLocal.z);
+    const d = TSL.length(TSL.vec2(vLocal.x, vLocal.y.sub(y)));
+    const a0 = TSL.float(1.0).sub(TSL.smoothstep(u.uCore, 1.0, d)).mul(vFade).mul(u.uOpacity);
+    // A streak spreads one drop's light along its length.
+    const a = a0.mul(TSL.mix(1.0, 0.55, TSL.clamp(vLocal.z.div(60.0), 0.0, 1.0)));
+    TSL.If(a.lessThan(0.003), () => { TSL.Discard(); });
+    TSL.If(inHull(vBody), () => { TSL.Discard(); });          // nothing falls inside the aircraft
+    // Depth-test against sceneRT depth so aircraft & terrain occlude particles while clouds stay behind them.
+    const rawD = u.tSceneDepth.load(TSL.ivec2(TSL.screenCoordinate.xy)).r;
+    const near = u.uClipNF.x, far = u.uClipNF.y;
+    const sceneZ = TSL.select(
+      rawD.greaterThanEqual(0.999999),
+      TSL.float(1.0e9),
+      near.mul(far).div(TSL.max(far.sub(rawD.mul(far.sub(near))), 1.0e-6)),
+    );
+    TSL.If(vViewZ.greaterThan(sceneZ), () => { TSL.Discard(); });
+    // Water and ice throw sunlight forward: brightest looking toward the sun.
+    const fwd = TSL.pow(TSL.max(vMu, 0.0), 6.0).mul(2.5).add(0.25).add(vMu.mul(0.2));
+    const col = u.uAmb.add(u.uSun.mul(fwd)).mul(TSL.float(1.0).add(u.uVary.mul(vRand.sub(0.5))));
+    return TSL.vec4(col, a);
+  })();
+
+  // Drawn after clouds into MRT hdrRT (count: 2): attachment 0 blends over clouds (preserving open-sky alpha),
+  // while attachment 1 outputs alpha=0 so NormalBlending leaves cloud-ahead data untouched.
+  const fragmentNode = TSL.outputStruct(compute, TSL.vec4(0.0, 0.0, 0.0, 0.0));
+  const mat = tslMaterial({
+    vertexNode, fragmentNode,
+    transparent: true, depthTest: false, depthWrite: false, side: THREE.DoubleSide,
+    blending: THREE.CustomBlending,
+    blendEquation: THREE.AddEquation,
+    blendSrc: THREE.SrcAlphaFactor,
+    blendDst: THREE.OneMinusSrcAlphaFactor,
+    blendEquationAlpha: THREE.AddEquation,
+    blendSrcAlpha: THREE.ZeroFactor,
+    blendDstAlpha: THREE.OneFactor,
+  });
+  mat.uniforms = u;
+  return mat;
+}
+
+/** Build the TSL material for camera-facing ribbon trails (wingtip vortices & jet contrails). */
+function makeTrailMaterial(u) {
+  const vA = TSL.varying(TSL.attribute('aAlpha', 'float'), 'vTrailA');
+  const vS = TSL.varying(TSL.attribute('aSide', 'float'), 'vTrailS');
+  const vertexNode = TSL.cameraProjectionMatrix.mul(TSL.modelViewMatrix).mul(TSL.vec4(TSL.attribute('position', 'vec3'), 1.0));
+  const fragmentNode = TSL.Fn(() => {
+    const s2 = TSL.float(1.0).sub(vS.mul(vS));
+    const a = vA.mul(s2).mul(s2);
+    TSL.If(a.lessThan(0.003), () => { TSL.Discard(); });
+    return TSL.vec4(u.uColor, a);
+  })();
+  const mat = tslMaterial({
+    vertexNode, fragmentNode,
+    transparent: true, depthWrite: false, side: THREE.DoubleSide,
+  });
+  mat.uniforms = u;
+  return mat;
+}
+
+/** Build the TSL material for additive camera-facing lightning bolt segments. */
+function makeBoltMaterial(u) {
+  const vS = TSL.varying(TSL.attribute('aSide', 'float'), 'vBoltS');
+  const vI = TSL.varying(TSL.attribute('aInt', 'float'), 'vBoltI');
+  const vertexNode = TSL.Fn(() => {
+    const pos = TSL.attribute('position', 'vec3');
+    const aOther = TSL.attribute('aOther', 'vec3');
+    const aSide = TSL.attribute('aSide', 'float');
+    const aEnd = TSL.attribute('aEnd', 'float');
+    const aInt = TSL.attribute('aInt', 'float');
+    const a = TSL.modelViewMatrix.mul(TSL.vec4(pos, 1.0));
+    const b = TSL.modelViewMatrix.mul(TSL.vec4(aOther, 1.0));
+    const dir = b.xyz.sub(a.xyz);
+    // dir points the other way at the far end of a segment, so flip there to keep one side on one side.
+    const side = TSL.normalize(TSL.cross(a.xyz, dir).add(TSL.vec3(0.0, 1.0e-4, 0.0))).mul(TSL.float(1.0).sub(aEnd.mul(2.0)));
+    // Never thinner than a couple of pixels, however far away.
+    const w = TSL.max(u.uWidth.mul(aInt.mul(0.65).add(0.35)), a.z.negate().mul(u.uPixel).mul(aInt.mul(1.6).add(0.9)));
+    return TSL.cameraProjectionMatrix.mul(TSL.vec4(a.xyz.add(side.mul(w).mul(aSide)), 1.0));
+  })();
+  const fragmentNode = TSL.Fn(() => {
+    const absS = TSL.abs(vS);
+    const core = TSL.float(1.0).sub(TSL.smoothstep(0.0, 0.35, absS));
+    const glow = TSL.pow(TSL.max(TSL.float(1.0).sub(absS), 0.0), 3.0);
+    const col = u.uColor.mul(core.add(glow.mul(0.25))).mul(u.uGain).mul(vI.mul(0.8).add(0.2));
+    return TSL.vec4(col, 1.0);
+  })();
+  const mat = tslMaterial({
+    vertexNode, fragmentNode,
+    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide, fog: false,
+  });
+  mat.uniforms = u;
+  return mat;
+}
+
+/** Build the TSL material for hail impact debris puffs/fragments. */
+function makeHitMaterial(u) {
+  const vLocal = TSL.varyingProperty('vec3', 'vHitLocal');
+  const vA = TSL.varyingProperty('float', 'vHitA');
+  const vertexNode = TSL.Fn(() => {
+    const pos = TSL.attribute('position', 'vec3');
+    const aVel = TSL.attribute('aVel', 'vec3');
+    const aSA = TSL.attribute('aSA', 'vec2');
+    const aCorner = TSL.attribute('aCorner', 'vec2');
+    const a = TSL.modelViewMatrix.mul(TSL.vec4(pos, 1.0)).xyz;
+    const s = TSL.mat3(TSL.modelViewMatrix).mul(aVel).mul(u.uShutter);
+    // Never thinner than most of a pixel (from the chase camera a fragment is smaller than that): drawn wider and fainter instead.
+    const rad = TSL.max(aSA.x, a.z.negate().mul(u.uPixel).mul(0.75));
+    const vdir = TSL.normalize(a.add(s.mul(0.5)));
+    const sp = s.sub(vdir.mul(TSL.dot(s, vdir)));
+    const len = TSL.length(sp);
+    const fallbackAx = TSL.normalize(TSL.cross(vdir, TSL.vec3(1.0, 0.0, 0.0)).add(TSL.vec3(0.0, 1.0e-5, 0.0)));
+    const ax = TSL.select(len.greaterThan(1.0e-4), sp.div(TSL.max(len, 1.0e-4)), fallbackAx);
+    const side = TSL.cross(vdir, ax);
+    const pv = a.add(s.mul(aCorner.y)).add(ax.mul(rad).mul(aCorner.y.mul(2.0).sub(1.0))).add(side.mul(rad).mul(aCorner.x));
+    const safeRad = TSL.max(rad, 1.0e-6);
+    const lenR = len.div(safeRad);
+    vLocal.assign(TSL.vec3(aCorner.x, TSL.select(aCorner.y.greaterThan(0.5), lenR.add(1.0), TSL.float(-1.0)), lenR));
+    vA.assign(aSA.y.mul(TSL.min(1.0, aSA.x.div(safeRad).mul(0.75).add(0.25))));
+    return TSL.cameraProjectionMatrix.mul(TSL.vec4(pv, 1.0));
+  })();
+  const fragmentNode = TSL.Fn(() => {
+    const y = TSL.clamp(vLocal.y, 0.0, vLocal.z);
+    const d = TSL.length(TSL.vec2(vLocal.x, vLocal.y.sub(y)));
+    const a = TSL.float(1.0).sub(TSL.smoothstep(0.35, 1.0, d)).mul(vA);
+    TSL.If(a.lessThan(0.004), () => { TSL.Discard(); });
+    return TSL.vec4(u.uCol, a);
+  })();
+  const mat = tslMaterial({
+    vertexNode, fragmentNode,
+    transparent: true, depthWrite: false, side: THREE.DoubleSide,
+  });
+  mat.uniforms = u;
+  return mat;
+}
+
+/** Build the TSL material for hail impact bruise marks on the windshield. */
+function makeMarkMaterial(u) {
+  const vUv = TSL.varying(TSL.attribute('aUv', 'vec3'), 'vMarkUv');
+  const vA = TSL.varying(TSL.attribute('aA', 'float'), 'vMarkA');
+  const vertexNode = TSL.cameraProjectionMatrix.mul(TSL.modelViewMatrix).mul(TSL.vec4(TSL.attribute('position', 'vec3'), 1.0));
+  const fragmentNode = TSL.Fn(() => {
+    // A bruise of crushed ice: a bright core, a splash of short rays around it, a faint ring where the spray lands.
+    const r = TSL.length(vUv.xy);
+    const ang = TSL.atan(vUv.y, vUv.x.add(1.0e-6));
+    const rays = TSL.pow(TSL.abs(TSL.sin(ang.mul(TSL.floor(vUv.z.mul(4.0)).add(3.0)).add(vUv.z.mul(40.0)))), 6.0)
+      .mul(TSL.sin(ang.mul(11.0).add(vUv.z.mul(90.0))).mul(0.4).add(0.6));
+    const a0 = TSL.float(1.0).sub(TSL.smoothstep(0.0, 0.3, r))
+      .add(rays.mul(TSL.float(1.0).sub(TSL.smoothstep(0.15, 0.95, r))).mul(0.7))
+      .add(TSL.float(1.0).sub(TSL.smoothstep(0.0, 0.12, TSL.abs(r.sub(0.6)))).mul(TSL.float(1.0).sub(vA)).mul(0.25));
+    const a = TSL.clamp(a0, 0.0, 1.0).mul(vA).mul(TSL.float(1.0).sub(TSL.smoothstep(0.85, 1.0, r)));
+    TSL.If(a.lessThan(0.004), () => { TSL.Discard(); });
+    return TSL.vec4(u.uCol, a);
+  })();
+  const mat = tslMaterial({
+    vertexNode, fragmentNode,
+    transparent: true, depthWrite: false, side: THREE.DoubleSide,
+  });
+  mat.uniforms = u;
+  return mat;
+}
 
 /**
- * Contrails: the exhaust of a jet freezing into a line of cloud behind each engine, in air cold enough for it
- * (about -38 C and below: the upper troposphere). One ribbon an engine, laid point by point along the path flown
- * and drifting with the wind; it starts a little way behind the nozzle, spreads as it ages and is gone in a minute.
+ * Camera-facing ribbon trails laid along the aircraft's path and drifting with the wind.
+ * Used for both wingtip condensation vortices and jet contrails.
  */
-class Contrails {
-  constructor(scene, ribbons = 4, points = 150) {
-    const R = this.R = ribbons, N = this.N = points, n = R * N, idx = [];
+class RibbonTrail {
+  constructor(scene, cfg) {
+    const R = this.R = cfg.ribbons, N = this.N = cfg.points, n = R * N, idx = [];
     for (let t = 0; t < R; t++) for (let i = 0; i < N - 1; i++) { const a = (t * N + i) * 2; idx.push(a, a + 1, a + 2, a + 2, a + 1, a + 3); }
     const g = new THREE.BufferGeometry(), side = new Float32Array(n * 2);
     for (let i = 0; i < n; i++) { side[i * 2] = -1; side[i * 2 + 1] = 1; }
@@ -161,12 +316,14 @@ class Contrails {
     g.setAttribute('aAlpha', new THREE.BufferAttribute(new Float32Array(n * 2), 1));
     g.setAttribute('aSide', new THREE.BufferAttribute(side, 1));
     g.setIndex(idx);
-    this.u = { uColor: { value: new THREE.Color() } };
-    this.mesh = new THREE.Mesh(g, new THREE.ShaderMaterial({ uniforms: this.u, vertexShader: TRAIL_VERT, fragmentShader: TRAIL_FRAG, transparent: true, depthWrite: false, side: THREE.DoubleSide }));
-    this.mesh.frustumCulled = false; this.mesh.renderOrder = 5; this.mesh.visible = false;
+    this.cfg = cfg;
+    this.u = { uColor: uVal(new THREE.Color()) };
+    this.mesh = new THREE.Mesh(g, makeTrailMaterial(this.u));
+    this.mesh.frustumCulled = false; this.mesh.renderOrder = cfg.order ?? 5; this.mesh.visible = false;
     scene.add(this.mesh);
-    this.p = Array.from({ length: R }, () => ({ x: new Float64Array(N), y: new Float64Array(N), z: new Float64Array(N), s: new Float32Array(N), age: new Float32Array(N).fill(999), head: 0, lx: 0, ly: 0, lz: 0 }));
-    this.sources = [];                    // the nozzles, in the aircraft's axes (THREE.Vector3): set with the aircraft
+    const deadAge = cfg.deadAge;
+    this.p = Array.from({ length: R }, () => ({ x: new Float64Array(N), y: new Float64Array(N), z: new Float64Array(N), s: new Float32Array(N), age: new Float32Array(N).fill(deadAge), head: 0, lx: 0, ly: 0, lz: 0 }));
+    this.sources = cfg.sources || [];
     this.live = false;
     this.tip = new THREE.Vector3(); this.side = new THREE.Vector3(); this.tan = new THREE.Vector3(); this.toCam = new THREE.Vector3();
   }
@@ -175,16 +332,17 @@ class Contrails {
   update(dt, ac, strength, wind, camPos) {
     const n = Math.min(this.sources.length, this.R);
     if (!n || (!this.live && !(strength > 0))) { this.mesh.visible = false; return; }
-    const LIFE = 55, N = this.N, pos = this.mesh.geometry.attributes.position, al = this.mesh.geometry.attributes.aAlpha;
-    const { tip, side, tan, toCam } = this, step = Math.max(8, (ac.tas || 0) * 0.3);
+    const C = this.cfg, N = this.N, pos = this.mesh.geometry.attributes.position, al = this.mesh.geometry.attributes.aAlpha;
+    const { tip, side, tan, toCam } = this;
+    const step = C.stepFn ? C.stepFn(ac) : C.step, resetDist = C.resetDist ? C.resetDist(step) : 60;
     let any = false;
     for (let t = 0; t < this.R; t++) {
       const P = this.p[t];
       if (t >= n) { for (let k = 0; k < N; k++) { al.setX((t * N + k) * 2, 0); al.setX((t * N + k) * 2 + 1, 0); } continue; }
       tip.copy(this.sources[t]).applyQuaternion(ac.quat).add(ac.pos);
-      for (let i = 0; i < N; i++) { P.age[i] += dt; P.x[i] += wind.x * dt; P.y[i] += (wind.y - 0.3) * dt; P.z[i] += wind.z * dt; }
+      for (let i = 0; i < N; i++) { P.age[i] += dt; P.x[i] += wind.x * dt; P.y[i] += (wind.y - C.sink) * dt; P.z[i] += wind.z * dt; }
       const moved = Math.hypot(tip.x - P.lx, tip.y - P.ly, tip.z - P.lz);
-      if (moved > 40 * step) P.age.fill(999);                 // the aircraft was repositioned: drop the old trail
+      if (moved > resetDist) P.age.fill(C.deadAge);            // the aircraft was repositioned: drop the old trail
       if (moved > step) {
         P.head = (P.head + 1) % N;
         P.x[P.head] = tip.x; P.y[P.head] = tip.y; P.z[P.head] = tip.z; P.s[P.head] = strength; P.age[P.head] = 0;
@@ -192,17 +350,16 @@ class Contrails {
       }
       for (let k = 0; k < N; k++) {
         const i = (P.head - k + N) % N, j = (P.head - Math.min(k + 1, N - 1) + N) % N, o = (t * N + k) * 2;
-        const dead = k > 0 && P.age[i] > 900;
+        const dead = k > 0 && P.age[i] > C.deadCut;
         const x = k === 0 || dead ? tip.x : P.x[i], y = k === 0 || dead ? tip.y : P.y[i], z = k === 0 || dead ? tip.z : P.z[i];
-        const age = k === 0 ? 0 : P.age[i], life = Math.max(0, 1 - age / LIFE);
-        // nothing for the first stretch behind the nozzle (the exhaust has not yet cooled), then full, then thinning
-        const a = dead ? 0 : (k === 0 ? 0 : P.s[i]) * Math.pow(life, 1.3) * 0.62 * THREE.MathUtils.smoothstep(age, 0.12, 0.5);
+        const age = k === 0 ? 0 : P.age[i], life = Math.max(0, 1 - age / C.life);
+        const a = dead ? 0 : C.alpha(k, strength, P.s[i], age, life);
         if (a > 0.004) any = true;
         tan.set(P.x[j] - x, P.y[j] - y, P.z[j] - z);
         toCam.set(camPos.x - x, camPos.y - y, camPos.z - z);
         side.crossVectors(tan, toCam);
         const sl = side.length();
-        if (sl > 1e-6) side.multiplyScalar((0.7 + age * 0.38) / sl); else side.set(0, 0, 0);
+        if (sl > 1e-6) side.multiplyScalar((C.w0 + age * C.wRate) / sl); else side.set(0, 0, 0);
         pos.setXYZ(o, x - ac.pos.x - side.x, y - ac.pos.y - side.y, z - ac.pos.z - side.z);
         pos.setXYZ(o + 1, x - ac.pos.x + side.x, y - ac.pos.y + side.y, z - ac.pos.z + side.z);
         al.setX(o, a); al.setX(o + 1, a);
@@ -213,50 +370,29 @@ class Contrails {
     pos.needsUpdate = true; al.needsUpdate = true;
     this.mesh.position.copy(ac.pos);
     const col = this.u.uColor.value, sky = ENV.uAmbSky.value, sun = ENV.uSunCol.value;
-    col.setRGB(1.6 * sky.r + 0.55 * sun.r + 0.02, 1.6 * sky.g + 0.55 * sun.g + 0.02, 1.6 * sky.b + 0.55 * sun.b + 0.02);
+    col.setRGB(C.sky * sky.r + C.sun * sun.r + 0.02, C.sky * sky.g + C.sun * sun.g + 0.02, C.sky * sky.b + C.sun * sun.b + 0.02);
   }
+  dispose() { this.mesh.geometry.dispose(); this.mesh.material.dispose(); this.mesh.removeFromParent(); }
 }
-
-const BOLT_VERT = /* glsl */`
-attribute vec3 aOther;
-attribute float aSide;
-attribute float aEnd;
-attribute float aInt;
-uniform float uWidth, uPixel;
-varying float vS, vI;
-void main() {
-  vec4 a = modelViewMatrix * vec4(position, 1.0), b = modelViewMatrix * vec4(aOther, 1.0);
-  vec3 dir = b.xyz - a.xyz;
-  // dir points the other way at the far end of a segment, so flip there to keep one side on one side.
-  vec3 side = normalize(cross(a.xyz, dir) + vec3(0.0, 1.0e-4, 0.0)) * (1.0 - 2.0 * aEnd);
-  // Never thinner than a couple of pixels, however far away.
-  float w = max(uWidth * (0.35 + 0.65 * aInt), -a.z * uPixel * (0.9 + 1.6 * aInt));
-  vS = aSide; vI = aInt;
-  gl_Position = projectionMatrix * vec4(a.xyz + side * w * aSide, 1.0);
-}`;
-const BOLT_FRAG = /* glsl */`
-uniform vec3 uColor;
-uniform float uGain;
-varying float vS, vI;
-void main() {
-  float core = 1.0 - smoothstep(0.0, 0.35, abs(vS)), glow = pow(max(1.0 - abs(vS), 0.0), 3.0);
-  gl_FragColor = vec4(uColor * (core * 1.0 + glow * 0.25) * uGain * (0.2 + 0.8 * vI), 1.0);
-}`;
 
 /** One population of falling particles in a camera-centered wrapping box. */
 class Field {
   constructor(scene, geo, o, shared) {
     this.o = o;
     this.u = {
-      ...shared, uLayer: { value: new THREE.Vector2(0, 0) },
-      uOffset: { value: new THREE.Vector3() }, uStreak: { value: new THREE.Vector3() }, uSunDir: ENV.uSunDir,
-      uBox: { value: o.box }, uRadius: { value: o.radius }, uFlutter: { value: o.flutter || 0 }, uTime: { value: 0 }, uNear: { value: o.near || 0.5 },
-      uAmb: { value: new THREE.Color() }, uSun: { value: new THREE.Color() }, uOpacity: { value: 0 }, uCore: { value: o.core ?? 0.25 }, uVary: { value: o.vary || 0 },
+      ...shared, uLayer: uVal(new THREE.Vector2(0, 0)),
+      uOffset: uVal(new THREE.Vector3()), uStreak: uVal(new THREE.Vector3()), uSunDir: ENV.uSunDir,
+      uBox: uVal(o.box), uRadius: uVal(o.radius), uFlutter: uVal(o.flutter || 0), uTime: uVal(0), uNear: uVal(o.near || 0.5),
+      uAmb: uVal(new THREE.Color()), uSun: uVal(new THREE.Color()), uOpacity: uVal(0), uCore: uVal(o.core ?? 0.25), uVary: uVal(o.vary || 0),
     };
-    this.mesh = new THREE.Mesh(geo, new THREE.ShaderMaterial({ uniforms: this.u, defines: { HULL_N: shared.uHull.value.length }, vertexShader: FIELD_VERT, fragmentShader: FIELD_FRAG, transparent: true, depthWrite: false, side: THREE.DoubleSide }));
+    // Share the particle BufferAttributes & index buffer with its own drawRange so every field draws a prefix safely on WebGPU.
+    const vg = new THREE.BufferGeometry();
+    vg.attributes = geo.attributes;
+    vg.index = geo.index;
+    vg.boundingSphere = geo.boundingSphere;
+    vg.setDrawRange(0, o.count * 6);
+    this.mesh = new THREE.Mesh(vg, makeFieldMaterial(this.u));
     this.mesh.frustumCulled = false; this.mesh.renderOrder = o.order || 5; this.mesh.visible = false;
-    // Each field draws a prefix of the shared particle buffer.
-    this.mesh.onBeforeRender = () => geo.setDrawRange(0, o.count * 6);
     scene.add(this.mesh);
     this.fall = new THREE.Vector3();
     this.level = 0;
@@ -288,59 +424,6 @@ function channel(out, a, b, depth, jitter, intensity, rnd) {
   channel(out, m, b, depth - 1, jitter, intensity, rnd);
 }
 
-const HIT_VERT = /* glsl */`
-attribute vec3 aVel;         // velocity relative to the aircraft, in its axes
-attribute vec2 aCorner;      // x: -1/+1 across, y: 0 head / 1 tail
-attribute vec2 aSA;          // radius (m), opacity
-uniform float uShutter, uPixel;
-varying vec3 vLocal;
-varying float vA;
-void main() {
-  vec3 a = (modelViewMatrix * vec4(position, 1.0)).xyz;
-  vec3 s = mat3(modelViewMatrix) * aVel * uShutter;
-  // Never thinner than most of a pixel (from the chase camera a fragment is smaller than that): drawn wider and fainter instead.
-  float rad = max(aSA.x, -a.z * uPixel * 0.75);
-  vec3 vdir = normalize(a + s * 0.5);
-  vec3 sp = s - vdir * dot(s, vdir);
-  float len = length(sp);
-  vec3 ax = len > 1.0e-4 ? sp / len : normalize(cross(vdir, vec3(1.0, 0.0, 0.0)) + vec3(0.0, 1.0e-5, 0.0));
-  vec3 side = cross(vdir, ax);
-  vec3 pv = a + s * aCorner.y + ax * rad * (aCorner.y * 2.0 - 1.0) + side * rad * aCorner.x;
-  vLocal = vec3(aCorner.x, aCorner.y > 0.5 ? len / rad + 1.0 : -1.0, len / rad);
-  vA = aSA.y * min(1.0, 0.25 + 0.75 * aSA.x / rad);
-  gl_Position = projectionMatrix * vec4(pv, 1.0);
-}`;
-const HIT_FRAG = /* glsl */`
-uniform vec3 uCol;
-varying vec3 vLocal;
-varying float vA;
-void main() {
-  float y = clamp(vLocal.y, 0.0, vLocal.z);
-  float d = length(vec2(vLocal.x, vLocal.y - y));
-  float a = (1.0 - smoothstep(0.35, 1.0, d)) * vA;
-  if (a < 0.004) discard;
-  gl_FragColor = vec4(uCol, a);
-}`;
-const MARK_VERT = /* glsl */`
-attribute vec3 aUv;          // x, y across the mark (-1..1), z: its own random number
-attribute float aA;
-varying vec3 vUv;
-varying float vA;
-void main() { vUv = aUv; vA = aA; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`;
-const MARK_FRAG = /* glsl */`
-uniform vec3 uCol;
-varying vec3 vUv;
-varying float vA;
-void main() {
-  // A bruise of crushed ice: a bright core, a splash of short rays around it, a faint ring where the spray lands.
-  float r = length(vUv.xy), ang = atan(vUv.y, vUv.x + 1.0e-6);
-  float rays = pow(abs(sin(ang * (3.0 + floor(vUv.z * 4.0)) + vUv.z * 40.0)), 6.0) * (0.6 + 0.4 * sin(ang * 11.0 + vUv.z * 90.0));
-  float a = (1.0 - smoothstep(0.0, 0.3, r)) + rays * (1.0 - smoothstep(0.15, 0.95, r)) * 0.7 + 0.25 * (1.0 - smoothstep(0.0, 0.12, abs(r - 0.6))) * (1.0 - vA);
-  a = clamp(a, 0.0, 1.0) * vA * (1.0 - smoothstep(0.85, 1.0, r));
-  if (a < 0.004) discard;
-  gl_FragColor = vec4(uCol, a);
-}`;
-
 /**
  * Hail meeting the airframe. The falling hail is drawn by a Field, whose stones know nothing of the aircraft; this
  * decides, from how many stones the air holds and how fast each surface is sweeping through them, how many strike
@@ -364,12 +447,12 @@ class Impacts {
     };
     const pg = quad(N, [['position', 3], ['aVel', 3], ['aSA', 2], ['aCorner', 2]]);
     for (let i = 0; i < N * 4; i++) { pg.attributes.aCorner.array[i * 2] = i & 1 ? 1 : -1; pg.attributes.aCorner.array[i * 2 + 1] = (i & 3) >> 1; }
-    this.u = { uCol: { value: new THREE.Color() }, uShutter: { value: 1 / 110 }, uPixel: { value: 0.001 } };
-    const mat = (vs, fs) => new THREE.ShaderMaterial({ uniforms: this.u, vertexShader: vs, fragmentShader: fs, transparent: true, depthWrite: false, side: THREE.DoubleSide });
-    this.mesh = new THREE.Mesh(pg, mat(HIT_VERT, HIT_FRAG));
+    this.u = { uCol: uVal(new THREE.Color()), uShutter: uVal(1 / 110), uPixel: uVal(0.001) };
+    this.mesh = new THREE.Mesh(pg, makeHitMaterial(this.u));
     const mg = quad(M, [['position', 3], ['aUv', 3], ['aA', 1]]);
-    this.marks = new THREE.Mesh(mg, mat(MARK_VERT, MARK_FRAG));
+    this.marks = new THREE.Mesh(mg, makeMarkMaterial(this.u));
     this.group = new THREE.Group();
+    this.group.userData.external = true;
     for (const m of [this.mesh, this.marks]) { m.frustumCulled = false; m.castShadow = m.receiveShadow = false; m.renderOrder = 6; this.group.add(m); }
     this.group.visible = false;
     // particle state, in the aircraft's axes: position, velocity, age, life, radius, opacity, drag, growth
@@ -397,7 +480,7 @@ class Impacts {
     const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
     for (const f of this.faces) {
       if (f.hull) {
-        const z = (f.hull[0] + f.hull[1]) / 2, w = this.station(z)[3] * 0.7;
+        const z = (f.hull[0] + f.hull[1]) / 2, st = this.station(z), w = (st ? st[3] : 0.4) * 0.7;
         f.n = this.hullNormal(0.3 * w, z); f.area = (f.hull[1] - f.hull[0]) * 2 * w / Math.max(f.n[1], 0.3);
         if (f.glass) f.area *= 2;                // (counted double: the hits a pilot notices)
       } else f.area = Math.hypot(...cross(f.u, f.v));
@@ -451,6 +534,12 @@ class Impacts {
     const g = this.group;
     if (ac.root) { if (g.parent !== ac.root) { ac.root.add(g); g.position.set(0, 0, 0); g.quaternion.identity(); } }
     else { if (g.parent !== this.scene) this.scene.add(g); g.position.copy(ac.pos); g.quaternion.copy(ac.quat); }
+    if (level <= 0.01 && !this.live && !this.mlive) {
+      g.visible = false;
+      if (dt > 0) this.rate *= Math.max(0, 1 - Math.min(1, dt * 6));
+      this.last.copy(ac.pos); this.has = true;
+      return;
+    }
     const inv = this.q.copy(ac.quat).invert();
     // The aircraft's velocity: given, or from how far it has moved.
     const av = this.v;
@@ -472,7 +561,10 @@ class Impacts {
         for (; n >= 1 && hits < 14; n--) {
           let x, y, z, nx, ny, nz;
           if (f.hull) {
-            z = f.hull[0] + R() * (f.hull[1] - f.hull[0]); x = (R() * 2 - 1) * 0.72 * this.station(z)[3]; y = this.hullY(x, z);
+            z = f.hull[0] + R() * (f.hull[1] - f.hull[0]);
+            const st = this.station(z);
+            if (!st) continue;
+            x = (R() * 2 - 1) * 0.72 * st[3]; y = this.hullY(x, z);
             const nn = this.hullNormal(x, z); nx = nn[0]; ny = nn[1]; nz = nn[2];
           } else {
             const a = R(), b = R();
@@ -558,6 +650,12 @@ class Impacts {
     m[o + 3] = ax * r; m[o + 4] = ay * r; m[o + 5] = az * r; m[o + 6] = bx * r; m[o + 7] = by * r; m[o + 8] = bz * r;
     m[o + 9] = 0; m[o + 10] = 0.5 + Math.random() * 0.35; m[o + 11] = Math.random();
   }
+
+  dispose() {
+    this.mesh.geometry.dispose(); this.mesh.material.dispose();
+    this.marks.geometry.dispose(); this.marks.material.dispose();
+    this.group.removeFromParent();
+  }
 }
 
 export class Precip {
@@ -576,15 +674,21 @@ export class Precip {
     g.setIndex(new THREE.BufferAttribute(idx, 1));
     g.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e6);
 
-    // What every field needs to keep out of the aircraft: where it is, how it lies, and the shape of its fuselage.
-    const HN = AIRFRAME_172.hull.length;
+    // What every field needs to keep out of the aircraft and depth-test against scene geometry after clouds.
     this.clip = {
-      uAcOff: { value: new THREE.Vector3() }, uAcInv: { value: new THREE.Matrix3() },
-      uHull: { value: Array.from({ length: HN }, () => new THREE.Vector4()) }, uHull2: { value: Array.from({ length: HN }, () => new THREE.Vector2()) },
-      uHullMax: { value: new THREE.Vector3(-1, 0, 0) },
+      uAcOff: uVal(new THREE.Vector3()), uAcInv: uVal(new THREE.Matrix3()),
+      uHull: uArr(Array.from({ length: HULL_MAX }, () => new THREE.Vector4())),
+      uHull2: uArr(Array.from({ length: HULL_MAX }, () => new THREE.Vector2())),
+      uHullMax: uVal(new THREE.Vector3(-1, 0, 0)),
+      uHullN: uVal(AIRFRAME_172.hull.length),
+      uHullEnd: uVal(AIRFRAME_172.hull[AIRFRAME_172.hull.length - 1][0]),
+      tSceneDepth: uTexDepth(null),
+      uClipNF: uVal(new THREE.Vector2(0.1, 100000)),
     };
+    // Near-camera falling fields live in an overlay scene drawn into hdrRT after clouds composite.
+    this.overlay = new THREE.Scene();
     this.fields = [];
-    const F = (o) => { const f = new Field(scene, g, o, this.clip); this.fields.push(f); return f; };
+    const F = (o) => { const f = new Field(this.overlay, g, o, this.clip); this.fields.push(f); return f; };
     // Rain in two depth layers: fine streaks close by, broad faint ones far off for depth.
     this.rainNear = F({ count: 9000, box: 26, radius: 0.006, fall: 9, shutter: 1 / 42, maxStreak: 4.2, opacity: 0.5, gain: 1.25, near: 0.6 });
     this.rainFar = F({ count: 9000, box: 110, radius: 0.028, fall: 9, shutter: 1 / 30, maxStreak: 9, opacity: 0.24, gain: 1.25, near: 16, order: 4 });
@@ -602,24 +706,21 @@ export class Precip {
     // Vapor: big soft puffs fixed in the air, so they rush past when flying in cloud.
     this.vapor = F({ count: 320, box: 56, radius: 3.6, fall: 0, shutter: 1 / 50, maxStreak: 2.5, opacity: 0.3, core: 0.0, near: 2.5, vary: 1.2, rate: 2.5, order: 3 });
 
-    // Condensation trails: two ribbons of N points each, rebuilt every frame.
-    this.TN = 72;
-    const tn = this.TN * 2, tpos = new Float32Array(tn * 2 * 3), tidx = [];
-    for (let t = 0; t < 2; t++) for (let i = 0; i < this.TN - 1; i++) { const a = (t * this.TN + i) * 2; tidx.push(a, a + 1, a + 2, a + 2, a + 1, a + 3); }
-    const tg = new THREE.BufferGeometry();
-    tg.setAttribute('position', new THREE.BufferAttribute(tpos, 3));
-    tg.setAttribute('aAlpha', new THREE.BufferAttribute(new Float32Array(tn * 2), 1));
-    const ts = new Float32Array(tn * 2); for (let i = 0; i < tn; i++) { ts[i * 2] = -1; ts[i * 2 + 1] = 1; }
-    tg.setAttribute('aSide', new THREE.BufferAttribute(ts, 1));
-    tg.setIndex(tidx);
-    this.trailU = { uColor: { value: new THREE.Color() } };
-    this.trail = new THREE.Mesh(tg, new THREE.ShaderMaterial({ uniforms: this.trailU, vertexShader: TRAIL_VERT, fragmentShader: TRAIL_FRAG, transparent: true, depthWrite: false, side: THREE.DoubleSide }));
-    this.trail.frustumCulled = false; this.trail.renderOrder = 6; this.trail.visible = false;
-    scene.add(this.trail);
-    // Point history: world position (doubles), strength at birth, age.
-    this.tp = [0, 1].map(() => ({ x: new Float64Array(this.TN), y: new Float64Array(this.TN), z: new Float64Array(this.TN), s: new Float32Array(this.TN), age: new Float32Array(this.TN).fill(99), head: 0, lx: 0, ly: 0, lz: 0 }));
+    this.geo = g;
+    // Condensation trails (wingtips) and jet contrails share the same ribbon machinery.
     this.tips = [new THREE.Vector3(-7.95, 1.18, 0.4), new THREE.Vector3(7.95, 1.18, 0.4)];
-    this.contrails = new Contrails(scene);        // (its `sources` are set with the aircraft: a jet's nozzles)
+    this.wingTrails = new RibbonTrail(scene, {
+      ribbons: 2, points: 72, order: 6, life: 2.6, sink: 0.6, step: 2.2, deadAge: 99, deadCut: 90,
+      w0: 0.1, wRate: 0.55, sky: 1.5, sun: 0.3, sources: this.tips,
+      alpha: (k, strength, s, age, life) => (k === 0 ? strength : s) * life * life * 0.5 * (age < 90 ? 1 : 0) * Math.min(1, k / 2),
+    });
+    this.trail = this.wingTrails.mesh;
+    this.contrails = new RibbonTrail(scene, {
+      ribbons: 4, points: 150, order: 5, life: 55, sink: 0.3, deadAge: 999, deadCut: 900,
+      stepFn: (ac) => Math.max(8, (ac.tas || 0) * 0.3), resetDist: (step) => 40 * step,
+      w0: 0.7, wRate: 0.38, sky: 1.6, sun: 0.55,
+      alpha: (k, _str, s, age, life) => (k === 0 ? 0 : s) * Math.pow(life, 1.3) * 0.62 * THREE.MathUtils.smoothstep(age, 0.12, 0.5),
+    });
 
     // Lightning: up to 700 camera-facing segments, additive and far brighter than white.
     this.BMAX = 700;
@@ -632,8 +733,8 @@ export class Precip {
     bg.setAttribute('aEnd', new THREE.BufferAttribute(be, 1));
     bg.setAttribute('aInt', new THREE.BufferAttribute(new Float32Array(this.BMAX * 4), 1));
     bg.setIndex(new THREE.BufferAttribute(bi, 1));
-    this.boltU = { uColor: { value: new THREE.Color(0.72, 0.8, 1.0) }, uGain: { value: 0 }, uWidth: { value: 1.6 }, uPixel: { value: 0.001 } };
-    this.bolt = new THREE.Mesh(bg, new THREE.ShaderMaterial({ uniforms: this.boltU, vertexShader: BOLT_VERT, fragmentShader: BOLT_FRAG, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide, fog: false }));
+    this.boltU = { uColor: uVal(new THREE.Color(0.72, 0.8, 1.0)), uGain: uVal(0), uWidth: uVal(1.6), uPixel: uVal(0.001) };
+    this.bolt = new THREE.Mesh(bg, makeBoltMaterial(this.boltU));
     this.bolt.frustumCulled = false; this.bolt.visible = false; this.bolt.renderOrder = 7;
     scene.add(this.bolt);
     this.strokes = []; this.boltAge = 99; this.flash = 0; this.glow = 0;
@@ -645,16 +746,21 @@ export class Precip {
   /** Tell the weather the shape of the aircraft (see AIRFRAME_172): what precipitation is kept out of, and what hail strikes. */
   setAirframe(A) {
     this.airframe = A;
-    const H = A.hull, c = this.clip;
-    if (c.uHull.value.length !== H.length) {
-      c.uHull.value = Array.from({ length: H.length }, () => new THREE.Vector4()); c.uHull2.value = Array.from({ length: H.length }, () => new THREE.Vector2());
-      for (const f of this.fields) { f.mesh.material.defines.HULL_N = H.length; f.mesh.material.needsUpdate = true; }
-    }
+    const H = A.hull, c = this.clip, n = Math.min(H.length, HULL_MAX);
     let w = 0, top = -9, bot = 9;
-    H.forEach((s, i) => {
-      c.uHull.value[i].set(s[0], s[1] + HULL_PAD, s[2] - HULL_PAD, s[3] + HULL_PAD); c.uHull2.value[i].set(s[4], s[5]);
+    for (let i = 0; i < n; i++) {
+      const s = H[i];
+      c.uHull.array[i].set(s[0], s[1] + HULL_PAD, s[2] - HULL_PAD, s[3] + HULL_PAD);
+      c.uHull2.array[i].set(s[4], s[5]);
       w = Math.max(w, s[3] + HULL_PAD); top = Math.max(top, s[1] + HULL_PAD); bot = Math.min(bot, s[2] - HULL_PAD);
-    });
+    }
+    const last = H[n - 1];
+    for (let i = n; i < HULL_MAX; i++) {
+      c.uHull.array[i].set(last[0], last[1] + HULL_PAD, last[2] - HULL_PAD, last[3] + HULL_PAD);
+      c.uHull2.array[i].set(last[4], last[5]);
+    }
+    c.uHullN.value = n;
+    c.uHullEnd.value = last[0];
     this.hullMax = [w, top, bot];
     this.impacts.setAirframe(A);
   }
@@ -733,45 +839,8 @@ export class Precip {
     // Tip vortices condense when the air is near saturation, sooner the harder the wing is working.
     let strength = THREE.MathUtils.smoothstep(humid + Math.max(0, g - 1.15) * 0.45, 0.42, 0.95) * THREE.MathUtils.smoothstep(tas, 32, 50);
     if (ac.onGround) strength = 0;
-    const pos = this.trail.geometry.attributes.position, al = this.trail.geometry.attributes.aAlpha;
-    const tip = this._tip || (this._tip = new THREE.Vector3()), side = this._side || (this._side = new THREE.Vector3()), tan = this._tan || (this._tan = new THREE.Vector3()), toCam = this._toCam || (this._toCam = new THREE.Vector3());
-    let any = false;
-    const LIFE = 2.6;
-    for (let t = 0; t < 2; t++) {
-      const P = this.tp[t], N = this.TN;
-      tip.copy(this.tips[t]).applyQuaternion(ac.quat).add(ac.pos);
-      for (let i = 0; i < N; i++) { P.age[i] += dt; P.x[i] += wind.x * dt; P.y[i] += (wind.y - 0.6) * dt; P.z[i] += wind.z * dt; }
-      const moved = Math.hypot(tip.x - P.lx, tip.y - P.ly, tip.z - P.lz);
-      if (moved > 60) P.age.fill(99);                         // the aircraft was repositioned: drop the old trail
-      // Lay a new point every few meters of travel.
-      if (moved > 2.2) {
-        P.head = (P.head + 1) % N;
-        P.x[P.head] = tip.x; P.y[P.head] = tip.y; P.z[P.head] = tip.z; P.s[P.head] = strength; P.age[P.head] = 0;
-        P.lx = tip.x; P.ly = tip.y; P.lz = tip.z;
-      }
-      // Newest point follows the wingtip exactly so the ribbon stays attached.
-      for (let k = 0; k < N; k++) {
-        const i = (P.head - k + N) % N, j = (P.head - Math.min(k + 1, N - 1) + N) % N, o = (t * N + k) * 2;
-        const dead = k > 0 && P.age[i] > 90;                    // unused slots collapse onto the wingtip
-        const x = k === 0 || dead ? tip.x : P.x[i], y = k === 0 || dead ? tip.y : P.y[i], z = k === 0 || dead ? tip.z : P.z[i];
-        const age = k === 0 ? 0 : P.age[i], life = Math.max(0, 1 - age / LIFE);
-        const a = (k === 0 ? strength : P.s[i]) * life * life * 0.5 * (age < 90 ? 1 : 0) * Math.min(1, k / 2);
-        if (a > 0.004) any = true;
-        tan.set(P.x[j] - x, P.y[j] - y, P.z[j] - z);
-        toCam.set(camPos.x - x, camPos.y - y, camPos.z - z);
-        side.crossVectors(tan, toCam);
-        const sl = side.length();
-        if (sl > 1e-6) side.multiplyScalar((0.1 + age * 0.55) / sl); else side.set(0, 0, 0);
-        pos.setXYZ(o, x - ac.pos.x - side.x, y - ac.pos.y - side.y, z - ac.pos.z - side.z);
-        pos.setXYZ(o + 1, x - ac.pos.x + side.x, y - ac.pos.y + side.y, z - ac.pos.z + side.z);
-        al.setX(o, a); al.setX(o + 1, a);
-      }
-    }
-    this.trail.visible = any;
-    if (!any) return;
-    pos.needsUpdate = true; al.needsUpdate = true;
-    this.trail.position.copy(ac.pos);
-    this.trailU.uColor.value.copy(ENV.uAmbSky.value).multiplyScalar(1.5).add(this.tmp.copy(ENV.uSunCol.value).multiplyScalar(0.3)).addScalar(0.02);
+    this.wingTrails.sources = this.tips;
+    this.wingTrails.update(dt, ac, strength, wind, camPos);
   }
 
   updateLightning(dt, camera) {
@@ -797,7 +866,7 @@ export class Precip {
     for (let i = 0, t = 0; i < n; i++) { this.strokes.push({ t, i: i === 0 ? 1 : 0.35 + Math.random() * 0.55 }); t += 0.045 + Math.random() * 0.09; }
     this.boltAge = 0;
     if (!f.ground) { this.bolt.visible = false; return; }
-    const rnd = Math.random, seg = [], top = f.y - groundY;
+    const rnd = Math.random, seg = [], top = Math.max(400, f.y - groundY);
     const end = [(rnd() - 0.5) * top * 0.5, 0, (rnd() - 0.5) * top * 0.5];
     channel(seg, [0, top, 0], end, 7, 0.22, 1, rnd);
     // Branches fork off the main channel and die out before reaching the ground.
@@ -829,5 +898,39 @@ export class Precip {
     g.setDrawRange(0, count * 6);
     this.bolt.position.set(f.x, groundY, f.z);
     this.bolt.visible = true;
+  }
+
+  /** Draw active near-camera precipitation fields into hdrRT after clouds composite (depth-occluded by sceneRT). */
+  renderOverlay(renderer, camera, hdrRT, sceneDepth) {
+    let any = false;
+    for (let i = 0; i < this.fields.length; i++) if (this.fields[i].mesh.visible) { any = true; break; }
+    if (!any) return;
+    this.clip.tSceneDepth.value = sceneDepth;
+    this.clip.uClipNF.value.set(camera.near, camera.far);
+    const prevRT = renderer.getRenderTarget(), prevAuto = renderer.autoClear, prevShadow = renderer.shadowMap.autoUpdate;
+    renderer.autoClear = false;
+    renderer.shadowMap.autoUpdate = false;
+    renderer.setRenderTarget(hdrRT);
+    try { renderer.render(this.overlay, camera); }
+    finally {
+      renderer.setRenderTarget(prevRT);
+      renderer.autoClear = prevAuto;
+      renderer.shadowMap.autoUpdate = prevShadow;
+    }
+  }
+
+  dispose() {
+    for (const f of this.fields) {
+      f.mesh.geometry.attributes = {};
+      f.mesh.geometry.index = null;
+      f.mesh.geometry.dispose();
+      f.mesh.material.dispose();
+      f.mesh.removeFromParent();
+    }
+    this.geo?.dispose();
+    this.impacts.dispose();
+    this.wingTrails.dispose();
+    this.contrails.dispose();
+    this.bolt.geometry.dispose(); this.bolt.material.dispose(); this.bolt.removeFromParent();
   }
 }

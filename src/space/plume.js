@@ -19,7 +19,9 @@
 // Brightness is in the game's HDR units (the frame is half-float, bloomed and tone mapped): PLUME_TUNING
 // holds the peak radiance of each propellant's flame and one master gain; they can be changed at run time.
 
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import * as TSL from 'three/tsl';
+import { uVal, uArr, uTex, tslMaterial } from '../render/tsl.js';
 import { SmokeField, SMOKE_QUALITY, SMOKE_TUNING } from './fx-smoke.js';
 import { LaunchSmoke, TRAIL_TUNING } from './fx-launch.js';
 
@@ -70,86 +72,124 @@ function noiseTexture() {
 
 // ---------------------------------------------------------------- the flame
 
-const PLUME_VS = /* glsl */`
-attribute vec3 iPos;       // nozzle exit center (root coordinates), or the cluster's center
-attribute vec4 iParam;     // radius at the exit, kind (0 jet, 1 cluster core, 2 cluster shell), seed
-uniform float uTime, uThrottle, uW, uRag;
-uniform float uLen[3], uSpread[3], uTaper[3];
-varying float vT, vAng, vKind, vSeed, vLenR;
-varying vec3 vN, vView, vAxis;
-void main() {
-  float t = position.y, kind = iParam.y, r0 = iParam.x;
-  int k = int(kind + 0.5);
-  float len = uLen[k] * (k == 0 ? r0 : 1.0);
-  float open = (1.0 - exp(-3.2 * t)) / 0.9592;                       // quick at the lip, then steadier: the bell
-  float close = 1.0 - uTaper[k] * smoothstep(0.5, 1.0, t);
-  float r = r0 * (1.0 + uSpread[k] * open) * close;
-  float dr = r0 * uSpread[k] * 3.2 * exp(-3.2 * t) / 0.9592;
-  float a = uv.x * 6.2831853;
-  // the wall billows more the farther it is from the nozzle
-  float wob = sin(a * 3.0 + t * 37.0 - uTime * 9.0 + iParam.z * 6.0) + 0.6 * sin(a * 5.0 - t * 61.0 + uTime * 14.0 + iParam.z * 11.0);
-  r *= 1.0 + wob * t * (k == 0 ? 0.035 : 0.06 * uRag) * (1.0 - 0.75 * uW);
-  vec3 radial = vec3(position.x, 0.0, position.z);
-  vec3 p = iPos + radial * r - vec3(0.0, t * len, 0.0);
-  if (k > 0) p.xz += vec2(sin(t * 5.0 - uTime * 2.9), cos(t * 4.3 - uTime * 2.3)) * t * t * r0 * 0.3 * uRag;
-  vec3 n = normalize(radial * len + vec3(0.0, dr, 0.0));
-  vec4 mv = modelViewMatrix * vec4(p, 1.0);
-  vN = normalMatrix * n; vView = -mv.xyz; vAxis = normalMatrix * vec3(0.0, -1.0, 0.0);
-  vT = t; vAng = uv.x; vKind = kind; vSeed = iParam.z; vLenR = len / max(r0, 0.01);
-  gl_Position = projectionMatrix * mv;
-}`;
+function createPlumeMaterial(U) {
+  const iPos = TSL.attribute('iPos', 'vec3');
+  const iParam = TSL.attribute('iParam', 'vec4');
+  const pos = TSL.positionLocal;
+  const uvAttr = TSL.uv();
 
-const PLUME_FS = /* glsl */`
-uniform sampler2D uNoise;
-uniform vec3 uCore, uMid, uTail;
-uniform float uTime, uW, uDiamond, uFilm, uOpacity, uWhite;
-uniform float uGain[3], uEdge[3], uFadeIn[3];
-varying float vT, vAng, vKind, vSeed, vLenR;
-varying vec3 vN, vView, vAxis;
-void main() {
-  int k = int(vKind + 0.5);
-  vec3 N = normalize(vN), V = normalize(vView);
-  float ndv = abs(dot(N, V)), axial = abs(dot(V, normalize(vAxis)));
-  float ax4 = axial * axial; ax4 *= ax4;
-  // depth of gas along the line of sight: deep through the middle, nothing at the limb
-  float body = pow(max(ndv, 1e-4), uEdge[k]);
-  body = mix(body, 0.5, ax4);
-  float t = vT;
-  // noise carried down the flow
-  float fast = k == 0 ? 2.6 : 0.9;
-  vec2 q = vec2(vAng * (k == 0 ? 2.0 : 3.0) + vSeed, t * (k == 0 ? 1.2 : 2.6) - uTime * fast);
-  float n1 = texture2D(uNoise, q).r, n2 = texture2D(uNoise, q * vec2(2.0, 2.7) + vec2(0.37, -uTime * 0.7)).g;
-  float n = n1 * 0.62 + n2 * 0.38;
-  float streak = texture2D(uNoise, vec2(vAng * 5.0 + vSeed, t * 0.35 - uTime * 0.12)).g;
-  // along the flame: in after the lip, out in ragged wisps at the tail
-  float fadeIn = smoothstep(uFadeIn[k] * 0.45, uFadeIn[k] * 1.6 + 0.004, t);
-  float wisp = smoothstep(0.0, 0.45, n + (0.82 - t) * 1.7);
-  float along = (k == 0 ? pow(max(1.0 - t, 0.0), 1.3) : mix(exp(-2.4 * t), exp(-4.5 * t) + 0.12, uW)) * (1.0 - smoothstep(0.86, 1.0, t));
-  // turbulence in stops of brightness, rougher toward the tail and in the outer shell
-  float rough = exp2((n - 0.5) * (1.2 + 3.2 * t + (k == 2 ? 1.5 : 0.0)) * (1.0 - 0.55 * uW));
-  float I = uGain[k] * along * fadeIn * wisp * rough * body * mix(1.0, 0.55 + 0.9 * streak, uW);
-  // color: the limb takes the cool edge color near the nozzle and the tail color far down; the hot, deep middle goes to the core color
-  float heat = clamp(body * along * 1.3, 0.0, 1.0) * (k == 2 ? 0.4 : 1.0);
-  vec3 c = mix(mix(uMid, uTail, smoothstep(0.12, 0.7, t)), uCore, smoothstep(0.2, 0.85, heat));
-  c = mix(c, vec3(1.0), uWhite * smoothstep(0.6, 1.0, heat));
-  c = mix(c, vec3(dot(c, vec3(0.4)) + 0.25), 0.5 * uW);                 // thin gas glows paler
-  vec3 rgb = c * I;
-  float alpha = uOpacity * body * fadeIn * wisp * (1.0 - smoothstep(0.5, 0.95, t)) * (1.0 - uW) * (k == 2 ? 0.3 : 1.0);
-  if (k == 0) {
-    // shock diamonds down each jet, strongest where the air still squeezes it
-    float d = t * vLenR / 4.6, rho = sqrt(max(0.0, 1.0 - ndv * ndv));
-    float wd = 0.8 * abs(cos(3.14159 * d));
-    float dia = smoothstep(wd + 0.14, wd - 0.1, rho) * exp(-d * 0.42) * step(0.12, d);
-    rgb += (c * 0.6 + vec3(0.9, 0.75, 0.7)) * uGain[0] * 1.6 * dia * uDiamond * (1.0 - ax4) * (0.85 + 0.3 * n);
-    // an F-1's turbine exhaust lines the nozzle wall and leaves it as a dark, sooty sleeve before it lights
-    float film = uFilm * (1.0 - smoothstep(0.07, 0.17, t + (n - 0.5) * 0.06));
-    rgb = mix(rgb, vec3(0.5, 0.13, 0.03) * (0.25 + 0.6 * n) * body, film * 0.96);
-    alpha = max(alpha, film * 0.9 * pow(max(ndv, 1e-4), 0.35));
-  }
-  gl_FragColor = vec4(rgb, clamp(alpha, 0.0, 1.0));
-  #include <tonemapping_fragment>
-  #include <colorspace_fragment>
-}`;
+  const t = pos.y;
+  const kind = iParam.y;
+  const r0 = iParam.x;
+  const kV = TSL.int(kind.add(0.5));
+  const isJetV = kV.equal(0);
+  const len = U.uLen.element(kV).mul(TSL.select(isJetV, r0, TSL.float(1.0)));
+  const open = TSL.float(1.0).sub(TSL.exp(t.mul(-3.2))).div(0.9592);
+  const close = TSL.float(1.0).sub(U.uTaper.element(kV).mul(TSL.smoothstep(0.5, 1.0, t)));
+  const spreadK = U.uSpread.element(kV);
+  const a = uvAttr.x.mul(6.2831853);
+  const wob = TSL.sin(a.mul(3.0).add(t.mul(37.0)).sub(U.uTime.mul(9.0)).add(iParam.z.mul(6.0)))
+    .add(TSL.sin(a.mul(5.0).sub(t.mul(61.0)).add(U.uTime.mul(14.0)).add(iParam.z.mul(11.0))).mul(0.6));
+  const wobScale = TSL.select(isJetV, TSL.float(0.035), U.uRag.mul(0.06));
+  const r = r0.mul(TSL.float(1.0).add(spreadK.mul(open))).mul(close)
+    .mul(TSL.float(1.0).add(wob.mul(t).mul(wobScale).mul(TSL.float(1.0).sub(U.uW.mul(0.75)))));
+  const dr = r0.mul(spreadK).mul(3.2).mul(TSL.exp(t.mul(-3.2))).div(0.9592);
+  const radial = TSL.vec3(pos.x, 0.0, pos.z);
+  const sway = TSL.select(
+    kV.greaterThan(0),
+    TSL.vec2(TSL.sin(t.mul(5.0).sub(U.uTime.mul(2.9))), TSL.cos(t.mul(4.3).sub(U.uTime.mul(2.3)))).mul(t).mul(t).mul(r0).mul(0.3).mul(U.uRag),
+    TSL.vec2(0.0)
+  );
+  const p = iPos.add(radial.mul(r)).sub(TSL.vec3(0.0, t.mul(len), 0.0)).add(TSL.vec3(sway.x, 0.0, sway.y));
+  const nLocal = TSL.normalize(radial.mul(len).add(TSL.vec3(0.0, dr, 0.0)));
+  const mv = TSL.modelViewMatrix.mul(TSL.vec4(p, 1.0));
+
+  const vN = TSL.varying(TSL.transformNormalToView(nLocal), 'vPlumeN');
+  const vView = TSL.varying(mv.xyz.negate(), 'vPlumeView');
+  const vAxis = TSL.varying(TSL.transformNormalToView(TSL.vec3(0.0, -1.0, 0.0)), 'vPlumeAxis');
+  const vT = TSL.varying(t, 'vPlumeT');
+  const vAng = TSL.varying(uvAttr.x, 'vPlumeAng');
+  const vKind = TSL.varying(kind, 'vPlumeKind');
+  const vSeed = TSL.varying(iParam.z, 'vPlumeSeed');
+  const vLenR = TSL.varying(len.div(TSL.max(r0, 0.01)), 'vPlumeLenR');
+
+  const frag = TSL.Fn(() => {
+    const k = TSL.int(vKind.add(0.5));
+    const isJet = k.equal(0);
+    const isShell = k.equal(2);
+    const N = TSL.normalize(vN), V = TSL.normalize(vView);
+    const ndv = TSL.abs(TSL.dot(N, V));
+    const axial = TSL.abs(TSL.dot(V, TSL.normalize(vAxis)));
+    const ax2 = axial.mul(axial);
+    const ax4 = ax2.mul(ax2);
+    const body = TSL.mix(TSL.max(ndv, 1e-4).pow(U.uEdge.element(k)), 0.5, ax4);
+    const tf = vT;
+    const fast = TSL.select(isJet, TSL.float(2.6), TSL.float(0.9));
+    const q = TSL.vec2(
+      vAng.mul(TSL.select(isJet, TSL.float(2.0), TSL.float(3.0))).add(vSeed),
+      tf.mul(TSL.select(isJet, TSL.float(1.2), TSL.float(2.6))).sub(U.uTime.mul(fast))
+    );
+    const n1 = U.uNoise.sample(q).r;
+    const n2 = U.uNoise.sample(q.mul(TSL.vec2(2.0, 2.7)).add(TSL.vec2(0.37, U.uTime.mul(-0.7)))).g;
+    const n = n1.mul(0.62).add(n2.mul(0.38));
+    const streak = U.uNoise.sample(TSL.vec2(vAng.mul(5.0).add(vSeed), tf.mul(0.35).sub(U.uTime.mul(0.12)))).g;
+
+    const fadeInK = U.uFadeIn.element(k);
+    const fadeIn = TSL.smoothstep(fadeInK.mul(0.45), fadeInK.mul(1.6).add(0.004), tf);
+    const wisp = TSL.smoothstep(0.0, 0.45, n.add(TSL.float(0.82).sub(tf).mul(1.7)));
+    const along = TSL.select(
+      isJet,
+      TSL.max(TSL.float(1.0).sub(tf), 0.0).pow(1.3),
+      TSL.mix(TSL.exp(tf.mul(-2.4)), TSL.exp(tf.mul(-4.5)).add(0.12), U.uW)
+    ).mul(TSL.float(1.0).sub(TSL.smoothstep(0.86, 1.0, tf)));
+    const rough = TSL.exp2(
+      n.sub(0.5).mul(TSL.float(1.2).add(tf.mul(3.2)).add(TSL.select(isShell, TSL.float(1.5), TSL.float(0.0)))).mul(TSL.float(1.0).sub(U.uW.mul(0.55)))
+    );
+    const I = U.uGain.element(k).mul(along).mul(fadeIn).mul(wisp).mul(rough).mul(body)
+      .mul(TSL.mix(1.0, TSL.float(0.55).add(streak.mul(0.9)), U.uW));
+    const heat = TSL.clamp(body.mul(along).mul(1.3), 0.0, 1.0).mul(TSL.select(isShell, TSL.float(0.4), TSL.float(1.0)));
+    const c = TSL.mix(TSL.mix(U.uMid, U.uTail, TSL.smoothstep(0.12, 0.7, tf)), U.uCore, TSL.smoothstep(0.2, 0.85, heat)).toVar();
+    c.assign(TSL.mix(c, TSL.vec3(1.0), U.uWhite.mul(TSL.smoothstep(0.6, 1.0, heat))));
+    c.assign(TSL.mix(c, TSL.vec3(TSL.dot(c, TSL.vec3(0.4)).add(0.25)), U.uW.mul(0.5)));
+
+    const rgb = c.mul(I).toVar();
+    const alpha = U.uOpacity.mul(body).mul(fadeIn).mul(wisp)
+      .mul(TSL.float(1.0).sub(TSL.smoothstep(0.5, 0.95, tf)))
+      .mul(TSL.float(1.0).sub(U.uW))
+      .mul(TSL.select(isShell, TSL.float(0.3), TSL.float(1.0))).toVar();
+
+    TSL.If(isJet, () => {
+      const d = tf.mul(vLenR).div(4.6);
+      const rho = TSL.sqrt(TSL.max(0.0, TSL.float(1.0).sub(ndv.mul(ndv))));
+      const wd = TSL.abs(TSL.cos(d.mul(3.14159))).mul(0.8);
+      const dia = TSL.smoothstep(wd.add(0.14), wd.sub(0.1), rho).mul(TSL.exp(d.mul(-0.42))).mul(TSL.step(0.12, d));
+      rgb.addAssign(
+        c.mul(0.6).add(TSL.vec3(0.9, 0.75, 0.7))
+          .mul(U.uGain.element(0)).mul(1.6).mul(dia).mul(U.uDiamond).mul(TSL.float(1.0).sub(ax4)).mul(TSL.float(0.85).add(n.mul(0.3)))
+      );
+      const film = U.uFilm.mul(TSL.float(1.0).sub(TSL.smoothstep(0.07, 0.17, tf.add(n.sub(0.5).mul(0.06)))));
+      rgb.assign(TSL.mix(rgb, TSL.vec3(0.5, 0.13, 0.03).mul(TSL.float(0.25).add(n.mul(0.6))).mul(body), film.mul(0.96)));
+      alpha.assign(TSL.max(alpha, film.mul(0.9).mul(TSL.max(ndv, 1e-4).pow(0.35))));
+    });
+
+    return TSL.vec4(rgb, TSL.clamp(alpha, 0.0, 1.0));
+  })();
+
+  const mat = tslMaterial({
+    vertexNode: TSL.cameraProjectionMatrix.mul(mv),
+    fragmentNode: frag,
+    transparent: true,
+    depthWrite: false,
+    fog: false,
+    side: THREE.DoubleSide,
+    blending: THREE.CustomBlending,
+    blendEquation: THREE.AddEquation,
+    blendSrc: THREE.OneFactor,
+    blendDst: THREE.OneMinusSrcAlphaFactor,
+  });
+  mat.uniforms = U;
+  return mat;
+}
 
 function tubeGeometry(around, along) {
   const pos = [], uv = [], idx = [];
@@ -174,24 +214,20 @@ export class Plume {
     geo.setAttribute('iPos', this.iPos); geo.setAttribute('iParam', this.iParam);
     geo.instanceCount = 0;
     this.uniforms = {
-      uNoise: { value: noiseTexture() }, uTime: { value: 0 }, uThrottle: { value: 0 }, uW: { value: 0 }, uRag: { value: 1 },
-      uCore: { value: new THREE.Vector3() }, uMid: { value: new THREE.Vector3() }, uTail: { value: new THREE.Vector3() },
-      uDiamond: { value: 0 }, uFilm: { value: 0 }, uOpacity: { value: 0 }, uWhite: { value: 0 },
-      uLen: { value: [1, 1, 1] }, uSpread: { value: [0, 0, 0] }, uTaper: { value: [0, 0, 0] },
-      uGain: { value: [0, 0, 0] }, uEdge: { value: [1, 1, 1] }, uFadeIn: { value: [0, 0, 0] },
+      uNoise: uTex(noiseTexture()), uTime: uVal(0), uThrottle: uVal(0), uW: uVal(0), uRag: uVal(1),
+      uCore: uVal(new THREE.Vector3()), uMid: uVal(new THREE.Vector3()), uTail: uVal(new THREE.Vector3()),
+      uDiamond: uVal(0), uFilm: uVal(0), uOpacity: uVal(0), uWhite: uVal(0),
+      uLen: uArr([1, 1, 1]), uSpread: uArr([0, 0, 0]), uTaper: uArr([0, 0, 0]),
+      uGain: uArr([0, 0, 0]), uEdge: uArr([1, 1, 1]), uFadeIn: uArr([0, 0, 0]),
     };
-    this.material = new THREE.ShaderMaterial({
-      uniforms: this.uniforms, vertexShader: PLUME_VS, fragmentShader: PLUME_FS,
-      transparent: true, depthWrite: false, fog: false, side: THREE.DoubleSide,
-      blending: THREE.CustomBlending, blendEquation: THREE.AddEquation, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,
-    });
+    this.material = createPlumeMaterial(this.uniforms);
     this.mesh = new THREE.Mesh(geo, this.material);
     this.mesh.frustumCulled = false; this.mesh.renderOrder = 10; this.mesh.visible = false;
     this.group.add(this.mesh);
     // The flame as a lamp: it lights the vehicle's own skirt and whatever it comes down beside (plain by day close to, everything at night).
     this.lamp = new THREE.PointLight(0xffffff, 0, 0, 2); this.lamp.castShadow = false; this.group.add(this.lamp);
     this.cy = 0;
-    this.level = 0; this.key = ''; this.clusterR = 1; this.time = 0;
+    this.level = 0; this._n = -1; this._r = 0; this._radii = null; this._nx = NaN; this._ny = NaN; this._nz = NaN; this.clusterR = 1; this.time = 0;
     /** Length of the visible flame in meters, for cameras and lights (updated every frame). */
     this.length = 0;
     /** Rough radiance and color of the flame as a light source: multiply for a PointLight under the vehicle. */
@@ -220,9 +256,13 @@ export class Plume {
   }
 
   update(dt, s) {
-    const nozzles = s.nozzles || [], radius = s.nozzleRadius || 1;
-    const key = nozzles.length ? `${nozzles.length}:${nozzles[0].x.toFixed(2)},${nozzles[0].y.toFixed(2)},${nozzles[0].z.toFixed(2)}:${radius}` : '';
-    if (key !== this.key) { this.key = key; if (nozzles.length) this._layout(nozzles, radius, s.nozzleRadii); this.level = 0; }
+    const nozzles = s.nozzles || [], n = nozzles.length, radius = s.nozzleRadius || 1, radii = s.nozzleRadii || null;
+    const x0 = n ? nozzles[0].x : 0, y0 = n ? nozzles[0].y : 0, z0 = n ? nozzles[0].z : 0;
+    if (n !== this._n || radius !== this._r || radii !== this._radii || (n && (Math.abs(x0 - this._nx) > 1e-3 || Math.abs(y0 - this._ny) > 1e-3 || Math.abs(z0 - this._nz) > 1e-3))) {
+      this._n = n; this._r = radius; this._radii = radii; this._nx = x0; this._ny = y0; this._nz = z0;
+      if (n) this._layout(nozzles, radius, radii);
+      this.level = 0;
+    }
     const want = nozzles.length ? Math.max(0, Math.min(1, s.throttle || 0)) : 0;
     this.level += (want - this.level) * (dt > 0 ? 1 - Math.exp(-dt * 5) : 1);
     const th = this.level, U = this.uniforms;
@@ -236,16 +276,16 @@ export class Plume {
     U.uCore.value.fromArray(L.core); U.uMid.value.fromArray(L.mid); U.uTail.value.fromArray(L.tail);
     U.uDiamond.value = L.diamond * (1 - w) * (1 - w) * Math.min(1, p * 3); U.uFilm.value = L.film * (1 - w); U.uOpacity.value = L.opacity; U.uWhite.value = L.white;
     const lenJet = L.jet * push * (1 + 1.3 * w), lenCore = L.len * R * push * (1 + 1.5 * w) * (this.single ? 1.6 : 1);
-    U.uLen.value[0] = lenJet; U.uLen.value[1] = lenCore; U.uLen.value[2] = lenCore * 1.15;
+    U.uLen.array[0] = lenJet; U.uLen.array[1] = lenCore; U.uLen.array[2] = lenCore * 1.15;
     const sp = L.spread || 1, tp = L.taper ?? 1;
-    U.uSpread.value[0] = 0.45 + 9 * w * w; U.uSpread.value[1] = 0.42 * sp + 9 * Math.pow(w, 1.6); U.uSpread.value[2] = 0.75 * sp + 22 * Math.pow(w, 1.4);
-    U.uTaper.value[0] = 0.55 * (1 - w); U.uTaper.value[1] = 0.78 * tp * (1 - w); U.uTaper.value[2] = 0.7 * tp * (1 - w);
+    U.uSpread.array[0] = 0.45 + 9 * w * w; U.uSpread.array[1] = 0.42 * sp + 9 * Math.pow(w, 1.6); U.uSpread.array[2] = 0.75 * sp + 22 * Math.pow(w, 1.4);
+    U.uTaper.array[0] = 0.55 * (1 - w); U.uTaper.array[1] = 0.78 * tp * (1 - w); U.uTaper.array[2] = 0.7 * tp * (1 - w);
     U.uRag.value = 1 + ((L.rag || 1) - 1) * (1 - w);
     // many jets overlap along the eye's line: share the light out
-    U.uGain.value[0] = gain * (1 - 0.82 * w) * Math.min(1, 2.6 / (this.mesh.geometry.instanceCount - 2));
-    U.uGain.value[1] = gain * 0.8 * (1 - 0.9 * w) * (this.single ? 0.5 : 1); U.uGain.value[2] = gain * 0.12 * (1 - 0.8 * w);
-    U.uEdge.value[0] = 1.8; U.uEdge.value[1] = 3.0 - 1.9 * w; U.uEdge.value[2] = 1.6;
-    U.uFadeIn.value[0] = 0.004; U.uFadeIn.value[1] = this.single ? 0.01 : 0.07 * (1 - w) + 0.004; U.uFadeIn.value[2] = this.single ? 0.01 : 0.1 * (1 - w) + 0.004;
+    U.uGain.array[0] = gain * (1 - 0.82 * w) * Math.min(1, 2.6 / (this.mesh.geometry.instanceCount - 2));
+    U.uGain.array[1] = gain * 0.8 * (1 - 0.9 * w) * (this.single ? 0.5 : 1); U.uGain.array[2] = gain * 0.12 * (1 - 0.8 * w);
+    U.uEdge.array[0] = 1.8; U.uEdge.array[1] = 3.0 - 1.9 * w; U.uEdge.array[2] = 1.6;
+    U.uFadeIn.array[0] = 0.004; U.uFadeIn.array[1] = this.single ? 0.01 : 0.07 * (1 - w) + 0.004; U.uFadeIn.array[2] = this.single ? 0.01 : 0.1 * (1 - w) + 0.004;
     this.length = lenCore * 0.9;
     this.light.color.setRGB(L.mid[0], L.mid[1], L.mid[2]); this.light.power = gain * (1 - 0.8 * w);
     this.lamp.color.setRGB((L.core[0] + L.tail[0]) / 2, (L.core[1] + L.tail[1]) / 2, (L.core[2] + L.tail[2]) / 2);

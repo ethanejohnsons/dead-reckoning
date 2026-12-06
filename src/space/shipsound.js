@@ -15,19 +15,20 @@
 // chase view is the same sound held back and duller; a camera left in the ship's path hears it swell as it
 // passes. Everything goes into the game's master bus (core/audio.js: Sound.sum), as the rocket's sounds do.
 
+import { clamp } from '../core/noise.js';
+
 const URL_BASE = `${import.meta.env.BASE_URL}audio/`;
 const dB = (d) => Math.pow(10, d / 20);
-const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
 
 /** The mix, in one place: each layer's level at its fullest, from the bridge. */
 export const SHIP_MIX = { hum: dB(-4), impulse: dB(0), warp: dB(1), warpFifth: dB(-7), spool: dB(7), boom: dB(6), boomLow: dB(3), chase: 0.7, flyby: 0.75 };
 
 export class ShipSound {
-  constructor() { this.ctx = null; this.ready = false; this.loading = false; this.state = {}; }
+  constructor() { this.ctx = null; this.ready = false; this.loading = false; this.loopsOn = false; this.retryAt = 0; this.state = {}; }
 
   /** Build on the game's audio context once it exists (it is made at the first Fly click), and load the recordings. */
   attach(sound) {
-    if (this.ctx || this.loading || !sound?.ctx || !sound.sum) return;
+    if (this.ctx || this.loading || !sound?.ctx || !sound.sum || performance.now() < this.retryAt) return;
     const ctx = this.ctx = sound.ctx;
     const gain = (v = 0) => { const g = ctx.createGain(); g.gain.value = v; return g; };
     const filter = (type, f, q = 0.707) => { const b = ctx.createBiquadFilter(); b.type = type; b.frequency.value = f; b.Q.value = q; return b; };
@@ -39,14 +40,21 @@ export class ShipSound {
     this.impulseLp.connect(this.gImpulse); this.gImpulse.connect(this.tone);
     this.gShots.connect(this.out);                                                    // (the jump is heard in full whatever the view)
     this.loading = true;
-    this.load().then(() => { this.ready = true; this.startLoops(); }).catch((e) => console.warn('The starship\'s sounds did not load:', e.message)).finally(() => { this.loading = false; });
+    this.load().then(() => { this.ready = true; }).catch((e) => {
+      console.warn('The starship\'s sounds did not load:', e.message);
+      this.out?.disconnect(); this.ctx = null; this.retryAt = performance.now() + 15000;
+    }).finally(() => { this.loading = false; });
   }
 
   async load() {
-    const man = await (await fetch(`${URL_BASE}ship.json`)).json();
+    const r0 = await fetch(`${URL_BASE}ship.json`);
+    if (!r0.ok) throw new Error(`HTTP ${r0.status}`);
+    const man = await r0.json();
     this.info = man.sounds; this.buf = {};
     await Promise.all(Object.entries(man.sounds).map(async ([k, v]) => {
-      const data = await (await fetch(URL_BASE + v.file)).arrayBuffer();
+      const f = await fetch(URL_BASE + v.file);
+      if (!f.ok) throw new Error(`HTTP ${f.status} for ${v.file}`);
+      const data = await f.arrayBuffer();
       this.buf[k] = await new Promise((res, rej) => { const p = this.ctx.decodeAudioData(data, res, rej); if (p && p.catch) p.catch(rej); });
     }));
     // The spool-up backward: the same motor winding down, for coming out of warp.
@@ -56,6 +64,7 @@ export class ShipSound {
   }
 
   startLoops() {
+    if (this.loopsOn || !this.ready) return;
     const play = (name, rate, to, offset = 0) => {
       const s = this.ctx.createBufferSource(), i = this.info[name];
       s.buffer = this.buf[name]; s.loop = true; s.loopStart = i.loop[0]; s.loopEnd = i.loop[1]; s.playbackRate.value = rate;
@@ -66,6 +75,14 @@ export class ShipSound {
     this.sImpulse = play('ship_impulse', 0.8, this.impulseLp);
     this.sWarp = play('ship_warp', 1, this.gWarp);
     this.sFifth = play('ship_warp', 1.5, this.gFifth, 3.7);          // (started elsewhere in the loop, so the two never line up)
+    this.loopsOn = true;
+  }
+
+  stopLoops() {
+    if (!this.loopsOn) return;
+    for (const s of [this.sHum, this.sImpulse, this.sWarp, this.sFifth]) { try { s?.stop(); s?.disconnect(); } catch {} }
+    this.sHum = this.sImpulse = this.sWarp = this.sFifth = null;
+    this.loopsOn = false;
   }
 
   /** One of the single sounds, once: at a playback rate and level, after a delay (s). */
@@ -90,6 +107,7 @@ export class ShipSound {
    */
   update(dt, s) {
     if (!this.ready) return;
+    if (!this.loopsOn) this.startLoops();
     const ctx = this.ctx, t = ctx.currentTime, M = SHIP_MIX;
     this.live = !!s.on;
     const set = (p, v, tau = 0.15) => p.setTargetAtTime(v, t, tau);
@@ -111,10 +129,11 @@ export class ShipSound {
     this.state = { level: s.on ? level : 0, fc, impulse: P, warp: wl, rate };
   }
 
-  /** The flight is over: let everything die away. */
+  /** The flight is over: let everything die away and stop looping sources. */
   silence() {
     this.live = false;
     if (!this.ready) return;
     this.out.gain.setTargetAtTime(0, this.ctx.currentTime, 0.1);
+    this.stopLoops();
   }
 }

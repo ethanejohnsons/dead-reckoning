@@ -19,10 +19,9 @@ import {
   V2C, pointToVehicle, dirToVehicle, cabinLight, cabMat, bakeLit, boxUv, Parts, meshFrom, shellWall, plateGeo, block, ringZ,
   Live, flushLive, Sheet, paintTexture, weaveTexture, carbonTexture, occluder, softPad, basis,
 } from './cabin-kit.js';
+import { R_HULL, SHIP_CYL, TIP, noseR } from './model-starship.js';
 
 const YD = 112.4, DECK = 5.0, FLOOR = 0.3;           // station of the aft bulkhead, length of the deck, the floor above the centerline
-const R_HULL = 4.5, SHIP_CYL = 102.5, TIP = 121.3;   // the ship's own numbers (model-starship.js)
-function noseR(y) { if (y <= SHIP_CYL) return R_HULL; const L = TIP + 0.9 - SHIP_CYL, rho = (R_HULL * R_HULL + L * L) / (2 * R_HULL), d = y - SHIP_CYL; return Math.max(0, Math.sqrt(Math.max(0, rho * rho - d * d)) - (rho - R_HULL)); }
 const RIN = (h) => noseR(YD + h) - 0.22;
 const MPH = 2.23694, FT = 3.28084, MI = 1609.344;
 

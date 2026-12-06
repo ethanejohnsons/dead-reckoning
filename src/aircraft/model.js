@@ -11,7 +11,7 @@
 // Wheel contact points and extremities match the variant's spec (variants.js).
 
 import * as THREE from 'three';
-import { D2R, lerp, clamp01, sstep, lin, BLANK, pchip, loftGrid, sweep, ellipse, prim, merge, rod, foil, foilPts, canvas, rough, normalFromHeight, tex, speckle, FONT, setDefaultRgb } from './kit.js';
+import { D2R, lerp, clamp01, sstep, lin, BLANK, pchip, loftGrid, sweep, ellipse, prim, merge, rod, foil, foilPts, canvas, rough, normalFromHeight, glowTexture, tex, speckle, FONT, setDefaultRgb } from './kit.js';
 import { aircraftById, warp, unwarpZ } from './variants.js';
 import { buildInterior, animateInterior } from './interior.js';
 import { buildPanel, animatePanel } from './panel.js';
@@ -282,13 +282,6 @@ function airframeTextures() {
   // clean patch for small parts
   for (const [ctx, style] of [[g, CSS.white], [gh, '#808080'], [gr, rough(0.32)]]) { ctx.fillStyle = style; ctx.fillRect(W * 0.972, 0, W * 0.028, H * 0.028); }
   return { map: tex(C, true), normal: tex(normalFromHeight(Hc, 2.2), false), rough: tex(R, false) };
-}
-
-function glowTexture() {
-  const [c, g] = canvas(64, 64), gr = g.createRadialGradient(32, 32, 0, 32, 32, 32);
-  gr.addColorStop(0, 'rgba(255,255,255,1)'); gr.addColorStop(0.12, 'rgba(255,255,255,0.85)'); gr.addColorStop(0.4, 'rgba(255,255,255,0.16)'); gr.addColorStop(1, 'rgba(255,255,255,0)');
-  g.fillStyle = gr; g.fillRect(0, 0, 64, 64);
-  return new THREE.CanvasTexture(c);
 }
 
 /** Motion-blurred propeller disk: faint smear, darker toward the hub, pale tip ring. */
@@ -573,7 +566,7 @@ export function buildAircraft(variant) {
   met.push(rod([0, -0.62, -1.19], [0, -0.72, -1.12], 0.01, STEEL, 5), rod([0, -0.72, -1.12], [0, -0.82, -1.22], 0.01, STEEL, 5));
   { const st = wingSt(2.0), p = surfPt(st, -2.0, 0.22, foil(0.22, st.t, st.m)[1]); met.push(sweep([[p[0], p[1] + 0.01, p[2]], [p[0], p[1] - 0.09, p[2]], [p[0], p[1] - 0.115, p[2] - 0.04], [p[0], p[1] - 0.115, p[2] - 0.26]], ellipse(0.009, 0.009, 8), [1, 0, 0], { rgb: STEEL })); }
   mesh(root, W(merge(met)), matMetal);
-  parts.exhaust = [Wp([0.21, -0.58, -1.06]), Wp([LOOK.blades > 2 ? -0.21 : 0.21, -0.58, -1.06])];
+  parts.exhaust = LOOK.blades > 2 ? [Wp([0.21, -0.58, -1.06]), Wp([-0.21, -0.58, -1.06])] : [Wp([0.21, -0.58, -1.06])];
 
   // ---- dark openings: cooling inlets either side of the spinner, carburettor air intake below it
   {
@@ -623,13 +616,12 @@ export function buildAircraft(variant) {
   // ---- cabin and instrument panel
   const g = GEOM, trimRgb = lin(LOOK.interior.trim);
   const A = {
-    variant: v, look: LOOK, geom: g, sx: g.width, FW, linerGeo, frameGeo: W(windowFrames(trimRgb)),
+    variant: v, look: LOOK, sx: g.width, linerGeo, frameGeo: W(windowFrames(trimRgb)),
     hullX: (z, y) => hullX(unwarpZ(g, z), y) * g.width,           // cabin half-width at a station and height, as built
-    top: (z) => fTop(unwarpZ(g, z)), bot: (z) => fBot(unwarpZ(g, z)),
-    zW: (z) => Wp([0, 0, z])[2], post: POST, paintMask: ft.paintMask,
+    top: (z) => fTop(unwarpZ(g, z)), zW: (z) => Wp([0, 0, z])[2], paintMask: ft.paintMask,
   };
   PILOT_EYE.set(-0.27 * g.width, 0.42, -0.23); PILOT_VIEW.down = 0.31; PILOT_VIEW.lean = null;
-  parts.eye = PILOT_EYE.clone();
+  parts.eye = PILOT_EYE.clone(); parts.viewDown = 0.31; parts.viewLean = null;
   const cab = buildInterior(A, { root, cabin, body, pit });
   const pan = buildPanel(A, { root, cabin, body, pit });
   Object.assign(parts, cab.parts, pan.parts);
@@ -665,37 +657,21 @@ export function buildAircraft(variant) {
 export function disposeAircraft(model) {
   const seen = new Set();
   model.parts.disposed = true;                         // (a cockpit still on its way in is dropped when it arrives: pit.js)
-  model.root.traverse((o) => {
-    if (o.geometry && !seen.has(o.geometry)) { seen.add(o.geometry); o.geometry.dispose(); }
+  const disposeTex = (t) => { if (t && t.isTexture && !t.userData?.shared && !seen.has(t)) { seen.add(t); t.dispose(); } };
+  const walk = (o) => {
+    if (o.userData?.external) return;                  // foreign subtrees (e.g. Precip.impacts.group) are owned elsewhere
+    if (o.geometry && !o.isSprite && !seen.has(o.geometry)) { seen.add(o.geometry); o.geometry.dispose(); }
     for (const m of o.material ? (Array.isArray(o.material) ? o.material : [o.material]) : []) {
       if (seen.has(m)) continue; seen.add(m);
-      for (const k of Object.keys(m)) { const t = m[k]; if (t && t.isTexture && !t.userData.shared && !seen.has(t)) { seen.add(t); t.dispose(); } }
+      for (const k of Object.keys(m)) disposeTex(m[k]);
+      if (m.uniforms) for (const u of Object.values(m.uniforms)) disposeTex(u?.value);
       m.dispose();
     }
-  });
-  for (const t of model.parts.textures || []) if (!seen.has(t)) t.dispose();
+    for (const c of o.children) walk(c);
+  };
+  walk(model.root);
+  for (const t of model.parts.textures || []) disposeTex(t);
   model.root.removeFromParent();
-}
-
-/** Soft shadow sprite projected onto the ground beneath the aircraft (14 m square, nose toward -Z). */
-export function buildShadow(variant) {
-  const g0 = GEOM; GEOM = (!variant || typeof variant === 'string' ? aircraftById(variant) : variant).geom;
-  const c = document.createElement('canvas'); c.width = c.height = 128;
-  const g = c.getContext('2d'), k = 128 / 14, P = (x, z) => { const p = Wp([x, 0, z]); return [64 + p[0] * k, 64 + p[2] * k]; };
-  const poly = (pts) => { g.beginPath(); pts.forEach(([x, z], i) => { const p = P(x, z); if (i) g.lineTo(p[0], p[1]); else g.moveTo(p[0], p[1]); }); g.fill(); };
-  g.filter = 'blur(4px)'; g.fillStyle = '#000';
-  poly([[-5.5, -0.45], [5.5, -0.45], [5.5, 1.05], [-5.5, 1.05]]);                 // wing
-  poly([[-0.5, -2.0], [0.5, -2.0], [0.5, 1.6], [-0.5, 1.6]]);                     // nose and cabin
-  poly([[-0.5, 1.6], [0.5, 1.6], [0.08, 5.9], [-0.08, 5.9]]);                     // tail cone
-  poly([[-1.7, 4.85], [1.7, 4.85], [1.7, 5.9], [-1.7, 5.9]]);                     // stabilizer
-  GEOM = g0;
-  const t = new THREE.CanvasTexture(c);
-  const m = new THREE.Mesh(new THREE.PlaneGeometry(14, 14), new THREE.MeshBasicMaterial({
-    map: t, transparent: true, opacity: 0.5, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -8, fog: false,
-  }));
-  m.geometry.rotateX(-Math.PI / 2);
-  m.renderOrder = 2;
-  return m;
 }
 
 /**
@@ -711,12 +687,12 @@ export function animateAircraft(parts, ac, dt, time, night, wet = 0) {
   parts.rud.rotation.y = ac.rud * 0.42;
   for (const f of [parts.flapL, parts.flapR]) { f.rotation.x = ac.flap * 0.52; f.position.set(0, -0.015 * ac.flap, 0.09 * ac.flap); }
 
-  const running = ac.fuel > 0, thr = ac.thrustLevel;
+  const running = ac.fuel > 0 && !ac.crashed, thr = ac.thrustLevel;
   parts.prop.rotation.z -= dt * (running ? 24 + 140 * thr : Math.min(ac.tas, 45) * 0.5);
   parts.blades.visible = !running;
   parts.disk.visible = running;
   parts.disk.rotation.z -= dt * (2.2 + 5 * thr);          // slow strobing of the blur
-  parts.disk.material.opacity = running ? 1.05 - 0.45 * thr : 0;
+  parts.disk.material.opacity = running ? Math.min(1, 1.05 - 0.45 * thr) : 0;
 
   // wheels roll on the ground and spin down after lift-off
   parts.wheelSpin = ac.onGround ? ac.groundSpeed : parts.wheelSpin * Math.exp(-dt * 0.6);

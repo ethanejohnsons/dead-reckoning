@@ -27,6 +27,7 @@
 // (+X east, +Y up, +Z south), and the pad model's origin is where the vehicle stood when first seen.
 
 import * as THREE from 'three';
+import { clamp, smoothstep as smooth } from '../core/noise.js';
 import { PUFF, F_GROUND, F_CONFINE, F_ICE, F_NOSHADE, F_DIE_ON_GROUND, F_AXIAL } from './fx-smoke.js';
 
 /**
@@ -66,8 +67,6 @@ const P_ICE = mk({ kq: 0, kl: 0.8, ent: 0, dif: 0, buoy: 0, grav: 9.8, fadeIn: 0
 const P_VENT = mk({ kq: 0.02, kl: 0.6, ent: 0.22, dif: 1.1, buoy: -0.7, buoyTau: 5, alpha: 0.38, soft0: 0.6, softRate: 0.05, fadeIn: 0.4, fadeOut: 0.3, thin: 0.9, turb: 0.5, r: 0.98, g: 0.98, b: 1, cap: 12 });
 const P_COLLAR = mk({ kq: 0, kl: 0, ent: 0, dif: 5, buoy: 0, alpha: 0.2, soft0: 0.9, softRate: 0, fadeIn: 0.08, fadeOut: 0.3, flags: F_NOSHADE, turb: 0, boil: 5, r: 1, g: 1, b: 1 });
 
-const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
-const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
 const ZERO = new THREE.Vector3(), UP = new THREE.Vector3(0, 1, 0);
 const a1 = new THREE.Vector3(), a2 = new THREE.Vector3(), t1 = new THREE.Vector3(), t2 = new THREE.Vector3(), nz = new THREE.Vector3();
 

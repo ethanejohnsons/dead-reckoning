@@ -2,6 +2,7 @@
 //
 //   import { perf } from '../render/perf.js';
 //   perf.init(renderer);                 once, by whoever gets the renderer first (later calls are ignored)
+//   perf.attach(renderer);               alias for init(renderer)
 //
 // GPU time per pass
 //   perf.frame();                        once a frame, before the passes: collects the timings that have come back
@@ -17,11 +18,9 @@
 //                                        'scene: trees', 'scene: terrain', ... by their material's tag, else by
 //                                        the nearest tagged ancestor of the object drawn ('scene: other' if none)
 //
-// Timings come from EXT_disjoint_timer_query_webgl2. A graphics card answers a few frames late, and in a hidden
-// tab perhaps never, so nothing here waits: a pass whose answer has not come simply keeps its last figure.
-// Only one timer can run at a time, so passes cannot nest: begin() closes whichever pass is open.
-// A pass that is opened several times in a frame (the scene's parts are, as the draw order weaves between them)
-// is the sum of its pieces. With `enabled` false, begin(), end() and frame() are one test each and touch nothing else.
+// On WebGL2, timings come from EXT_disjoint_timer_query_webgl2. On WebGPU, whole-frame GPU time uses
+// WebGPURenderer's timestamp queries when enabled (trackTimestamp + 'timestamp-query'), and falls back
+// gracefully to main-thread timing without throwing when unavailable.
 //
 // Main-thread time per stage (always on: a dozen clock readings a frame)
 //   perf.frameBegin(); ... perf.frameEnd();        around one frame of the game loop
@@ -40,6 +39,7 @@ const POOL = 256;        // most timers waiting for an answer at once; beyond th
 const SMOOTH = 0.08;     // share of each new figure taken into the running value
 const RING = 20000;      // frame starts and lengths kept for the count of long frames: a minute's worth at 160 frames a second
 const now = () => performance.now();
+const foldStage = (o, ms) => { o.ms += (ms - o.ms) * SMOOTH; if (ms > o.win) o.win = ms; };
 
 export const perf = {
   enabled: false,
@@ -50,32 +50,77 @@ export const perf = {
   gpu: NaN, gpuAt: 0, gpuFrom: 0,
   /** False if the browser has no GPU timers (then `passes` stays empty). */
   supported: null,
+  renderer: null, webgpu: false, wgpuTs: false, _wgpuBusy: false, _inited: false,
   gl: null, ext: null, open: null, pending: [], free: [], was: false,
   frameNo: 0, sums: new Map(), seen: {}, collected: -1, whole: null,
   tags: new WeakMap(), labels: new WeakMap(),
 
+  attach(renderer) { return this.init(renderer); },
+
   init(renderer) {
-    if (this.gl) return;
-    this.gl = renderer.getContext();
-    this.ext = this.gl.getExtension('EXT_disjoint_timer_query_webgl2');
+    if (!renderer) return;
+    if (this._inited && this.renderer === renderer) return;
+    this.renderer = renderer;
+    this._inited = true;
+    this.open = null; this.whole = null; this._wgpuBusy = false;
+
+    if (renderer.backend?.isWebGPUBackend) {
+      this.webgpu = true;
+      this.gl = null;
+      this.ext = null;
+      let hasTs = false;
+      try {
+        hasTs = !!(
+          renderer.backend?.trackTimestamp
+          && renderer.backend?.hasFeature?.('timestamp-query')
+          && typeof renderer.resolveTimestampsAsync === 'function'
+        );
+      } catch { hasTs = false; }
+      this.wgpuTs = hasTs;
+      this.supported = hasTs;
+      return;
+    }
+
+    this.webgpu = false;
+    this.wgpuTs = false;
+    let gl = null;
+    try {
+      gl = renderer.backend?.gl || (typeof renderer.getContext === 'function' ? renderer.getContext() : null);
+    } catch { gl = null; }
+    const isGL2 = !!(
+      gl
+      && typeof gl.getExtension === 'function'
+      && typeof gl.createQuery === 'function'
+      && typeof gl.beginQuery === 'function'
+      && typeof gl.isContextLost === 'function'
+    );
+    this.gl = isGL2 ? gl : null;
+    this.ext = isGL2 ? gl.getExtension('EXT_disjoint_timer_query_webgl2') : null;
     this.supported = !!this.ext;
-    this.hook(renderer);
+    if (isGL2) this.hook(renderer);
+  },
+
+  onContextLost() {
+    this.open = null; this.whole = null; this._wgpuBusy = false;
+    this.pending.length = 0; this.free.length = 0; this.sums.clear(); this.ext = null;
   },
 
   /** Start timing the GPU work issued from here to end(). */
   begin(name) {
     if (!this.enabled || !this.ext || this.whole) return;
     const gl = this.gl;
+    if (!gl || gl.isContextLost()) return;
     if (this.open) this.end();
     if (this.pending.length >= POOL) return;
     const q = this.free.pop() || gl.createQuery();
+    if (!q) return;
     gl.beginQuery(this.ext.TIME_ELAPSED_EXT, q);
     this.open = { q, name, frame: this.frameNo, scene: name === 'scene' || name.startsWith('scene:') };
   },
 
   end() {
     if (!this.open) return;
-    this.gl.endQuery(this.ext.TIME_ELAPSED_EXT);
+    if (this.gl && this.ext && !this.gl.isContextLost()) this.gl.endQuery(this.ext.TIME_ELAPSED_EXT);
     this.pending.push(this.open); this.open = null;
   },
 
@@ -102,7 +147,7 @@ export const perf = {
     if (typeof draw !== 'function') return;
     renderer.renderBufferDirect = (camera, scene, geometry, material, object, group) => {
       if (this.open && this.open.scene) this.part(material, object);
-      return draw(camera, scene, geometry, material, object, group);
+      return draw.call(renderer, camera, scene, geometry, material, object, group);
     };
     // three.js draws its own shadow maps (the aircraft's) inside the scene's render: keep them apart
     if (typeof shadows === 'function') sm.render = (lights, scene, camera) => {
@@ -123,13 +168,13 @@ export const perf = {
       if (!this.pending.length) return;
     }
     this.was = this.enabled;
-    if (!this.ext) return;
+    if (!this.ext || !this.pending.length || !this.gl || this.gl.isContextLost()) return;
     const gl = this.gl, ext = this.ext;
-    // A "disjoint" event (the card was interrupted) spoils every timer that was running: throw those answers away.
-    const disjoint = gl.getParameter(ext.GPU_DISJOINT_EXT);
-    let n = 0, newest = -1;
+    // Check GPU_DISJOINT_EXT only when at least one pending timer has actually finished, avoiding a per-frame sync GPU IPC.
+    let n = 0, disjoint = null;
     for (const p of this.pending) {
       if (!gl.getQueryParameter(p.q, gl.QUERY_RESULT_AVAILABLE)) { this.pending[n++] = p; continue; }
+      if (disjoint === null) disjoint = gl.getParameter(ext.GPU_DISJOINT_EXT);
       if (!disjoint) {
         const ms = gl.getQueryParameter(p.q, gl.QUERY_RESULT) / 1e6;
         if (p.name === null) { if (p.frame >= this.gpuFrom) { this.gpu = this.gpu === this.gpu ? this.gpu + (ms - this.gpu) * SMOOTH : ms; this.gpuAt = now(); } }
@@ -137,7 +182,6 @@ export const perf = {
           let s = this.sums.get(p.frame);
           if (!s) this.sums.set(p.frame, s = {});
           s[p.name] = (s[p.name] || 0) + ms;
-          if (p.frame > newest) newest = p.frame;
         }
       }
       this.free.push(p.q);
@@ -183,26 +227,41 @@ export const perf = {
     this.frame();
     this.cur = this.carry; this.carry = {}; this.stack.length = 0;
     this.t0 = t;
-    if (this.watch && !this.enabled && this.ext && !this.open && this.pending.length < 8) {
+    // Sample whole-frame GPU time every 8th frame when only `watch` is active (DynRes averages over seconds).
+    if (this.watch && !this.enabled && this.ext && !this.open && (this.frameNo & 7) === 0 && this.pending.length < 8 && this.gl && !this.gl.isContextLost()) {
       const q = this.free.pop() || this.gl.createQuery();
-      this.gl.beginQuery(this.ext.TIME_ELAPSED_EXT, q);
-      this.whole = { q, name: null, frame: this.frameNo };
+      if (q) {
+        this.gl.beginQuery(this.ext.TIME_ELAPSED_EXT, q);
+        this.whole = { q, name: null, frame: this.frameNo };
+      }
     }
     return gap > 0 && gap < 250 ? gap : 0;
   },
 
   /** End of the frame: adds its stages into the running figures. Returns the frame's script time (ms). */
   frameEnd() {
-    if (this.whole) { this.gl.endQuery(this.ext.TIME_ELAPSED_EXT); this.pending.push(this.whole); this.whole = null; }
+    if (this.whole) {
+      if (this.gl && this.ext && !this.gl.isContextLost()) this.gl.endQuery(this.ext.TIME_ELAPSED_EXT);
+      this.pending.push(this.whole); this.whole = null;
+    }
+    if (this.webgpu && this.wgpuTs && (this.watch || this.enabled) && !this._wgpuBusy && (this.frameNo & 7) === 0 && this.renderer?.initialized !== false) {
+      const f = this.frameNo;
+      this._wgpuBusy = true;
+      this.renderer.resolveTimestampsAsync('render').then((ms) => {
+        if (Number.isFinite(ms) && ms >= 0 && f >= this.gpuFrom) {
+          this.gpu = this.gpu === this.gpu ? this.gpu + (ms - this.gpu) * SMOOTH : ms;
+          this.gpuAt = now();
+        }
+      }).catch(() => {}).finally(() => { this._wgpuBusy = false; });
+    }
     if (!this.cpuOpen) return 0;
     this.cpuOpen = false;
     const t = now(), cur = this.cur;
     let between = 0;                                    // work that landed between frames belongs to the frame as the player sees it
     for (const k in cur) if (cur[k].between) between += cur[k].between;
     const total = t - this.t0 + between;
-    const fold = (o, ms) => { o.ms += (ms - o.ms) * SMOOTH; if (ms > o.win) o.win = ms; };
-    for (const k in cur) { const o = this.cpu[k] || (this.cpu[k] = { ms: cur[k].ms, max: 0, win: 0 }); fold(o, cur[k].ms); }
-    for (const k in this.cpu) if (!(k in cur)) fold(this.cpu[k], 0);
+    for (const k in cur) { const o = this.cpu[k] || (this.cpu[k] = { ms: cur[k].ms, max: 0, win: 0 }); foldStage(o, cur[k].ms); }
+    for (const k in this.cpu) if (!(k in cur)) foldStage(this.cpu[k], 0);
     const s = this.script; s.ms += (total - s.ms) * SMOOTH; if (total > this.scriptWin) this.scriptWin = total;
     if (t - this.winT > 2000) {                         // the worst of each two seconds
       this.winT = t;

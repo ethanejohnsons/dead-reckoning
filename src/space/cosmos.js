@@ -31,15 +31,17 @@
 // The result is an HDR picture in the engine's daylight units (see world/sky.js), ready for the same
 // post-processing as the ground view.
 
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import * as TSL from 'three/tsl';
 import { ENV } from '../core/env.js';
+import { uVal, uArr, uTex, uTexArray, tslMaterial, screenToNdc } from '../render/tsl.js';
 import { fsMaterial, FullscreenQuad } from '../render/fullscreen.js';
 import { Stars, MILKY_CDM2 } from '../world/stars.js';
 import { REGION } from '../world/geo.js';
 import { air } from '../world/atmosphere.js';
 import { RE, RM, D2R, sunDir, moonPos, earthAngle, eciToGeo, enu, dot, len } from './frames.js';
 import { GlobeTiles, GLOBE_Z0, mercV } from './globetiles.js';
-import { SolarSystem, SUN_GLSL } from './solar.js';
+import { SolarSystem, sunGlowTSL } from './solar.js';
 
 export const MOON_CREDIT = 'The Moon: NASA\'s Scientific Visualization Studio, CGI Moon Kit (Lunar Reconnaissance Orbiter Camera color, laser altimeter elevation)';
 
@@ -52,335 +54,495 @@ const NL = 11;                              // clip levels
 const TILES = { low: 4, med: 6, high: 6, ultra: 8 };
 const STEPS = { low: 10, med: 14, high: 16, ultra: 20 };
 
-const FRAG = /* glsl */`
-precision highp float; precision highp sampler3D; precision highp sampler2DArray;
-in vec2 vUv; out vec4 outColor;
-uniform mat4 uProjInv; uniform mat3 uCamRot;
-uniform vec3 uEarthC, uEarthK;        // the Earth's center from the camera (m); |c|^2 - r^2 for the ground, the cloud shell, the top of the air
-uniform vec2 uCloudK;                 // the same for the top and the bottom of the cloud layer
-uniform mat3 uEarthRot;               // drawing axes to geographic: x through 0 E on the equator, y through 90 E, z the north pole
-uniform vec3 uSun, uSunCol;           // direction to the sun (from the Earth); its light above the air (irradiance / pi)
-uniform vec4 uSunV;                   // where the sun stands from the camera, and in w how many times smaller it looks than from the Earth (solar.js)
-uniform vec3 uMoonC; uniform float uMoonK; uniform mat3 uMoonRot;      // (moon axes: x toward the Earth, z north)
-uniform sampler2DArray tTiles, tMask; uniform vec4 uLevel[${NL}]; uniform float uTilesW;
-uniform sampler3D tNoise; uniform float uClouds, uFar;        // uFar: 0 close to the Earth .. 1 seen whole
-uniform sampler2D tWxA; uniform vec4 uWx;      // the game's weather map: Mercator u, v of its center, 1 / its width in Mercator units, 1 if there is one
-uniform sampler2D tMilky; uniform vec3 uMilky;
-uniform sampler2D tMoon, tMoonRelief; uniform float uMoonMap;      // the Moon's color and relief maps; 1 once both are there
-uniform float uPix, uSunDisk;
-uniform vec4 uAer;       // the haze of the air mass (world/atmosphere.js): extinction at the ground (1/m), scale height (m), single-scattering albedo, asymmetry
+const HR = 8000.0;
+const BR = TSL.vec3(5.802e-6, 13.558e-6, 33.1e-6);
+const BO = TSL.vec3(0.65e-6, 1.881e-6, 0.085e-6);
 
-const float RE = ${RE.toFixed(1)}, RM = ${RM.toFixed(1)}, HR = 8000.0;
-#define HM uAer.y
-#define BME uAer.x
-#define BMS (uAer.x * uAer.z)
-const vec3 BR = vec3(5.802e-6, 13.558e-6, 33.1e-6);
-const vec3 BO = vec3(0.65e-6, 1.881e-6, 0.085e-6);
+// A ray from the origin along d against a sphere centered c, where k = |c|^2 - radius^2.
+// Returns vec3(hit > 0.5, t0, t1).
+const sphereHit = TSL.Fn(([d, c, k]) => {
+  const res = TSL.vec3(0.0, 0.0, 0.0).toVar();
+  const b = TSL.dot(d, c);
+  const disc = b.mul(b).sub(k);
+  TSL.If(disc.greaterThanEqual(0.0), () => {
+    const s = TSL.sqrt(disc);
+    TSL.If(k.greaterThan(0.0), () => {
+      TSL.If(b.greaterThan(0.0), () => {
+        res.assign(TSL.vec3(1.0, k.div(b.add(s)), b.add(s)));
+      });
+    }).Else(() => {
+      res.assign(TSL.vec3(1.0, 0.0, b.add(s)));
+    });
+  });
+  return res;
+});
 
-${SUN_GLSL}
-
-// A ray from the origin along d against a sphere centered c, where k = |c|^2 - radius^2 (worked out in double precision).
-bool sphere(vec3 d, vec3 c, float k, out float t0, out float t1) {
-  float b = dot(d, c), disc = b * b - k;
-  t0 = 0.0; t1 = 0.0;
-  if (disc < 0.0) return false;
-  float s = sqrt(disc);
-  if (k > 0.0) { if (b <= 0.0) return false; t0 = k / (b + s); }
-  t1 = b + s;
-  return true;
-}
-
-// Optical depth to space from a height, in units of (density at the ground x scale height): X is the planet's
-// radius and h the height, both in scale heights; mu the cosine of the angle from the vertical.
-float chapman(float X, float h, float mu) {
-  float c = sqrt(1.5707963 * (X + h));
-  if (mu >= 0.0) return c / (c * mu + 1.0) * exp(-h);
-  float x0 = sqrt(max(1.0 - mu * mu, 0.0)) * (X + h), c0 = sqrt(1.5707963 * x0);
-  return 2.0 * c0 * exp(min(X - x0, 0.0)) - c / (1.0 - c * mu) * exp(-h);
-}
-// Sunlight left at a point p (from the Earth's center, |p| = r).
-vec3 sunAt(vec3 p, float r) {
-  float mu = dot(p, uSun) / r, h = max(r - RE, 0.0);
-  if (mu < 0.0 && r * r * (1.0 - mu * mu) < RE * RE) return vec3(0.0);          // the Earth is in the way
-  float tr = HR * chapman(RE / HR, h / HR, mu), tm = HM * chapman(RE / HM, h / HM, mu);
-  // (ozone sits in a layer about 25 km up: its column is nearly the same for any low sun, and it is what keeps the twilight band blue)
-  float to = 14000.0 * exp(-max(h - 30000.0, 0.0) / 6000.0) / (max(mu, 0.0) + 0.06 + 0.2 * max(-mu, 0.0));
-  return exp(-(BR * tr + BME * tm + BO * to));
-}
-
-// The air along a ray: from p0 (from the Earth's center) for L meters. ins: light scattered toward the eye, as radiance
-// for a sun of irradiance pi; T: what survives of the light from beyond.
-void air(vec3 p0, vec3 d, float L, out vec3 ins, out vec3 T) {
-  float ds = L / float(STEPS), cs = dot(d, uSun);
-  float pr = 0.0596831 * (1.0 + cs * cs);
-  float g = uAer.w, pm = 0.0795775 * (1.0 - g * g) / pow(max(1.0 + g * g - 2.0 * g * cs, 1e-4), 1.5);
-  float oR = 0.0, oM = 0.0;
-  ins = vec3(0.0);
-  for (int i = 0; i < STEPS; i++) {
-    vec3 p = p0 + d * ((float(i) + 0.5) * ds);
-    float r = length(p), h = max(r - RE, 0.0), dR = exp(-h / HR), dM = exp(-h / HM);
-    vec3 Tv = exp(-(BR * (oR + 0.5 * dR * ds) + BME * (oM + 0.5 * dM * ds)));
-    vec3 Ls = sunAt(p, r);
-    // (the last term stands in for light scattered more than once: a little, the color of the sky, wherever the sun still reaches)
-    ins += Tv * (Ls * (BR * dR * pr + BMS * dM * pm) + (Ls.b + 0.06 * Ls.r) * BR * dR * 0.022) * ds;
-    oR += dR * ds; oM += dM * ds;
-  }
-  T = exp(-(BR * oR + BME * oM));
-  ins *= 3.14159265;
-}
-
-// ---- the ground's picture
-vec3 tiles(vec2 uv, float zw) {
-  float lf = clamp(zw - ${GLOBE_Z0.toFixed(1)}, 0.0, ${(NL - 1).toFixed(1)});
-  int top = int(ceil(lf));
-  vec3 acc = vec3(0.0); float a = 0.0;
-  for (int l = top; l >= 0; l--) {
-    vec4 Lv = uLevel[l];
-    if (Lv.w < 0.5) continue;
-    vec2 f = uv * Lv.z, dl = vec2(mod(f.x - Lv.x, Lv.z), f.y - Lv.y);
-    if (dl.x >= Lv.w || dl.y < 0.0 || dl.y >= Lv.w) continue;
-    vec2 tc = Lv.xy + dl;
-    float m = textureLod(tMask, vec3((floor(mod(tc, uTilesW)) + 0.5) / uTilesW, float(l)), 0.0).r;
-    if (m <= 0.0) continue;
-    float w = m * (l == top && top > 0 ? 1.0 - (float(top) - lf) : 1.0);
-    acc += (1.0 - a) * w * textureLod(tTiles, vec3(tc / uTilesW, float(l)), 0.0).rgb;
-    a += (1.0 - a) * w;
-    if (a > 0.995) break;
-  }
-  return acc + (1.0 - a) * vec3(0.004, 0.012, 0.03);
-}
+// Optical depth to space from a height, in units of (density at the ground x scale height).
+const chapman = TSL.Fn(([X, h, mu]) => {
+  const res = TSL.float(0.0).toVar();
+  const c = TSL.sqrt(X.add(h).mul(1.5707963));
+  TSL.If(mu.greaterThanEqual(0.0), () => {
+    res.assign(c.div(c.mul(mu).add(1.0)).mul(TSL.exp(h.negate())));
+  }).Else(() => {
+    const x0 = TSL.sqrt(TSL.max(TSL.float(1.0).sub(mu.mul(mu)), 0.0)).mul(X.add(h));
+    const c0 = TSL.sqrt(x0.mul(1.5707963));
+    res.assign(
+      c0.mul(2.0).mul(TSL.exp(TSL.min(X.sub(x0), 0.0)))
+        .sub(c.div(TSL.float(1.0).sub(c.mul(mu))).mul(TSL.exp(h.negate())))
+    );
+  });
+  return res;
+});
 
 // The value a blend of two or three of the noise's (evenly spread) channels exceeds over a fraction c of the globe.
-float quant(float c) { c = clamp(c, 0.0, 1.0); return c < 0.5 ? 1.0 - sqrt(0.5 * c) : sqrt(0.5 * (1.0 - c)); }
-// ---- clouds: how much cloud stands over a point of the globe (g: unit vector in geographic axes), 0..1. Also leaves in
-// gTop how high it stands there, 0 (the bottom of the layer) .. 1 (its top). gFoot: a pixel's width on the globe, in radii.
-float gTop, gFoot;
-float cloudAt(vec3 g, vec2 uv) {
-  vec3 w = textureLod(tNoise, g.zxy * 2.3 + 0.37, 0.0).rgb - 0.5;
-  vec4 a = textureLod(tNoise, g * vec3(1.3, 1.3, 2.0) + vec3(0.13, 0.31, 0.57) + w * 0.3, 0.0);       // (stretched along the parallels, and stirred)
-  // The middle detail at two fixed scales, the finer giving way to the coarser with distance, and the grain: each left
-  // out as its texels (the noise is 128 across) shrink under a pixel. (One scale stretched as the camera drew away made
-  // every cloud swim; grain finer than a pixel shimmered.)
-  float fb = smoothstep(0.4, 1.3, gFoot * 9.0 * 128.0), fc = smoothstep(0.4, 1.3, gFoot * 61.0 * 128.0);
-  float b = mix(mix(textureLod(tNoise, g.yzx * 9.0 + w * 0.3, 0.0).r, 0.5, fb), textureLod(tNoise, g.yzx * 3.3 + w * 0.3, 0.0).r, uFar);
-  float c = mix(textureLod(tNoise, g * 61.0 + w * 0.2, 0.0).r, 0.5, max(uFar, fc));
-  float lat = asin(clamp(g.z, -1.0, 1.0));
-  // Wet along the equator, dry in the subtropics, stormy in the middle latitudes.
-  float cover = 0.31 - 0.04 * uFar + 0.15 * cos(6.0 * lat) * (1.0 - 0.5 * smoothstep(1.0, 1.4, abs(lat))) + (a.a - 0.5) * 0.6;
-  float shape = a.r * 0.5 + b * 0.32 + c * 0.18;
-  float th = quant(cover * 0.9);
-  // Thick in the middle of a system and thin toward its edge; from far off the edges are soft.
-  float d = smoothstep(th - 0.05 - 0.05 * uFar, th + 0.08 + 0.10 * uFar, shape) * (0.62 + 0.38 * smoothstep(th, th + 0.22, shape));
-  // And tall in the middle: the heart of a system reaches the top of the layer, its edges stay low.
-  gTop = d * (0.3 + 0.7 * smoothstep(th + 0.02, th + 0.3, shape));
-  if (uWx.w > 0.5) {
-    // Inside the game's window the weather's own map decides: its cloud cover, broken by the same noise.
-    vec2 q = vec2(fract(uv.x - uWx.x + 0.5) - 0.5, uv.y - uWx.y) * uWx.z;
-    float e = max(abs(q.x), abs(q.y));
-    if (e < 0.5) {
-      vec4 wx = textureLod(tWxA, q + 0.5, 0.0);
-      float cv = max(max(wx.r, 0.85 * wx.g), 0.2 * wx.a), fine = b * 0.55 + c * 0.45;       // (high cloud is thin: from above it hides little)
-      float tl = quant(cv);
-      float dl = smoothstep(tl - 0.04, tl + 0.06, fine) * (0.6 + 0.4 * smoothstep(0.0, 0.6, wx.r));
-      gTop = mix(dl * (0.3 + 0.7 * smoothstep(tl + 0.02, tl + 0.3, fine)), gTop, smoothstep(0.38, 0.5, e));
-      d = mix(dl, d, smoothstep(0.38, 0.5, e));
-    }
-  }
-  return d * uClouds;
+const quantTSL = TSL.Fn(([cIn]) => {
+  const c = TSL.clamp(cIn, 0.0, 1.0);
+  return TSL.select(
+    c.lessThan(0.5),
+    TSL.float(1.0).sub(TSL.sqrt(c.mul(0.5))),
+    TSL.sqrt(TSL.float(1.0).sub(c).mul(0.5))
+  );
+});
+
+const blobTSL = (q, x, y, r) => {
+  const d = q.sub(TSL.vec2(x, y)).div(r);
+  return TSL.float(1.0).sub(TSL.smoothstep(0.1, 1.3, TSL.dot(d, d)));
+};
+
+const mariaTSL = TSL.Fn(([qIn]) => {
+  const q = qIn.add(
+    TSL.vec2(
+      TSL.sin(qIn.y.mul(9.0).add(1.3)).add(TSL.sin(qIn.y.mul(17.0))),
+      TSL.sin(qIn.x.mul(8.0).add(0.7)).add(TSL.sin(qIn.x.mul(19.0).add(2.0)))
+    ).mul(0.05)
+  );
+  const m = blobTSL(q, -0.25, 0.50, 0.33)
+    .add(blobTSL(q, 0.27, 0.45, 0.20))
+    .add(blobTSL(q, 0.45, 0.14, 0.23))
+    .add(blobTSL(q, 0.78, 0.28, 0.12))
+    .add(blobTSL(q, 0.73, -0.08, 0.15))
+    .add(blobTSL(q, 0.52, -0.28, 0.10))
+    .add(blobTSL(q, -0.62, 0.22, 0.36))
+    .add(blobTSL(q, -0.58, -0.40, 0.11))
+    .add(blobTSL(q, -0.22, -0.38, 0.22))
+    .add(blobTSL(q, 0.04, 0.20, 0.09))
+    .add(blobTSL(q, 0.0, 0.84, 0.13).mul(0.6))
+    .add(blobTSL(q, -0.32, 0.86, 0.12).mul(0.6));
+  return TSL.smoothstep(0.25, 0.95, m);
+});
+
+const hash3TSL = TSL.Fn(([pIn]) => {
+  const p = TSL.fract(pIn.mul(TSL.vec3(0.1031, 0.1030, 0.0973))).toVar();
+  p.addAssign(TSL.dot(p, p.yxz.add(33.33)));
+  return TSL.fract(p.xxy.add(p.yxx).mul(p.zyx));
+});
+
+// One size of crater around p (in cells): returns vec4(gradDelta.xyz, tone).
+const cratersTSL = TSL.Fn(([p, amp]) => {
+  const ip = TSL.floor(p), fp = p.sub(ip);
+  const grad = TSL.vec3(0.0).toVar();
+  const tone = TSL.float(0.0).toVar();
+  TSL.Loop({ start: TSL.int(0), end: TSL.int(2), type: 'int' }, ({ i: oz }) => {
+    TSL.Loop({ start: TSL.int(0), end: TSL.int(2), type: 'int' }, ({ i: oy }) => {
+      TSL.Loop({ start: TSL.int(0), end: TSL.int(2), type: 'int' }, ({ i: ox }) => {
+        const o = TSL.vec3(TSL.float(ox), TSL.float(oy), TSL.float(oz));
+        const hsh = hash3TSL(ip.add(o));
+        const cpos = o.add(0.25).add(hsh.mul(0.5)).sub(fp);
+        const rad = TSL.float(0.16).add(hsh.x.mul(hsh.y).mul(0.26));
+        const lenC = TSL.length(cpos);
+        const r = lenC.div(rad);
+        TSL.If(r.lessThanEqual(1.6), () => {
+          const dir = cpos.negate().div(TSL.max(lenC, 1e-4));
+          const slope = TSL.select(
+            r.lessThan(1.0),
+            r.mul(1.9),
+            TSL.float(1.6).sub(r).mul(-3.2).mul(TSL.smoothstep(1.0, 1.6, r).oneMinus())
+          );
+          grad.addAssign(dir.mul(slope).mul(amp).mul(TSL.step(0.35, hsh.z)));
+          tone.addAssign(TSL.smoothstep(0.75, 1.0, r).mul(TSL.smoothstep(1.05, 1.5, r).oneMinus()).mul(0.5).mul(TSL.step(0.8, hsh.z)));
+        });
+      });
+    });
+  });
+  return TSL.vec4(grad, tone);
+});
+
+function createCosmosMaterial(u) {
+  const HM = u.uAer.y;
+  const BME = u.uAer.x;
+  const BMS = u.uAer.x.mul(u.uAer.z);
+
+  // Sunlight left at a point p (from the Earth's center, |p| = r).
+  const sunAt = TSL.Fn(([p, r]) => {
+    const out = TSL.vec3(0.0).toVar();
+    const mu = TSL.dot(p, u.uSun).div(r);
+    const h = TSL.max(r.sub(RE), 0.0);
+    const blocked = mu.lessThan(0.0).and(r.mul(r).mul(TSL.float(1.0).sub(mu.mul(mu))).lessThan(RE * RE));
+    TSL.If(blocked.not(), () => {
+      const tr = chapman(TSL.float(RE / HR), h.div(HR), mu).mul(HR);
+      const tm = chapman(TSL.float(RE).div(HM), h.div(HM), mu).mul(HM);
+      const to = TSL.float(14000.0).mul(TSL.exp(TSL.max(h.sub(30000.0), 0.0).div(-6000.0)))
+        .div(TSL.max(mu, 0.0).add(0.06).add(TSL.max(mu.negate(), 0.0).mul(0.2)));
+      out.assign(TSL.exp(BR.mul(tr).add(BME.mul(tm)).add(BO.mul(to)).negate()));
+    });
+    return out;
+  });
+
+  // Ground clip-map sampling
+  const tilesSample = TSL.Fn(([uv, zw]) => {
+    const lf = TSL.clamp(zw.sub(GLOBE_Z0), 0.0, NL - 1);
+    const top = TSL.int(TSL.ceil(lf));
+    const acc = TSL.vec3(0.0).toVar();
+    const a = TSL.float(0.0).toVar();
+    TSL.Loop({ start: TSL.int(0), end: top.add(1), type: 'int' }, ({ i }) => {
+      const l = top.sub(i);
+      const Lv = u.uLevel.element(l);
+      TSL.If(Lv.w.greaterThanEqual(0.5), () => {
+        const f = uv.mul(Lv.z);
+        const dl = TSL.vec2(TSL.mod(f.x.sub(Lv.x), Lv.z), f.y.sub(Lv.y));
+        TSL.If(dl.x.lessThan(Lv.w).and(dl.y.greaterThanEqual(0.0)).and(dl.y.lessThan(Lv.w)), () => {
+          const tc = Lv.xy.add(dl);
+          const mUv = TSL.floor(TSL.mod(tc, u.uTilesW)).add(0.5).div(u.uTilesW);
+          const m = u.tMask.sample(mUv).depth(l).level(0.0).r;
+          TSL.If(m.greaterThan(0.0), () => {
+            const wFade = TSL.select(l.equal(top).and(top.greaterThan(0)), TSL.float(1.0).sub(TSL.float(top).sub(lf)), TSL.float(1.0));
+            const w = m.mul(wFade);
+            const colT = u.tTiles.sample(tc.div(u.uTilesW)).depth(l).level(0.0).rgb;
+            acc.addAssign(TSL.float(1.0).sub(a).mul(w).mul(colT));
+            a.addAssign(TSL.float(1.0).sub(a).mul(w));
+            TSL.If(a.greaterThan(0.995), () => { TSL.Break(); });
+          });
+        });
+      });
+    });
+    return acc.add(TSL.float(1.0).sub(a).mul(TSL.vec3(0.004, 0.012, 0.03)));
+  });
+
+  // Clouds: returns vec2(d * uClouds, gTop).
+  const cloudAt = TSL.Fn(([g, uv, gFoot]) => {
+    const w = u.tNoise.sample(g.zxy.mul(2.3).add(0.37)).level(0.0).rgb.sub(0.5);
+    const a = u.tNoise.sample(g.mul(TSL.vec3(1.3, 1.3, 2.0)).add(TSL.vec3(0.13, 0.31, 0.57)).add(w.mul(0.3))).level(0.0);
+    const fb = TSL.smoothstep(0.4, 1.3, gFoot.mul(9.0 * 128.0));
+    const fc = TSL.smoothstep(0.4, 1.3, gFoot.mul(61.0 * 128.0));
+    const bFar = TSL.float(0.5).toVar();
+    TSL.If(u.uFar.greaterThan(0.001), () => {
+      bFar.assign(u.tNoise.sample(g.yzx.mul(3.3).add(w.mul(0.3))).level(0.0).r);
+    });
+    const bNear = TSL.float(0.5).toVar();
+    TSL.If(u.uFar.lessThan(0.999).and(fb.lessThan(0.999)), () => {
+      bNear.assign(TSL.mix(u.tNoise.sample(g.yzx.mul(9.0).add(w.mul(0.3))).level(0.0).r, 0.5, fb));
+    });
+    const b = TSL.mix(bNear, bFar, u.uFar);
+    const fcMax = TSL.max(u.uFar, fc);
+    const c = TSL.float(0.5).toVar();
+    TSL.If(fcMax.lessThan(0.999), () => {
+      c.assign(TSL.mix(u.tNoise.sample(g.mul(61.0).add(w.mul(0.2))).level(0.0).r, 0.5, fcMax));
+    });
+    const lat = TSL.asin(TSL.clamp(g.z, -1.0, 1.0));
+    const cover = TSL.float(0.31).sub(u.uFar.mul(0.04))
+      .add(TSL.cos(lat.mul(6.0)).mul(0.15).mul(TSL.float(1.0).sub(TSL.smoothstep(1.0, 1.4, TSL.abs(lat)).mul(0.5))))
+      .add(a.a.sub(0.5).mul(0.6));
+    const shape = a.r.mul(0.5).add(b.mul(0.32)).add(c.mul(0.18));
+    const th = quantTSL(cover.mul(0.9));
+    const d = TSL.smoothstep(th.sub(0.05).sub(u.uFar.mul(0.05)), th.add(0.08).add(u.uFar.mul(0.10)), shape)
+      .mul(TSL.float(0.62).add(TSL.smoothstep(th, th.add(0.22), shape).mul(0.38))).toVar();
+    const top = d.mul(TSL.float(0.3).add(TSL.smoothstep(th.add(0.02), th.add(0.3), shape).mul(0.7))).toVar();
+    TSL.If(u.uWx.w.greaterThan(0.5), () => {
+      const q = TSL.vec2(TSL.fract(uv.x.sub(u.uWx.x).add(0.5)).sub(0.5), uv.y.sub(u.uWx.y)).mul(u.uWx.z);
+      const e = TSL.max(TSL.abs(q.x), TSL.abs(q.y));
+      TSL.If(e.lessThan(0.5), () => {
+        const wx = u.tWxA.sample(q.add(0.5)).level(0.0);
+        const cv = TSL.max(TSL.max(wx.r, wx.g.mul(0.85)), wx.a.mul(0.2));
+        const fine = b.mul(0.55).add(c.mul(0.45));
+        const tl = quantTSL(cv);
+        const dl = TSL.smoothstep(tl.sub(0.04), tl.add(0.06), fine).mul(TSL.float(0.6).add(TSL.smoothstep(0.0, 0.6, wx.r).mul(0.4)));
+        const blend = TSL.smoothstep(0.38, 0.5, e);
+        top.assign(TSL.mix(dl.mul(TSL.float(0.3).add(TSL.smoothstep(tl.add(0.02), tl.add(0.3), fine).mul(0.7))), top, blend));
+        d.assign(TSL.mix(dl, d, blend));
+      });
+    });
+    return TSL.vec2(d.mul(u.uClouds), top);
+  });
+
+  // Moon shading
+  const moonColor = TSL.Fn(([d, t]) => {
+    const n = d.mul(t).sub(u.uMoonC).div(RM);
+    const m = u.uMoonRot.mul(n);
+    const foot = t.mul(u.uPix).div(RM);
+    const tex = TSL.float(0.0).toVar();
+    const grad = TSL.vec3(0.0).toVar();
+    const nb = n.toVar();
+    const albedo = TSL.vec3(0.0).toVar();
+
+    TSL.If(u.uMoonMap.greaterThan(0.5), () => {
+      const lat = TSL.asin(TSL.clamp(m.z, -1.0, 1.0));
+      const uv = TSL.vec2(TSL.atan(m.y, m.x).mul(0.15915494).add(0.5), TSL.float(0.5).add(lat.mul(0.31830989)));
+      const lod = TSL.log2(TSL.max(foot.mul(651.9), 1.0));
+      const rel = u.tMoonRelief.sample(uv).level(lod).rgb;
+      const slope = rel.rg.sub(0.5).mul(1.4 * 1.15);
+      const east0 = TSL.vec3(m.y.negate(), m.x, 0.0);
+      const east = east0.div(TSL.max(TSL.length(east0), 1e-4));
+      const north = TSL.cross(m, east);
+      const nm = TSL.normalize(m.sub(east.mul(slope.x)).sub(north.mul(slope.y)));
+      const f = TSL.float(152.0).toVar(), amp = TSL.float(0.45).toVar();
+      TSL.Loop({ start: TSL.int(0), end: TSL.int(4), type: 'int' }, ({ i }) => {
+        TSL.If(foot.mul(f).greaterThan(0.22), () => { TSL.Break(); });
+        const cr = cratersTSL(m.mul(f).add(TSL.float(i).mul(17.3)), amp);
+        grad.addAssign(cr.xyz);
+        tex.addAssign(cr.w.mul(amp));
+        f.mulAssign(2.35);
+        amp.mulAssign(0.8);
+      });
+      const gm = grad.sub(m.mul(TSL.dot(grad, m)));
+      nb.assign(TSL.normalize(TSL.transpose(u.uMoonRot).mul(nm.sub(gm.mul(0.16)))));
+      albedo.assign(u.tMoon.sample(uv).level(lod).rgb.mul(0.40).mul(TSL.float(1.0).add(tex.mul(0.4))));
+    }).Else(() => {
+      const sea = mariaTSL(TSL.vec2(m.y, m.z)).mul(TSL.smoothstep(-0.05, 0.25, m.x));
+      const f = TSL.float(5.0).toVar(), amp = TSL.float(1.0).toVar();
+      TSL.Loop({ start: TSL.int(0), end: TSL.int(7), type: 'int' }, ({ i }) => {
+        TSL.If(foot.mul(f).greaterThan(0.22), () => { TSL.Break(); });
+        const cr = cratersTSL(m.mul(f).add(TSL.float(i).mul(17.3)), amp.mul(TSL.float(1.0).sub(sea.mul(0.6).mul(TSL.step(TSL.float(i), 1.5)))));
+        grad.addAssign(cr.xyz);
+        tex.addAssign(cr.w.mul(amp));
+        f.mulAssign(2.35);
+        amp.mulAssign(0.8);
+      });
+      const gm = grad.sub(m.mul(TSL.dot(grad, m)));
+      nb.assign(TSL.normalize(n.sub(TSL.transpose(u.uMoonRot).mul(gm).mul(0.16))));
+      albedo.assign(TSL.vec3(1.05, 1.0, 0.92).mul(TSL.mix(0.155, 0.072, sea)).mul(TSL.float(1.0).add(tex.mul(0.5))));
+    });
+
+    const mu0 = TSL.dot(nb, u.uSun);
+    const mu = TSL.max(TSL.dot(n, d.negate()), 0.0);
+    const lit = TSL.smoothstep(-0.01, 0.04, TSL.dot(n, u.uSun)).mul(2.0).mul(TSL.max(mu0, 0.0))
+      .div(TSL.max(mu0, 0.0).add(mu).add(0.03));
+    return albedo.mul(u.uSunCol).mul(TSL.min(lit, 1.6));
+  });
+
+  const frag = TSL.Fn(() => {
+    const vd = u.uProjInv.mul(TSL.vec4(screenToNdc(TSL.screenUV), -1.0, 1.0));
+    const d = TSL.normalize(u.uCamRot.mul(vd.xyz.div(vd.w)));
+
+    // ---- beyond everything: the Milky Way and the sun's disk
+    const e = TSL.vec3(d.x, d.z.negate(), d.y);
+    const mwUv = TSL.vec2(
+      TSL.float(0.5).sub(TSL.atan(e.y, e.x.add(1.0e-6)).mul(0.15915494)),
+      TSL.float(0.5).add(TSL.asin(TSL.clamp(e.z, -1.0, 1.0)).mul(0.31830989))
+    );
+    const mw = u.tMilky.sample(mwUv).level(0.0).rgb;
+    const col = mw.mul(mw).mul(u.uMilky).add(u.uSunCol.mul(sunGlowTSL(d, u.uSunV)).mul(u.uSunDisk)).toVar();
+    const cov = TSL.float(0.0).toVar();
+
+    const moonH = sphereHit(d, u.uMoonC, u.uMoonK);
+    const hitMoon = moonH.x.greaterThan(0.5).and(u.uMoonK.greaterThan(0.0));
+    const tm0 = moonH.y;
+
+    const airH = sphereHit(d, u.uEarthC, u.uEarthK.z);
+    const inAir = airH.x.greaterThan(0.5).toVar();
+    const a0 = airH.y, a1 = airH.z;
+
+    const gndH = sphereHit(d, u.uEarthC, u.uEarthK.x);
+    const hitGround = inAir.and(gndH.x.greaterThan(0.5)).and(u.uEarthK.x.greaterThan(0.0));
+    const g0 = gndH.y;
+
+    TSL.If(hitMoon.and(hitGround.and(g0.lessThan(tm0)).not()), () => {
+      col.assign(moonColor(d, tm0));
+      cov.assign(1.0);
+    });
+
+    TSL.If(inAir, () => {
+      const tEnd = a1.toVar();
+      TSL.If(hitMoon.and(tm0.lessThan(a0)), () => {
+        inAir.assign(false);
+      }).ElseIf(hitGround, () => {
+        const pg = d.mul(g0).sub(u.uEarthC);
+        const n = pg.div(RE);
+        const g = u.uEarthRot.mul(n);
+        const s = TSL.clamp(g.z, -0.99999, 0.99999);
+        const cl = TSL.sqrt(TSL.float(1.0).sub(s.mul(s)));
+        const uv = TSL.vec2(
+          TSL.atan(g.y, g.x).mul(0.15915494).add(0.5),
+          TSL.float(0.5).sub(TSL.log(TSL.float(1.0).add(s).div(TSL.float(1.0).sub(s))).mul(0.0795775))
+        );
+        const nl = TSL.dot(n, u.uSun);
+        const zw = TSL.log2(TSL.max(cl, 0.02).mul(40030174.0).div(TSL.max(g0.mul(u.uPix), 0.5).mul(256.0))).sub(0.35);
+        const albRaw = tilesSample(uv, zw);
+        const cap = TSL.smoothstep(0.9950, 0.9962, TSL.abs(s));
+        const lum = TSL.dot(albRaw, TSL.vec3(0.25, 0.6, 0.15));
+        const water = TSL.smoothstep(0.003, 0.012, albRaw.b.sub(TSL.max(albRaw.r, albRaw.g)))
+          .mul(TSL.float(1.0).sub(TSL.smoothstep(0.05, 0.12, lum)))
+          .mul(TSL.float(1.0).sub(cap));
+        const land0 = albRaw.mul(2.9);
+        const land1 = land0.div(TSL.vec3(1.0).add(land0.mul(1.45)))
+          .mul(TSL.float(1.0).add(TSL.smoothstep(1.6, 2.9, TSL.dot(land0, TSL.vec3(0.3, 0.55, 0.15))).mul(0.55)));
+        const land = TSL.mix(TSL.vec3(TSL.dot(land1, TSL.vec3(0.3, 0.55, 0.15))), land1, 1.25);
+        const alb1 = TSL.mix(TSL.max(land, 0.0), albRaw.mul(1.3), water);
+        const alb = TSL.mix(alb1, TSL.select(s.greaterThan(0.0), TSL.vec3(0.62, 0.68, 0.74), TSL.vec3(0.80, 0.82, 0.85)), cap);
+
+        const cd = TSL.float(0.0).toVar();
+        const shade = TSL.float(1.0).toVar();
+        const nc = n.toVar();
+        const tc = g0.toVar();
+        const sunT = u.uSun.sub(n.mul(nl));
+        const gFoot = g0.mul(u.uPix).div(RE);
+
+        TSL.If(u.uClouds.greaterThan(0.0), () => {
+          const cH = sphereHit(d, u.uEarthC, u.uCloudK.x);
+          const bH = sphereHit(d, u.uEarthC, u.uCloudK.y);
+          TSL.If(cH.x.greaterThan(0.5).and(u.uCloudK.x.greaterThan(0.0)).and(bH.x.greaterThan(0.5)), () => {
+            const c0 = cH.y, b0 = bH.y;
+            const gc = TSL.vec3(0.0).toVar();
+            const uvc = TSL.vec2(0.0).toVar();
+            const top = TSL.float(0.0).toVar();
+            const hit = TSL.float(0.5).toVar();
+
+            const sampleOn = (tVal) => {
+              nc.assign(TSL.normalize(d.mul(tVal).sub(u.uEarthC)));
+              gc.assign(u.uEarthRot.mul(nc));
+              const sc = TSL.clamp(gc.z, -0.99999, 0.99999);
+              uvc.assign(TSL.vec2(
+                TSL.atan(gc.y, gc.x).mul(0.15915494).add(0.5),
+                TSL.float(0.5).sub(TSL.log(TSL.float(1.0).add(sc).div(TSL.float(1.0).sub(sc))).mul(0.0795775))
+              ));
+              return cloudAt(gc, uvc, gFoot);
+            };
+
+            TSL.If(u.uFar.greaterThan(0.75), () => {
+              tc.assign(TSL.mix(c0, b0, 0.5));
+              const clRes = sampleOn(tc);
+              cd.assign(clRes.x);
+              top.assign(clRes.y);
+            }).Else(() => {
+              const pt = c0.toVar(), pd = TSL.float(-1.0).toVar();
+              tc.assign(b0);
+              hit.assign(0.0);
+              const fCsteps = TSL.float(u.uCsteps);
+              TSL.Loop({ start: TSL.int(0), end: u.uCsteps, type: 'int' }, ({ i }) => {
+                const sf = TSL.float(i).add(0.5).div(fCsteps);
+                const tVal = TSL.mix(c0, b0, sf);
+                const clRes = sampleOn(tVal);
+                const over = clRes.y.sub(TSL.float(1.0).sub(sf));
+                TSL.If(over.greaterThan(0.0), () => {
+                  const f = TSL.clamp(pd.div(pd.sub(over)), 0.0, 1.0);
+                  tc.assign(TSL.mix(pt, tVal, f));
+                  hit.assign(TSL.float(1.0).sub(TSL.mix(sf.sub(TSL.float(1.0).div(fCsteps)), sf, f)));
+                  TSL.Break();
+                });
+                pt.assign(tVal);
+                pd.assign(over);
+              });
+              const clRes = sampleOn(tc);
+              cd.assign(clRes.x);
+              top.assign(clRes.y);
+            });
+
+            const relRes = cloudAt(TSL.normalize(gc.add(u.uEarthRot.mul(sunT).mul(0.0016))), uvc, gFoot);
+            shade.assign(
+              TSL.clamp(TSL.float(1.0).add(top.sub(relRes.y).mul(1.5)), 0.4, 1.4)
+                .mul(TSL.mix(0.88, 1.0, TSL.smoothstep(0.0, 0.6, hit)))
+            );
+          });
+
+          const reach = TSL.float(H_CLOUD / RE).div(TSL.max(nl, 0.12));
+          const sh = cloudAt(TSL.normalize(g.add(u.uEarthRot.mul(sunT).mul(reach))), uv, gFoot).x;
+          const Ls = sunAt(pg, TSL.float(RE)).mul(u.uSunCol);
+          const skyL = u.uSunCol.mul(TSL.vec3(0.045, 0.075, 0.13)).mul(TSL.smoothstep(-0.12, 0.25, nl));
+          const rVec = TSL.reflect(u.uSun.negate(), n);
+          const rdv = TSL.max(TSL.dot(rVec, d.negate()), 0.0);
+          const glint = rdv.pow(90.0).mul(2.2).add(rdv.pow(900.0).mul(30.0));
+          const ground = alb.mul(Ls.mul(TSL.max(nl, 0.0)).mul(TSL.float(1.0).sub(sh.mul(0.72))).add(skyL))
+            .add(water.mul(Ls).mul(glint).mul(TSL.float(1.0).sub(sh)).mul(0.06));
+          const nlc = TSL.dot(nc, u.uSun);
+          const Lc = sunAt(nc.mul(RE + H_CLOUD), TSL.float(RE + H_CLOUD)).mul(u.uSunCol);
+          const cloud = Lc.mul(TSL.clamp(nlc.mul(1.25).add(0.06), 0.0, 1.0)).mul(shade).add(skyL.mul(1.6)).mul(0.82);
+          col.assign(TSL.mix(ground, cloud, cd));
+        }).Else(() => {
+          const Ls = sunAt(pg, TSL.float(RE)).mul(u.uSunCol);
+          const skyL = u.uSunCol.mul(TSL.vec3(0.045, 0.075, 0.13)).mul(TSL.smoothstep(-0.12, 0.25, nl));
+          col.assign(alb.mul(Ls.mul(TSL.max(nl, 0.0)).add(skyL)));
+        });
+        cov.assign(1.0);
+        tEnd.assign(TSL.mix(g0, tc, cd));
+      }).ElseIf(hitMoon, () => {
+        tEnd.assign(TSL.min(tEnd, tm0));
+      });
+
+      TSL.If(inAir.and(tEnd.greaterThan(a0)), () => {
+        const p0 = d.mul(a0).sub(u.uEarthC);
+        const L = tEnd.sub(a0);
+        const ds = L.div(TSL.float(u.uSteps));
+        const cs = TSL.dot(d, u.uSun);
+        const pr = TSL.float(0.0596831).mul(TSL.float(1.0).add(cs.mul(cs)));
+        const gAsym = u.uAer.w;
+        const pm = TSL.float(0.0795775).mul(TSL.float(1.0).sub(gAsym.mul(gAsym)))
+          .div(TSL.max(TSL.float(1.0).add(gAsym.mul(gAsym)).sub(gAsym.mul(cs).mul(2.0)), 1e-4).pow(1.5));
+        const oR = TSL.float(0.0).toVar(), oM = TSL.float(0.0).toVar();
+        const ins = TSL.vec3(0.0).toVar();
+        TSL.Loop({ start: TSL.int(0), end: u.uSteps, type: 'int' }, ({ i }) => {
+          const p = p0.add(d.mul(TSL.float(i).add(0.5).mul(ds)));
+          const r = TSL.length(p);
+          const h = TSL.max(r.sub(RE), 0.0);
+          const dR = TSL.exp(h.div(-HR));
+          const dM = TSL.exp(h.div(HM.negate()));
+          const Tv = TSL.exp(
+            BR.mul(oR.add(dR.mul(ds).mul(0.5))).add(BME.mul(oM.add(dM.mul(ds).mul(0.5)))).negate()
+          );
+          const Ls = sunAt(p, r);
+          ins.addAssign(
+            Tv.mul(
+              Ls.mul(BR.mul(dR.mul(pr)).add(BMS.mul(dM.mul(pm))))
+                .add(Ls.b.add(Ls.r.mul(0.06)).mul(BR).mul(dR).mul(0.022))
+            ).mul(ds)
+          );
+          oR.addAssign(dR.mul(ds));
+          oM.addAssign(dM.mul(ds));
+        });
+        const T = TSL.exp(BR.mul(oR).add(BME.mul(oM)).negate());
+        col.assign(col.mul(T).add(ins.mul(3.14159265).mul(u.uSunCol)));
+        TSL.If(hitGround.not().and(hitMoon.not()), () => {
+          cov.assign(TSL.float(1.0).sub(TSL.dot(T, TSL.vec3(0.3333))));
+        }).ElseIf(hitGround.not(), () => {
+          cov.assign(1.0);
+        });
+      });
+    });
+
+    return TSL.vec4(col, cov);
+  })();
+
+  return fsMaterial(frag, u, {
+    blending: THREE.CustomBlending,
+    blendEquation: THREE.AddEquation,
+    blendSrc: THREE.OneFactor,
+    blendDst: THREE.OneMinusSrcAlphaFactor,
+    blendSrcAlpha: THREE.ZeroFactor,
+    blendDstAlpha: THREE.OneMinusSrcAlphaFactor,
+  });
 }
-// The cloud over the point a ray reaches at t: how much, with the globe's direction there and its place on the map left in gc, uvc.
-float cloudOn(vec3 d, float t, out vec3 nc, out vec3 gc, out vec2 uvc) {
-  nc = normalize(t * d - uEarthC);
-  gc = uEarthRot * nc; float sc = clamp(gc.z, -0.99999, 0.99999);
-  uvc = vec2(atan(gc.y, gc.x) * 0.15915494 + 0.5, 0.5 - log((1.0 + sc) / (1.0 - sc)) * 0.0795775);
-  return cloudAt(gc, uvc);
+
+function createEnvMaterial(envU) {
+  const vDir = TSL.varying(TSL.positionLocal, 'vCosEnvDir');
+  const vert = TSL.cameraProjectionMatrix.mul(TSL.vec4(TSL.mat3(TSL.cameraViewMatrix).mul(TSL.positionLocal).mul(100.0), 1.0));
+  const frag = TSL.Fn(() => {
+    const d = TSL.normalize(vDir);
+    const e = TSL.smoothstep(envU.uEarthCos.sub(0.02), envU.uEarthCos.add(0.02), TSL.dot(d, envU.uEarthDir));
+    const col = TSL.mix(TSL.vec3(0.004), envU.uEarthCol.mul(TSL.float(0.55).add(TSL.dot(d, envU.uSun).mul(0.45))), e)
+      .add(envU.uSunCol.mul(TSL.max(TSL.dot(d, envU.uSun), 0.0).pow(600.0)).mul(30.0).mul(TSL.float(1.0).sub(e)));
+    return TSL.vec4(col, 1.0);
+  })();
+  const mat = tslMaterial({
+    vertexNode: vert,
+    fragmentNode: frag,
+    side: THREE.BackSide,
+    depthTest: false,
+    depthWrite: false,
+  });
+  mat.uniforms = envU;
+  return mat;
 }
 
-// ---- the Moon
-float blob(vec2 q, float x, float y, float r) { vec2 d = (q - vec2(x, y)) / r; return 1.0 - smoothstep(0.1, 1.3, dot(d, d)); }
-float maria(vec2 q) {
-  q += 0.05 * vec2(sin(q.y * 9.0 + 1.3) + sin(q.y * 17.0), sin(q.x * 8.0 + 0.7) + sin(q.x * 19.0 + 2.0));
-  float m = blob(q, -0.25, 0.50, 0.33) + blob(q, 0.27, 0.45, 0.20) + blob(q, 0.45, 0.14, 0.23) + blob(q, 0.78, 0.28, 0.12)
-    + blob(q, 0.73, -0.08, 0.15) + blob(q, 0.52, -0.28, 0.10) + blob(q, -0.62, 0.22, 0.36) + blob(q, -0.58, -0.40, 0.11)
-    + blob(q, -0.22, -0.38, 0.22) + blob(q, 0.04, 0.20, 0.09) + 0.6 * blob(q, 0.0, 0.84, 0.13) + 0.6 * blob(q, -0.32, 0.86, 0.12);
-  return smoothstep(0.25, 0.95, m);
-}
-vec3 hash3(vec3 p) {
-  p = fract(p * vec3(0.1031, 0.1030, 0.0973)); p += dot(p, p.yxz + 33.33);
-  return fract((p.xxy + p.yxx) * p.zyx);
-}
-// One size of crater around p (in cells): adds to the slope (grad) and returns a brightness change (fresh rims and rays are bright).
-float craters(vec3 p, float amp, inout vec3 grad) {
-  vec3 ip = floor(p), fp = p - ip;
-  float tone = 0.0;
-  for (int k = 0; k < 8; k++) {
-    vec3 o = vec3(float(k & 1), float((k >> 1) & 1), float((k >> 2) & 1));
-    vec3 hsh = hash3(ip + o), cpos = o + 0.25 + 0.5 * hsh - fp;        // from the crater's center to p, negated below
-    float rad = 0.16 + 0.26 * hsh.x * hsh.y, r = length(cpos) / rad;
-    if (r > 1.6) continue;
-    vec3 dir = -cpos / max(length(cpos), 1e-4);
-    // A bowl with a raised rim: the slope points inward inside the rim and outward on its skirt.
-    float slope = r < 1.0 ? 1.9 * r : -3.2 * (1.6 - r) * smoothstep(1.6, 1.0, r);
-    grad += dir * slope * amp * step(0.35, hsh.z);
-    tone += (smoothstep(0.75, 1.0, r) * smoothstep(1.5, 1.05, r)) * 0.5 * step(0.8, hsh.z);
-  }
-  return tone;
-}
-vec3 moonColor(vec3 d, float t) {
-  vec3 n = (t * d - uMoonC) / RM, m = uMoonRot * n;
-  float foot = t * uPix / RM;                                    // a pixel, in Moon radii
-  float tex = 0.0; vec3 grad = vec3(0.0), nb = n, albedo;
-  if (uMoonMap > 0.5) {
-    // The surveyed Moon: color from the orbiter's camera, relief from its laser altimeter (tools/bake-moon.py).
-    float lat = asin(clamp(m.z, -1.0, 1.0));
-    vec2 uv = vec2(atan(m.y, m.x) * 0.15915494 + 0.5, 0.5 + lat * 0.31830989);
-    float lod = log2(max(foot * 651.9, 1.0));                    // texels of the 4096-wide map to a pixel
-    vec3 rel = textureLod(tMoonRelief, uv, lod).rgb;
-    vec2 slope = (rel.rg - 0.5) * 1.4 * 1.15;                    // toward the east, toward the north (a little steeper than life, to read at the game's exposure)
-    vec3 east = vec3(-m.y, m.x, 0.0); east /= max(length(east), 1e-4);
-    vec3 north = cross(m, east);
-    vec3 nm = normalize(m - slope.x * east - slope.y * north);
-    // Below what the maps resolve (a pixel of them is 2.7 km), small craters are generated, as far down as the screen shows.
-    float f = 152.0, amp = 0.45;
-    for (int i = 0; i < 4; i++) {
-      if (foot * f > 0.22) break;
-      tex += craters(m * f + float(i) * 17.3, amp, grad) * amp;
-      f *= 2.35; amp *= 0.8;
-    }
-    vec3 gm = grad - m * dot(grad, m);
-    nb = normalize((nm - gm * 0.16) * uMoonRot);
-    albedo = textureLod(tMoon, uv, lod).rgb * 0.40 * (1.0 + 0.4 * tex);      // (0.40: the map's mean brightness to the Moon's mean albedo, 0.12)
-  } else {
-    // Until the maps have arrived: the near side's seas as the game's sky draws them, and generated craters.
-    float sea = maria(vec2(m.y, m.z)) * smoothstep(-0.05, 0.25, m.x);
-    float f = 5.0, amp = 1.0;
-    for (int i = 0; i < 7; i++) {
-      if (foot * f > 0.22) break;                                // craters smaller than a few pixels are left out
-      tex += craters(m * f + float(i) * 17.3, amp * (1.0 - 0.6 * sea * step(float(i), 1.5)), grad) * amp;
-      f *= 2.35; amp *= 0.8;
-    }
-    vec3 gm = grad - m * dot(grad, m);
-    nb = normalize(n - (gm * uMoonRot) * 0.16);
-    albedo = vec3(1.05, 1.0, 0.92) * mix(0.155, 0.072, sea) * (1.0 + 0.5 * tex);
-  }
-  float mu0 = dot(nb, uSun), mu = max(dot(n, -d), 0.0);
-  float lit = smoothstep(-0.01, 0.04, dot(n, uSun)) * 2.0 * max(mu0, 0.0) / (max(mu0, 0.0) + mu + 0.03);
-  return albedo * uSunCol * min(lit, 1.6);
-}
-
-void main() {
-  vec4 vd = uProjInv * vec4(vUv * 2.0 - 1.0, -1.0, 1.0);          // (a point on the near plane: the far one is too far for single precision)
-  vec3 d = normalize(uCamRot * (vd.xyz / vd.w));
-
-  // ---- beyond everything: the Milky Way and the sun's disk
-  vec3 e = vec3(d.x, -d.z, d.y);                                     // back to equatorial axes
-  vec3 mw = textureLod(tMilky, vec2(0.5 - atan(e.y, e.x + 1.0e-6) * 0.15915494, 0.5 + asin(clamp(e.z, -1.0, 1.0)) * 0.31830989), 0.0).rgb;
-  vec3 col = mw * mw * uMilky;
-  col += uSunCol * sunGlow(d, uSunV) * uSunDisk;
-  float cov = 0.0;
-
-  float t0, t1, tm0, tm1;
-  bool hitMoon = sphere(d, uMoonC, uMoonK, tm0, tm1) && uMoonK > 0.0;
-  float a0, a1, g0, g1;
-  bool inAir = sphere(d, uEarthC, uEarthK.z, a0, a1);
-  bool hitGround = inAir && sphere(d, uEarthC, uEarthK.x, g0, g1) && uEarthK.x > 0.0;
-  if (hitMoon && !(hitGround && g0 < tm0)) { col = moonColor(d, tm0); cov = 1.0; }
-
-  if (inAir) {
-    float tEnd = a1;
-    if (hitMoon && tm0 < a0) inAir = false;                         // the Moon is in front of the Earth
-    else if (hitGround) {
-      vec3 pg = g0 * d - uEarthC, n = pg / RE, g = uEarthRot * n;
-      float s = clamp(g.z, -0.99999, 0.99999), cl = sqrt(1.0 - s * s);
-      vec2 uv = vec2(atan(g.y, g.x) * 0.15915494 + 0.5, 0.5 - log((1.0 + s) / (1.0 - s)) * 0.0795775);
-      float nl = dot(n, uSun);
-      float zw = log2(40030174.0 * max(cl, 0.02) / (256.0 * max(g0 * uPix, 0.5))) - 0.35;
-      vec3 alb = tiles(uv, zw);
-      float cap = smoothstep(0.9950, 0.9962, abs(s));
-      float lum = dot(alb, vec3(0.25, 0.6, 0.15));
-      float water = smoothstep(0.003, 0.012, alb.b - max(alb.r, alb.g)) * (1.0 - smoothstep(0.05, 0.12, lum)) * (1.0 - cap);
-      // The mosaic is a dark picture: forest comes out of it at a few percent, hardly above the sea. The game's ground
-      // shader lifts it to what the land reflects before lighting it (world/chunks.js: the gain and its shoulder), and
-      // the same is done here, or from orbit the continents sink into the blue of the air over them. The sea stays dark.
-      vec3 land = alb * 2.9;
-      land = land / (1.0 + 1.45 * land) * (1.0 + 0.55 * smoothstep(1.6, 2.9, dot(land, vec3(0.3, 0.55, 0.15))));
-      land = mix(vec3(dot(land, vec3(0.3, 0.55, 0.15))), land, 1.25);                      // (and a little more color, against the haze)
-      alb = mix(max(land, 0.0), alb * 1.3, water);
-      // Beyond the map's reach: sea ice in the north, the ice sheet in the south.
-      alb = mix(alb, s > 0.0 ? vec3(0.62, 0.68, 0.74) : vec3(0.80, 0.82, 0.85), cap);
-
-      // Clouds: where the ray meets the shell, and the shadow of the cloud between the ground and the sun.
-      float c0, c1, b0, b1, cd = 0.0, shade = 1.0; vec3 nc = n; float tc = g0;
-      vec3 sunT = uSun - n * nl;                                    // toward the sun along the ground
-      gFoot = g0 * uPix / RE;
-      if (uClouds > 0.0) {
-        if (sphere(d, uEarthC, uCloudK.x, c0, c1) && uCloudK.x > 0.0 && sphere(d, uEarthC, uCloudK.y, b0, b1)) {
-          // Down through the layer from its top to its bottom, to the first place the cloud stands higher than the ray:
-          // between the last step above it and the first below, where the two heights cross. From far off (where the
-          // layer is thinner than a pixel) one look in the middle of it does.
-          vec3 gc; vec2 uvc;
-          float top = 0.0, hit = 0.5;
-          if (uFar > 0.75) { tc = mix(c0, b0, 0.5); cd = cloudOn(d, tc, nc, gc, uvc); top = gTop; }
-          else {
-            float pt = c0, pd = -1.0; tc = b0; hit = 0.0;
-            for (int i = 0; i < CSTEPS; i++) {
-              float s = (float(i) + 0.5) / float(CSTEPS), t = mix(c0, b0, s);
-              cloudOn(d, t, nc, gc, uvc);
-              float over = gTop - (1.0 - s);                        // > 0: the cloud here stands above the ray
-              if (over > 0.0) { float f = clamp(pd / (pd - over), 0.0, 1.0); tc = mix(pt, t, f); hit = 1.0 - mix(s - 1.0 / float(CSTEPS), s, f); break; }
-              pt = t; pd = over;
-            }
-            cd = cloudOn(d, tc, nc, gc, uvc); top = gTop;
-          }
-          // Relief: lower cloud toward the sun means this side is lit, higher means it lies in shadow; and what is met
-          // low down, between the towers, has less of the sky over it.
-          cloudAt(normalize(gc + (uEarthRot * sunT) * 0.0016), uvc);
-          shade = clamp(1.0 + 1.5 * (top - gTop), 0.4, 1.4) * mix(0.88, 1.0, smoothstep(0.0, 0.6, hit));
-        }
-        float reach = ${(H_CLOUD / RE).toFixed(6)} / max(nl, 0.12);
-        float sh = cloudAt(normalize(g + (uEarthRot * sunT) * reach), uv);
-        // (the shadow darkens the direct light only)
-        vec3 Ls = sunAt(pg, RE) * uSunCol;
-        vec3 skyL = uSunCol * vec3(0.045, 0.075, 0.13) * smoothstep(-0.12, 0.25, nl);
-        vec3 r = reflect(-uSun, n);
-        float glint = pow(max(dot(r, -d), 0.0), 90.0) * 2.2 + pow(max(dot(r, -d), 0.0), 900.0) * 30.0;
-        vec3 ground = alb * (Ls * max(nl, 0.0) * (1.0 - 0.72 * sh) + skyL) + water * Ls * glint * (1.0 - sh) * 0.06;
-        float nlc = dot(nc, uSun);
-        vec3 Lc = sunAt(nc * (RE + ${H_CLOUD.toFixed(1)}), RE + ${H_CLOUD.toFixed(1)}) * uSunCol;
-        vec3 cloud = 0.82 * (Lc * clamp(nlc * 1.25 + 0.06, 0.0, 1.0) * shade + skyL * 1.6);
-        col = mix(ground, cloud, cd);
-      } else {
-        vec3 Ls = sunAt(pg, RE) * uSunCol;
-        vec3 skyL = uSunCol * vec3(0.045, 0.075, 0.13) * smoothstep(-0.12, 0.25, nl);
-        col = alb * (Ls * max(nl, 0.0) + skyL);
-      }
-      cov = 1.0;
-      tEnd = mix(g0, tc, cd);
-    } else if (hitMoon) tEnd = min(tEnd, tm0);
-    if (inAir && tEnd > a0) {
-      vec3 ins, T;
-      air(a0 * d - uEarthC, d, tEnd - a0, ins, T);
-      col = col * T + ins * uSunCol;
-      if (!hitGround && !hitMoon) cov = 1.0 - dot(T, vec3(0.3333));
-      else if (!hitGround) cov = 1.0;
-    }
-  }
-  outColor = vec4(col, cov);
-}`;
-
-const ENV_FRAG = /* glsl */`
-varying vec3 vDir;
-uniform vec3 uEarthDir, uEarthCol, uSun, uSunCol; uniform float uEarthCos;
-void main() {
-  vec3 d = normalize(vDir);
-  float e = smoothstep(uEarthCos - 0.02, uEarthCos + 0.02, dot(d, uEarthDir));
-  // The Earth as a soft blue-white disk (brighter toward the sun's side), a glow for the sun, and a trace of light everywhere else.
-  vec3 col = mix(vec3(0.004), uEarthCol * (0.55 + 0.45 * dot(d, uSun)), e);
-  col += uSunCol * pow(max(dot(d, uSun), 0.0), 600.0) * 30.0 * (1.0 - e);
-  gl_FragColor = vec4(col, 1.0);
-}`;
-
-const m3 = new THREE.Matrix3(), m4 = new THREE.Matrix4(), v3 = new THREE.Vector3(), vA = [0, 0, 0], vB = [0, 0, 0], vC = [0, 0, 0], geo = {}, B = new Array(9);
+const m3 = new THREE.Matrix3(), m4 = new THREE.Matrix4(), v3 = new THREE.Vector3(), tmpCol = new THREE.Color();
+const vA = [0, 0, 0], vB = [0, 0, 0], vC = [0, 0, 0], bE = [0, 0, 0], bN = [0, 0, 0], bU = [0, 0, 0], geo = {}, B = new Array(9), pushDir = { e: 0, n: 0 };
 
 export class Cosmos {
   constructor(renderer, quality = 'high') {
@@ -391,35 +553,40 @@ export class Cosmos {
     this.camera = new THREE.PerspectiveCamera(58, 1, 1, 1e10);
     this.camera.matrixAutoUpdate = true;
 
-    const V = () => ({ value: new THREE.Vector3() }), M = () => ({ value: new THREE.Matrix3() });
+    const V = () => uVal(new THREE.Vector3()), M = () => uVal(new THREE.Matrix3());
     this.u = {
-      uProjInv: { value: new THREE.Matrix4() }, uCamRot: M(), uEarthC: V(), uEarthK: V(), uEarthRot: M(),
-      uCloudK: { value: new THREE.Vector2() }, uSun: V(), uSunV: { value: new THREE.Vector4(1, 0, 0, 1) }, uSunCol: { value: new THREE.Vector3(S0, S0, S0) }, uMoonC: V(), uMoonK: { value: 1 }, uMoonRot: M(),
-      tTiles: { value: this.tiles.texture }, tMask: { value: this.tiles.maskTexture }, uLevel: { value: this.tiles.uniform }, uTilesW: { value: this.tiles.W },
-      tNoise: ENV.tCloudNoise, uClouds: { value: 1 }, uFar: { value: 0 }, tWxA: ENV.tWxA, uWx: { value: new THREE.Vector4(0, 0, 1, 0) },
-      tMoon: { value: null }, tMoonRelief: { value: null }, uMoonMap: { value: 0 },
-      tMilky: { value: null }, uMilky: V(), uPix: { value: 0.001 }, uSunDisk: { value: 1 }, uAer: { value: new THREE.Vector4(2.2e-5, 4100, 0.9, 0.8) },
+      uProjInv: uVal(new THREE.Matrix4()), uCamRot: M(), uEarthC: V(), uEarthK: V(), uEarthRot: M(),
+      uCloudK: uVal(new THREE.Vector2()), uSun: V(), uSunV: uVal(new THREE.Vector4(1, 0, 0, 1)), uSunCol: uVal(new THREE.Vector3(S0, S0, S0)), uMoonC: V(), uMoonK: uVal(1), uMoonRot: M(),
+      tTiles: uTexArray(this.tiles.texture), tMask: uTexArray(this.tiles.maskTexture), uLevel: uArr(this.tiles.uniform), uTilesW: uVal(this.tiles.W),
+      tNoise: ENV.tCloudNoise, uClouds: uVal(1), uFar: uVal(0), tWxA: ENV.tWxA, uWx: uVal(new THREE.Vector4(0, 0, 1, 0)),
+      tMoon: uTex(null), tMoonRelief: uTex(null), uMoonMap: uVal(0),
+      tMilky: uTex(null), uMilky: V(), uPix: uVal(0.001), uSunDisk: uVal(1), uAer: uVal(new THREE.Vector4(2.2e-5, 4100, 0.9, 0.8)),
+      uSteps: TSL.uniform(STEPS[quality] || 16, 'int'), uCsteps: TSL.uniform(CSTEPS[quality] || 7, 'int'),
     };
-    this.mat = fsMaterial(FRAG, this.u, { defines: { STEPS: STEPS[quality] || 16, CSTEPS: CSTEPS[quality] || 7 } });
-    Object.assign(this.mat, {
-      blending: THREE.CustomBlending, blendEquation: THREE.AddEquation, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,
-      blendSrcAlpha: THREE.ZeroFactor, blendDstAlpha: THREE.OneMinusSrcAlphaFactor,
-    });
+    this.mat = createCosmosMaterial(this.u);
 
     // Stars: the catalog again, in a scene of its own (equatorial axes map straight onto the drawing axes).
     this.starScene = new THREE.Scene();
     this.stars = new Stars(this.starScene);
     this.stars.onMilky = (t) => { this.u.tMilky.value = t; };
     // The Moon's maps (NASA's CGI Moon Kit, baked by tools/bake-moon.py): until both arrive the Moon is drawn generated.
-    this.moonMaps = 0;
+    this.moonMaps = 0; this.moonFailed = false; this.moonTextures = [];
+    const blank = this.blankTex = new THREE.DataTexture(new Uint8Array([128, 128, 128, 255]), 1, 1); blank.needsUpdate = true;
+    this.u.tMoon.value = blank; this.u.tMoonRelief.value = blank;
     const loader = new THREE.TextureLoader(), moonMap = (file, srgb, to) => loader.load(`${import.meta.env.BASE_URL}data/${file}`, (t) => {
+      if (this.moonFailed || this.disposed) { t.dispose(); return; }
       t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace; t.wrapS = THREE.RepeatWrapping; t.wrapT = THREE.ClampToEdgeWrapping;
       t.minFilter = THREE.LinearMipmapLinearFilter; t.magFilter = THREE.LinearFilter; t.generateMipmaps = true; t.anisotropy = 4; t.needsUpdate = true;
+      this.moonTextures.push(t);
       this.u[to].value = t;
       if (++this.moonMaps === 2) this.u.uMoonMap.value = 1;
-    }, undefined, () => console.warn(`${file} did not load: the Moon stays generated`));
-    const blank = new THREE.DataTexture(new Uint8Array([128, 128, 128, 255]), 1, 1); blank.needsUpdate = true;
-    this.u.tMoon.value = blank; this.u.tMoonRelief.value = blank;
+    }, undefined, () => {
+      this.moonFailed = true;
+      for (const t of this.moonTextures) t.dispose();
+      this.moonTextures.length = 0;
+      this.u.tMoon.value = blank; this.u.tMoonRelief.value = blank; this.u.uMoonMap.value = 0;
+      console.warn(`${file} did not load: the Moon stays generated`);
+    });
     moonMap('moon_color.jpg', true, 'tMoon'); moonMap('moon_relief.jpg', false, 'tMoonRelief');
     this.u.tMilky.value = this.stars.milky;
     this.starGain = 3000;
@@ -443,12 +610,9 @@ export class Cosmos {
 
     // What bare metal mirrors: a small cube map of the Earth's disk and the sun, refreshed now and then.
     this.pmrem = new THREE.PMREMGenerator(renderer);
-    this.envU = { uEarthDir: V(), uEarthCol: V(), uSun: V(), uSunCol: V(), uEarthCos: { value: 0 } };
+    this.envU = { uEarthDir: V(), uEarthCol: V(), uSun: V(), uSunCol: V(), uEarthCos: uVal(0) };
     this.envScene = new THREE.Scene();
-    const envMesh = new THREE.Mesh(new THREE.IcosahedronGeometry(1, 3), new THREE.ShaderMaterial({
-      uniforms: this.envU, side: THREE.BackSide, depthTest: false, depthWrite: false, fragmentShader: ENV_FRAG,
-      vertexShader: 'varying vec3 vDir; void main() { vDir = position; gl_Position = projectionMatrix * vec4(mat3(viewMatrix) * position * 100.0, 1.0); }',
-    }));
+    const envMesh = new THREE.Mesh(new THREE.IcosahedronGeometry(1, 3), createEnvMaterial(this.envU));
     envMesh.frustumCulled = false; this.envScene.add(envMesh);
     this.envRT = null; this.envT = 0; this.envKey = '';
 
@@ -463,14 +627,15 @@ export class Cosmos {
   setQuality(q) {
     if (q === this.quality) return;
     this.quality = q;
-    this.mat.defines.STEPS = STEPS[q] || 16; this.mat.defines.CSTEPS = CSTEPS[q] || 7; this.mat.needsUpdate = true;
+    this.u.uSteps.value = STEPS[q] || 16;
+    this.u.uCsteps.value = CSTEPS[q] || 7;
     // (the windows keep the size they were made with: remaking the tile store mid-flight would blank the planet)
   }
   setSize(w, h) {
     if (w === this.w && h === this.h) return;
     this.w = w; this.h = h;
     this.rt?.dispose();
-    this.rt = new THREE.WebGLRenderTarget(w, h, { type: THREE.HalfFloatType, depthBuffer: true, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter });
+    this.rt = new THREE.RenderTarget(w, h, { type: THREE.HalfFloatType, depthBuffer: true, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter });
   }
 
   /** Where a thing at an ECI position is drawn: relative to the camera, in drawing axes. Call after begin(). */
@@ -520,21 +685,25 @@ export class Cosmos {
     const K = Math.cos(REGION.lat0 * D2R), half = ENV.uWxHalf.value;
     u.uWx.value.set(REGION.lon0 / 360 + 0.5, mercV(REGION.lat0), (2 * Math.PI * 6378137 * K) / (2 * half), this.weatherOn && ENV.tWxA.value ? 1 : 0);
 
-    // Tiles: centered under the camera, pushed toward where it looks; as sharp as the height asks.
-    eciToGeo(clock, t, p, geo); enu(p, B);
-    v3.set(0, 0, -1).applyQuaternion(view.quat);
-    vA[0] = v3.x; vA[1] = -v3.z; vA[2] = v3.y;
-    const fe = dot(vA, [B[0], B[1], B[2]]), fn = dot(vA, [B[3], B[4], B[5]]), fu = dot(vA, [B[6], B[7], B[8]]);
-    const push = 0.3 * Math.max(0, 1 + Math.min(fu, 0)) * (h < 3e6 ? 1 : 0);      // looking straight down, or from far away: no push
-    const foot = Math.max(h, 1000) * u.uPix.value, cl = Math.max(Math.cos(geo.lat * D2R), 0.05);
-    const zMax = Math.log2((40030174 * cl) / (256 * foot)) + 0.6 - GLOBE_Z0;
-    this.tiles.update(dt, geo.lat, geo.lon, { e: fe * push, n: fn * push }, zMax);
-    this.alt = h;
-    u.uFar.value = THREE.MathUtils.smoothstep(h, 4e5, 6e6);
-
     // Lights for what has shape: the sun from where it stands here, and the light the nearest world throws back (the
     // Earth, until the camera is nearer another planet: solar.js).
     const sol = this.solar.frame(this, clock, t, K_LUM * this.starGain, this.renderer.getPixelRatio()), sh = sol.shine;
+    // Tiles: centered under the camera, pushed toward where it looks; skipped when far from Earth.
+    if (this.solar.earthOn) {
+      eciToGeo(clock, t, p, geo); enu(p, B);
+      v3.set(0, 0, -1).applyQuaternion(view.quat);
+      vA[0] = v3.x; vA[1] = -v3.z; vA[2] = v3.y;
+      bE[0] = B[0]; bE[1] = B[1]; bE[2] = B[2]; bN[0] = B[3]; bN[1] = B[4]; bN[2] = B[5]; bU[0] = B[6]; bU[1] = B[7]; bU[2] = B[8];
+      const fe = dot(vA, bE), fn = dot(vA, bN), fu = dot(vA, bU);
+      const push = 0.3 * Math.max(0, 1 + Math.min(fu, 0)) * (h < 3e6 ? 1 : 0);      // looking straight down, or from far away: no push
+      const foot = Math.max(h, 1000) * u.uPix.value, cl = Math.max(Math.cos(geo.lat * D2R), 0.05);
+      const zMax = Math.log2((40030174 * cl) / (256 * foot)) + 0.6 - GLOBE_Z0;
+      pushDir.e = fe * push; pushDir.n = fn * push;
+      this.tiles.update(dt, geo.lat, geo.lon, pushDir, zMax);
+    }
+    this.alt = h;
+    u.uFar.value = THREE.MathUtils.smoothstep(h, 4e5, 6e6);
+
     const earthLit = sh.lit, big = sh.big, sunP = this.sunlit * sol.sunPower, hd = sh.body.dist / sh.body.R;
     for (const L of [this.nearLights, this.farLights]) {
       L.sun.position.copy(sol.sunView).multiplyScalar(100); L.sun.target.position.set(0, 0, 0);
@@ -548,7 +717,7 @@ export class Cosmos {
     v3.copy(sh.dir);
     const key = `${sh.body.id}|${Math.round(v3.x * 12)}|${Math.round(v3.y * 12)}|${Math.round(v3.z * 12)}|${Math.round(sol.sunView.x * 12)}|${Math.round(sol.sunView.z * 12)}|${Math.round(earthLit * 8)}|${Math.round(Math.log2(hd) * 6)}|${Math.round(sunP * 4)}`;
     if (!this.envRT || (key !== this.envKey && this.envT <= 0)) {
-      this.envKey = key; this.envT = 0.7;
+      this.envKey = key; this.envT = 2.0;
       const eu = this.envU;
       eu.uEarthDir.value.copy(v3); eu.uEarthCos.value = sh.cos;
       eu.uEarthCol.value.copy(sh.sky).multiplyScalar(S0 * earthLit * 1.3);
@@ -589,7 +758,7 @@ export class Cosmos {
   /** Draw the frame set up by begin() into this.rt (HDR, alpha: 1 where the sky is open). Returns its texture. */
   draw() {
     const r = this.renderer, cam = this.camera, auto = r.autoClear, rtWas = r.getRenderTarget();
-    const cc = r.getClearColor(new THREE.Color()), ca = r.getClearAlpha();
+    const cc = r.getClearColor(tmpCol), ca = r.getClearAlpha();
     r.autoClear = false;
     r.setRenderTarget(this.rt); r.setClearColor(0x000000, 1); r.clear(true, true, false);
     cam.near = 1; cam.far = 1e10; cam.updateProjectionMatrix();
@@ -601,7 +770,9 @@ export class Cosmos {
     this.solar.draw(this.rt, cam, 'within');
     // Far things: depth from a tenth of the way to the nearest surface out to beyond the Moon.
     const dE = Math.sqrt(this.u.uEarthK.value.x > 0 ? this.u.uEarthK.value.x : 1), dM = Math.sqrt(Math.max(this.u.uMoonK.value, 1));
-    if (this.far.children.length > 7) {
+    let farVis = false;
+    for (let i = 7; i < this.far.children.length; i++) if (this.far.children[i].visible) { farVis = true; break; }
+    if (farVis) {
       cam.near = Math.max(2000, 0.1 * Math.min(dE, dM)); cam.far = 4e9; cam.updateProjectionMatrix();
       r.setRenderTarget(this.rt); r.clearDepth();
       r.render(this.far, cam);
@@ -619,5 +790,17 @@ export class Cosmos {
     cam.near = 1; cam.far = 1e10; cam.updateProjectionMatrix();
     r.autoClear = auto; r.setClearColor(cc, ca); r.setRenderTarget(rtWas);
     return this.rt.texture;
+  }
+
+  dispose() {
+    this.disposed = true;
+    this.rt?.dispose(); this.envRT?.dispose(); this.pmrem?.dispose();
+    this.mat?.dispose(); this.quad?.dispose();
+    this.tiles?.dispose?.(); this.solar?.dispose?.();
+    this.blankTex?.dispose();
+    for (const t of this.moonTextures) t.dispose();
+    this.earthBall.geometry.dispose(); this.earthBall.material.dispose();
+    this.moonBall.geometry.dispose();
+    for (const o of this.envScene.children) { o.geometry?.dispose(); o.material?.dispose(); }
   }
 }

@@ -51,8 +51,9 @@ export const uploads = {
       this.late = lastFrameMs > Math.max(this.usual * 1.35, this.usual + 4);
       this.usual += (Math.min(lastFrameMs, this.usual * 1.35) - this.usual) * 0.05;
     }
-    // an overrun last frame comes off this one
-    this.leftMs = this.ms + Math.min(this.leftMs, 0); this.leftBytes = this.bytes + Math.min(this.leftBytes, 0);
+    // an overrun last frame comes off this one (capped to one frame's budget so a loading spike cannot starve streaming)
+    this.leftMs = this.ms + Math.max(-this.ms, Math.min(this.leftMs, 0));
+    this.leftBytes = this.bytes + Math.max(-this.bytes, Math.min(this.leftBytes, 0));
     this.usedMs = 0; this.usedBytes = 0; this.granted = 0;
   },
 
@@ -75,7 +76,7 @@ export const uploads = {
   },
 
   /** The time a granted piece took. */
-  spend(ms) { this.leftMs -= ms; this.usedMs += ms; },
+  spend(ms) { if (this.open) return; this.leftMs -= ms; this.usedMs += ms; },
 
   run(bytes, fn) {
     if (!this.take(bytes)) return false;

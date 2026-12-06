@@ -156,9 +156,10 @@ function grids() {
   return (shared = { rnd, b8: billowGrid(64, 8, rnd), b8t: billowGrid(64, 8, rnd), b16t: billowGrid(64, 16, rnd) });
 }
 
-let detailData = null;
+let cloudData = null, detailData = null;
 
 export function makeCloudNoise() {
+  if (cloudData) return cloudData;
   const S = NOISE_SIZE, N = S * S * S, G = grids(), rnd = mulberry32(977), g = GAIN;
   const data = new Uint8Array(N * 4);
   // R: the shape. Perlin gives the connected, drifting masses; billows give them round heads.
@@ -179,7 +180,7 @@ export function makeCloudNoise() {
   // A: slow.
   equalize(magnify(addScaled(perlinGrid(32, 2, rnd), perlinGrid(32, 4, rnd), 0.5), 32, 4), data, 4, 3);
   Object.defineProperty(data, 'detail', { get: makeDetailNoise });
-  return data;
+  return (cloudData = data);
 }
 
 export function makeDetailNoise() {
@@ -239,15 +240,6 @@ export function makeCurlNoise() {
     data[o] = enc(a[0]); data[o + 1] = enc(a[1]); data[o + 2] = enc(b[0]); data[o + 3] = enc(b[1]);
   }
   return (curlData = data);
-}
-
-/** Bilinear, tiling sample of the curl field; coordinates in tile units. Writes four values, each about -0.5..0.5, to out. */
-export function sampleCurl(x, y, out) {
-  const data = makeCurlNoise(), S = CURL_SIZE, M = S - 1;
-  const fx = (x - Math.floor(x)) * S - 0.5, fy = (y - Math.floor(y)) * S - 0.5, x0 = Math.floor(fx), y0 = Math.floor(fy), u = fx - x0, v = fy - y0;
-  const a = ((y0 & M) * S + (x0 & M)) * 4, b = ((y0 & M) * S + ((x0 + 1) & M)) * 4, c = (((y0 + 1) & M) * S + (x0 & M)) * 4, d = (((y0 + 1) & M) * S + ((x0 + 1) & M)) * 4;
-  for (let k = 0; k < 4; k++) out[k] = ((data[a + k] * (1 - u) + data[b + k] * u) * (1 - v) + (data[c + k] * (1 - u) + data[d + k] * u) * v) / 255 - 0.5;
-  return out;
 }
 
 /** Trilinear, tiling sample of one channel of either volume; coordinates in tile units. Returns 0..1. */

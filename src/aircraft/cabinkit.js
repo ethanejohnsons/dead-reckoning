@@ -2,8 +2,9 @@
 // perforated headliner) made once and shared by every variant, a material whose ambient light is dimmed by
 // baked contact shading, box-projected texture coordinates, and the contact-shading bake itself.
 
-import * as THREE from 'three';
-import { canvas, clamp01, lerp, sstep } from './kit.js';
+import * as THREE from 'three/webgpu';
+import * as TSL from 'three/tsl';
+import { canvas, clamp01, lerp, sstep, normalFromHeight } from './kit.js';
 
 // ---------------------------------------------------------------- shared textures
 
@@ -51,18 +52,15 @@ function grainHeight(kind, S) {
 }
 function grainTextures(kind) {
   const S = kind === 'cloth' || kind === 'carpet' ? 512 : 256, h = grainHeight(kind, S);
-  const [cc, gc] = canvas(S, S), [nc, gn] = canvas(S, S), ci = gc.createImageData(S, S), ni = gn.createImageData(S, S);
+  const [cc, gc] = canvas(S, S), ci = gc.createImageData(S, S);
   const str = { cloth: 2.6, vinyl: 1.5, carpet: 3.2, perf: 2.4, plastic: 1.1 }[kind] || 1.2;
   const depth = { cloth: 0.3, vinyl: 0.12, carpet: 0.55, perf: 0.5, plastic: 0.08 }[kind] || 0.1;   // how much the color follows the height
-  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
-    const i = y * S + x, o = i * 4;
-    const dx = h[y * S + ((x + 1) % S)] - h[y * S + ((x + S - 1) % S)], dy = h[((y + 1) % S) * S + x] - h[((y + S - 1) % S) * S + x];
-    const nx = -dx * str, ny = dy * str, l = 1 / Math.hypot(nx, ny, 1);
-    ni.data[o] = (nx * l * 0.5 + 0.5) * 255; ni.data[o + 1] = (ny * l * 0.5 + 0.5) * 255; ni.data[o + 2] = (l * 0.5 + 0.5) * 255; ni.data[o + 3] = 255;
-    const c = 255 * clamp01(1 - depth + depth * 1.6 * h[i]);
+  for (let i = 0; i < S * S; i++) {
+    const o = i * 4, c = 255 * clamp01(1 - depth + depth * 1.6 * h[i]);
     ci.data[o] = ci.data[o + 1] = ci.data[o + 2] = c; ci.data[o + 3] = 255;
   }
-  gc.putImageData(ci, 0, 0); gn.putImageData(ni, 0, 0);
+  gc.putImageData(ci, 0, 0);
+  const nc = normalFromHeight(h, str, { wrapX: true, wrapY: true, width: S, height: S });
   const mk = (cv, srgb) => { const t = new THREE.CanvasTexture(cv); t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace; t.wrapS = t.wrapT = THREE.RepeatWrapping; t.anisotropy = 8; return t; };
   return [mk(cc, true), mk(nc, false)];
 }
@@ -74,6 +72,23 @@ export function grain(kind) {
 
 // ---------------------------------------------------------------- materials
 
+class CabinLightingModel extends THREE.PhysicalLightingModel {
+  ambientOcclusion(builder) {
+    super.ambientOcclusion(builder);
+    const { reflectedLight } = builder.context;
+    const vAo = TSL.varying(TSL.attribute('ao', 'float'), 'vCabAo');
+    const cabL = TSL.dot(reflectedLight.indirectDiffuse, TSL.vec3(0.3, 0.55, 0.15));
+    reflectedLight.indirectDiffuse.assign(
+      TSL.mix(TSL.vec3(cabL).mul(TSL.vec3(1.05, 1.0, 0.93)), reflectedLight.indirectDiffuse, 0.35).mul(vAo).mul(1.7)
+    );
+    reflectedLight.indirectSpecular.mulAssign(vAo.mul(vAo));
+  }
+}
+
+class CabinNodeMaterial extends THREE.MeshStandardNodeMaterial {
+  setupLightingModel() { return new CabinLightingModel(); }
+}
+
 /**
  * A cabin surface. Like a standard material, but the light that reaches it from the sky and the ground is
  * scaled by the baked `ao` attribute (so corners and footwells are dark and nothing floats) and pulled
@@ -81,16 +96,7 @@ export function grain(kind) {
  * Sunlight through the windows is untouched. Every geometry drawn with it needs an `ao` attribute (see bakeAO, flatAO).
  */
 export function cabinMat(opts = {}) {
-  const m = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.85, envMapIntensity: 0.3, ...opts });
-  m.onBeforeCompile = (sh) => {
-    sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nattribute float ao;\nvarying float vAo;').replace('#include <begin_vertex>', '#include <begin_vertex>\nvAo = ao;');
-    sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nvarying float vAo;').replace('#include <aomap_fragment>', `#include <aomap_fragment>
-      { float cabL = dot(reflectedLight.indirectDiffuse, vec3(0.3, 0.55, 0.15));
-        reflectedLight.indirectDiffuse = mix(vec3(cabL) * vec3(1.05, 1.0, 0.93), reflectedLight.indirectDiffuse, 0.35) * vAo * 1.7;
-        reflectedLight.indirectSpecular *= vAo * vAo; }`);
-  };
-  m.customProgramCacheKey = () => 'cabin';
-  return m;
+  return new CabinNodeMaterial({ vertexColors: true, roughness: 0.85, envMapIntensity: 0.3, ...opts });
 }
 /** A cabin material with one of the tiling grains; `scale` is the size of one tile in meters. */
 export function grainMat(kind, tile, { bump = 1, ...opts } = {}) {

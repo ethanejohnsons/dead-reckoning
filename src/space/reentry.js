@@ -10,56 +10,81 @@
 //
 // attach `glow.mesh` to the vehicle's root; update(dt, s) every frame.
 
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import * as TSL from 'three/tsl';
+import { uVal, tslMaterial } from '../render/tsl.js';
 
-const VERT = /* glsl */`
-uniform float uTail, uHeat;
-varying vec3 vN; varying vec3 vView; varying float vZ; varying vec2 vAround;
-void main() {
-  vec3 p = position;                         // on a unit sphere: +Z is upstream, the way the craft is going
-  vZ = p.z;
-  float back = max(-p.z, 0.0);
-  // Front: a cap flattened onto the craft. Back: pulled out into a tail that narrows.
-  vec3 q = p;
-  q.z = p.z > 0.0 ? p.z * 0.62 : -pow(back, 1.6) * uTail;
-  q.xy *= p.z > 0.0 ? 1.0 + 0.1 * (1.0 - p.z) : 1.1 - 0.72 * back * back;
-  vAround = vec2(atan(p.y, p.x), q.z);
-  vec4 mv = modelViewMatrix * vec4(q, 1.0);
-  // (the normal of the stretched shape, near enough: the sphere's, with its lengthwise part shrunk in the tail)
-  vec3 n = normalize(vec3(p.xy, p.z > 0.0 ? p.z * 1.6 : p.z / max(uTail * 0.6, 1.0)));
-  vN = normalize(normalMatrix * n); vView = normalize(-mv.xyz);
-  gl_Position = projectionMatrix * mv;
-}`;
+const reHash = TSL.Fn(([pIn]) => {
+  const p = TSL.fract(pIn.mul(TSL.vec2(0.1031, 0.1030))).toVar();
+  p.addAssign(TSL.dot(p, p.yx.add(33.33)));
+  return TSL.fract(p.x.add(p.y).mul(p.x));
+});
 
-const FRAG = /* glsl */`
-uniform float uHeat, uTime, uTail;
-varying vec3 vN; varying vec3 vView; varying float vZ; varying vec2 vAround;
-float hash(vec2 p) { p = fract(p * vec2(0.1031, 0.1030)); p += dot(p, p.yx + 33.33); return fract((p.x + p.y) * p.x); }
-float noise(vec2 p) { vec2 i = floor(p), f = p - i; f = f * f * (3.0 - 2.0 * f); return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x), mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y); }
-void main() {
-  float facing = abs(dot(normalize(vN), normalize(vView)));
-  // A thin layer of glowing gas is brightest where it is seen edge on.
-  float edge = 1.0 - facing, layer = 0.05 + 0.95 * edge * edge * edge;
-  float front = smoothstep(-0.25, 0.85, vZ);
-  // Streamers down the tail, sliding back.
-  float a = vAround.x * 2.5, s = vAround.y * 0.9 + uTime * 9.0;
-  float streak = 0.55 * noise(vec2(a * 3.0, s * 0.35)) + 0.45 * noise(vec2(a * 9.0 + 4.0, s * 1.1));
-  float tail = pow(clamp(1.0 + vZ, 0.0, 1.0), 3.0) * (0.2 + 1.3 * streak * streak);
-  float flick = 0.88 + 0.12 * noise(vec2(uTime * 23.0, a));
-  float i = (front * (0.9 + 0.5 * streak) + (1.0 - front) * tail) * layer * flick;
-  // Orange at the edge of the air, white-pink at the worst of the heating.
-  vec3 cool = vec3(1.0, 0.30, 0.06), hot = vec3(1.0, 0.56, 0.50);
-  vec3 col = mix(cool, hot, clamp(uHeat * 1.15 - 0.15 + 0.35 * front, 0.0, 1.0));
-  gl_FragColor = vec4(col * i * (0.35 + 3.2 * uHeat * uHeat) * smoothstep(0.0, 0.12, uHeat), 1.0);
-}`;
+const reNoise = TSL.Fn(([p]) => {
+  const i = TSL.floor(p);
+  const f0 = p.sub(i);
+  const f = f0.mul(f0).mul(TSL.float(3.0).sub(f0.mul(2.0)));
+  return TSL.mix(
+    TSL.mix(reHash(i), reHash(i.add(TSL.vec2(1.0, 0.0))), f.x),
+    TSL.mix(reHash(i.add(TSL.vec2(0.0, 1.0))), reHash(i.add(TSL.vec2(1.0, 1.0))), f.x),
+    f.y
+  );
+});
 
 export class ReentryGlow {
   constructor() {
-    this.u = { uHeat: { value: 0 }, uTime: { value: 0 }, uTail: { value: 7 } };
-    this.mesh = new THREE.Mesh(new THREE.SphereGeometry(1, 48, 32), new THREE.ShaderMaterial({
-      uniforms: this.u, vertexShader: VERT, fragmentShader: FRAG, transparent: true, depthWrite: false, fog: false, toneMapped: false,
-      blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
-    }));
+    const uHeat = uVal(0), uTime = uVal(0), uTail = uVal(7);
+    this.u = { uHeat, uTime, uTail };
+
+    const p = TSL.positionLocal;                         // on a unit sphere: +Z is upstream, the way the craft is going
+    const back = TSL.max(p.z.negate(), 0.0);
+    const isFront = p.z.greaterThan(0.0);
+    const qz = TSL.select(isFront, p.z.mul(0.62), back.pow(1.6).mul(uTail).negate());
+    const qxy = p.xy.mul(TSL.select(isFront, TSL.float(1.0).add(TSL.float(1.0).sub(p.z).mul(0.1)), TSL.float(1.1).sub(back.mul(back).mul(0.72))));
+    const q = TSL.vec3(qxy, qz);
+    const mv = TSL.modelViewMatrix.mul(TSL.vec4(q, 1.0));
+    const nz = TSL.select(isFront, p.z.mul(1.6), p.z.div(TSL.max(uTail.mul(0.6), 1.0)));
+    const nLocal = TSL.normalize(TSL.vec3(p.xy, nz));
+
+    const vN = TSL.varying(TSL.transformNormalToView(nLocal).normalize(), 'vReN');
+    const vView = TSL.varying(mv.xyz.negate().normalize(), 'vReView');
+    const vZ = TSL.varying(p.z, 'vReZ');
+    const vAround = TSL.varying(TSL.vec2(TSL.atan(p.y, p.x), qz), 'vReAround');
+
+    const frag = TSL.Fn(() => {
+      const facing = TSL.abs(TSL.dot(TSL.normalize(vN), TSL.normalize(vView)));
+      // A thin layer of glowing gas is brightest where it is seen edge on.
+      const edge = TSL.float(1.0).sub(facing);
+      const layer = TSL.float(0.05).add(edge.mul(edge).mul(edge).mul(0.95));
+      const front = TSL.smoothstep(-0.25, 0.85, vZ);
+      // Streamers down the tail, sliding back.
+      const a = vAround.x.mul(2.5), s = vAround.y.mul(0.9).add(uTime.mul(9.0));
+      const streak = reNoise(TSL.vec2(a.mul(3.0), s.mul(0.35))).mul(0.55)
+        .add(reNoise(TSL.vec2(a.mul(9.0).add(4.0), s.mul(1.1))).mul(0.45));
+      const tail = TSL.clamp(TSL.float(1.0).add(vZ), 0.0, 1.0).pow(3.0).mul(TSL.float(0.2).add(streak.mul(streak).mul(1.3)));
+      const flick = TSL.float(0.88).add(reNoise(TSL.vec2(uTime.mul(23.0), a)).mul(0.12));
+      const inten = front.mul(TSL.float(0.9).add(streak.mul(0.5))).add(TSL.float(1.0).sub(front).mul(tail)).mul(layer).mul(flick);
+      // Orange at the edge of the air, white-pink at the worst of the heating.
+      const cool = TSL.vec3(1.0, 0.30, 0.06), hot = TSL.vec3(1.0, 0.56, 0.50);
+      const col = TSL.mix(cool, hot, TSL.clamp(uHeat.mul(1.15).sub(0.15).add(front.mul(0.35)), 0.0, 1.0));
+      return TSL.vec4(
+        col.mul(inten).mul(TSL.float(0.35).add(uHeat.mul(uHeat).mul(3.2))).mul(TSL.smoothstep(0.0, 0.12, uHeat)),
+        1.0
+      );
+    })();
+
+    const mat = tslMaterial({
+      vertexNode: TSL.cameraProjectionMatrix.mul(mv),
+      fragmentNode: frag,
+      transparent: true,
+      depthWrite: false,
+      fog: false,
+      toneMapped: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+    });
+    mat.uniforms = this.u;
+    this.mesh = new THREE.Mesh(new THREE.SphereGeometry(1, 48, 32), mat);
     // The sphere's poles are on Y: turn it so they lie on the flow's axis.
     this.mesh.geometry.rotateX(Math.PI / 2);
     this.mesh.frustumCulled = false; this.mesh.visible = false; this.mesh.renderOrder = 5; this.mesh.castShadow = false;

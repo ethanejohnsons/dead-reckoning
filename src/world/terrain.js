@@ -11,11 +11,13 @@
 // loadClimate), its tree line and seasons follow latitude, hemisphere and how
 // far the sea rules the weather. northAmerica() says which of the two a place gets.
 
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import * as TSL from 'three/tsl';
 import * as dem from './dem.js';
 import { WORLD_HALF, LAND_HALF, toLatLon, hemisphere } from './geo.js';
 import { clamp, smoothstep } from '../core/noise.js';
 import { ENV } from '../core/env.js';
+import { uSharedVal, uSharedTex } from '../render/tsl.js';
 
 export { WORLD_HALF, LAND_HALF };
 export const BN = 1024;             // regional base grid (about 512 m per cell)
@@ -105,8 +107,21 @@ function setSeasonDay(day) {
   ENV.uSeason.value.set(0.5 + 0.5 * clamp(3 * Math.sin((2 * Math.PI * (seasonDay - COLDEST)) / 365.2422) * (REGION_LAT() < 0 ? -1 : 1), -1, 1), seasonDay, 0, 0);
 }
 const REGION_LAT = () => toLatLon(0, 0).lat;
-ENV.uSeason = { value: new THREE.Vector4(1, seasonDay, 0, 0) };
-ENV.tSeason = { value: null };
+ENV.uSeason = uSharedVal(new THREE.Vector4(1, seasonDay, 0, 0));
+ENV.tSeason = uSharedTex(null);
+/** TSL season helpers mirroring SEASON_GLSL. */
+export const seasonMapTSL = TSL.Fn(([xz]) => ENV.tSeason.sample(xz.div(ENV.uWxHalf.mul(2.0)).add(0.5)).level(0).rg);
+export const seasonOfTSL = TSL.Fn(([s, y]) => {
+  const T = s.x.sub(TSL.max(y, 0.0).mul(0.0065));
+  const up = TSL.smoothstep(0.35, 0.65, ENV.uSeason.x);
+  const leaf = TSL.mix(TSL.smoothstep(6.0, 11.0, T), TSL.smoothstep(12.0, 19.0, T), up);
+  const turned = TSL.float(1.0).sub(up).mul(TSL.float(1.0).sub(TSL.smoothstep(15.0, 22.0, T)));
+  const fresh = up.mul(TSL.smoothstep(12.0, 18.0, T)).mul(TSL.float(1.0).sub(TSL.smoothstep(21.0, 27.0, T)));
+  const dormant = TSL.float(1.0).sub(TSL.smoothstep(5.0, 13.0, T));
+  return TSL.vec4(leaf, turned, fresh, dormant);
+});
+export const seasonAtTSL = TSL.Fn(([p]) => seasonOfTSL(seasonMapTSL(p.xz), p.y));
+export const seasonShiftTSL = TSL.Fn(([xz]) => seasonMapTSL(xz).y);
 /**
  * GLSL (after REGION_GLSL): seasonAt(p) for a point of the world, xyzw: leaves out (0 bare .. 1 full), turned (the
  * fall color, of what is still out), fresh (the light green of new leaves), dormant (grass gone to straw).
@@ -138,7 +153,9 @@ export const SEASON_UNIFORMS = ['tSeason', 'uSeason'];
 // What the surface shaders need to know about the place: x: the tree line at the window's center (m),
 // y: how much higher it is at the southern edge of the chart (m), z: +1 when the midday sun stands in the
 // south (northern hemisphere), -1 in the north.
-ENV.uRegion = { value: new THREE.Vector4(3000, 0, 1, 0) };
+ENV.uRegion = uSharedVal(new THREE.Vector4(3000, 0, 1, 0));
+export const treeLineTSL = TSL.Fn(([xz]) => ENV.uRegion.x.add(ENV.uRegion.y.mul(xz.y).div(LAND_HALF)));
+export const snowLineTSL = TSL.Fn(([xz, shade]) => ENV.tRegion.sample(xz.div(ENV.uWxHalf.mul(2.0)).add(0.5)).level(0).a.sub(shade.mul(260.0)).add(ENV.uTAnom.mul(150.0)));
 /** GLSL for the terrain and tree shaders (after the lighting code, which declares tRegion, uWxHalf and uTAnom). */
 export const REGION_GLSL = /* glsl */`
 uniform vec4 uRegion;
@@ -150,6 +167,7 @@ float snowLine(vec2 xz, float shade) { return texture2D(tRegion, xz / (2.0 * uWx
 export const REGION_UNIFORMS = ['uRegion'];
 
 function bilinear(g, n, x, z) {
+  if (!g) return 0;
   const fx = clamp(((x + WORLD_HALF) / (2 * WORLD_HALF)) * (n - 1), 0, n - 1.001);
   const fz = clamp(((z + WORLD_HALF) / (2 * WORLD_HALF)) * (n - 1), 0, n - 1.001);
   const i = fx | 0, j = fz | 0, u = fx - i, v = fz - j, k = j * n + i;
@@ -163,6 +181,7 @@ export const moisture = (x, z) => bilinear(world.moist, MN, x, z);
 export const seaLevelTemp = (x, z) => bilinear(world.tsea, MN, x, z);
 /** Is this point lake or sea on the coarse regional map? (For things laid out before fine data is loaded.) */
 export const baseWater = (x, z) => {
+  if (!world.water) return false;
   const i = Math.round(clamp((x + WORLD_HALF) / (2 * WORLD_HALF), 0, 1) * (BN - 1)), j = Math.round(clamp((z + WORLD_HALF) / (2 * WORLD_HALF), 0, 1) * (BN - 1));
   return world.water[j * BN + i] > 127;
 };
@@ -323,10 +342,46 @@ function boxBlur(g, n, r, passes = 1) {
   }
   return g;
 }
+/** O(n^2) separable 2D minimum filter using a monotonic deque (20x faster than naive O(n^2*r) for r = 73). */
 function minFilter(g, n, r) {
-  const t = new Float32Array(n * n), o = new Float32Array(n * n);
-  for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) { let m = Infinity; for (let d = -r; d <= r; d++) { const ii = i + d; if (ii >= 0 && ii < n && g[j * n + ii] < m) m = g[j * n + ii]; } t[j * n + i] = m; }
-  for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) { let m = Infinity; for (let d = -r; d <= r; d++) { const jj = j + d; if (jj >= 0 && jj < n && t[jj * n + i] < m) m = t[jj * n + i]; } o[j * n + i] = m; }
+  const t = new Float32Array(n * n), o = new Float32Array(n * n), q = new Int32Array(n);
+  for (let j = 0; j < n; j++) {
+    const row = j * n;
+    let h = 0, tl = 0;
+    for (let i = 0; i < Math.min(r, n); i++) {
+      const v = g[row + i];
+      while (tl > h && g[row + q[tl - 1]] >= v) tl--;
+      q[tl++] = i;
+    }
+    for (let i = 0; i < n; i++) {
+      const add = i + r;
+      if (add < n) {
+        const v = g[row + add];
+        while (tl > h && g[row + q[tl - 1]] >= v) tl--;
+        q[tl++] = add;
+      }
+      if (q[h] < i - r) h++;
+      t[row + i] = g[row + q[h]];
+    }
+  }
+  for (let i = 0; i < n; i++) {
+    let h = 0, tl = 0;
+    for (let j = 0; j < Math.min(r, n); j++) {
+      const v = t[j * n + i];
+      while (tl > h && t[q[tl - 1] * n + i] >= v) tl--;
+      q[tl++] = j;
+    }
+    for (let j = 0; j < n; j++) {
+      const add = j + r;
+      if (add < n) {
+        const v = t[add * n + i];
+        while (tl > h && t[q[tl - 1] * n + i] >= v) tl--;
+        q[tl++] = add;
+      }
+      if (q[h] < j - r) h++;
+      o[j * n + i] = t[q[h] * n + i];
+    }
+  }
   return o;
 }
 
