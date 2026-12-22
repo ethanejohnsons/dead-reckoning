@@ -46,6 +46,9 @@ path to the container; with Compose, set `BASE` (and `PORT`, 8080 unless you
 say otherwise) in the environment or in a `.env` file. `/healthz` answers
 `ok`. Put TLS in front with whatever reverse proxy the server already runs.
 
+`compose.server.yaml` is the one used for <https://flight.bluevista.dev>: no published
+port, just labels for a Traefik proxy.
+
 The server only hands out the game. Each player's browser fetches terrain,
 imagery and building tiles straight from the services named in the credits.
 
