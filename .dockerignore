@@ -6,4 +6,4 @@ tools
 *.md
 *.mp4
 .env
-compose.yaml
+compose*.yaml
