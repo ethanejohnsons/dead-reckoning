@@ -1,8 +1,8 @@
 # How Dead Reckoning is put together
 
 A map of the code for someone opening it for the first time: what it is written
-in, what runs where, where the data comes from, and what each file does. The
-README says what the game does; the long comment at the top of each file says
+in, what runs where, where the data comes from, and what each file does.
+[PLAYING.md](PLAYING.md) says what the game does; the long comment at the top of each file says
 how that file does it. This document sits between the two.
 
 ## Stack
@@ -15,7 +15,7 @@ how that file does it. This document sits between the two.
 | UI | Plain HTML (`index.html`) and CSS (`src/ui/style.css`), driven from `src/main.js` by element id. No UI library |
 | Offline tools | Node scripts (`tools/*.mjs`: airfield and town bakes from OpenStreetMap, OurAirports and GeoNames; the magnetic model's table) and Python 3 with NumPy and Pillow (`tools/*.py`: climate grid, wall materials, stars, Milky Way) |
 | Hosting | A static site. `Dockerfile` builds it with Node 22 and serves it with nginx (`deploy/nginx.conf`); `compose.yaml` wraps that |
-| Tests, lint | None |
+| Tests | `npm test` runs `tests/` with Node's own test runner. There is no linter |
 
 Two pieces of three.js are imported by path rather than from the package root:
 `three/src/extras/lib/earcut.js` (polygon triangulation, in the city and land
@@ -143,7 +143,8 @@ settings), `DR.ac` (the aircraft), `DR.terrain`, `DR.cities`, `DR.landCover`,
 `DR.tick(dt)` runs one frame, `DR.sim(dt)` one step of simulation without
 drawing, `DR.fly({...})` and `DR.flyAt(lat, lon)` start a flight,
 `DR.toWorld(lat, lon)` / `DR.toLatLon(x, z)` convert coordinates. `DR.launch({ plane: 'enterprise', rstart: 'orbit' | 'low' | 'saturn' ... })` starts a starship flight (`DR.mission.voy` is its controller: `.ref` the world it is at, `.dest`, `.engage()`, `.setWarp(n)`; `DR.mission.cosmos.solar.by.saturn` a planet). `DR.launch({ plane: 'saturnv', site: 'ksc39a', rstart: 'pad' | 'orbit' | 'moon' })` starts a rocket flight and `DR.mission` is its controller (`DR.mission.rk` the rocket, `.cosmos` the view from space, `.forceMix` to pin the ground/space blend in a test). The backquote
-key opens a debug panel in flight.
+key opens a debug panel in flight: weather overrides, a lightning strike, a strength slider for every camera effect, a
+buffer view, frame times and per-pass GPU times. It is deliberately not shown anywhere in the game's own interface.
 
 ## A frame
 
